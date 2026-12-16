@@ -1,0 +1,10 @@
+[package]
+name = "clippy-ban-probe"
+edition = "2021"
+publish = false
+
+[dependencies]
+i_overlay = "=9.3.0"
+
+# 独立根：不进入产品 workspace
+[workspace]

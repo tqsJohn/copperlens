@@ -1,0 +1,7 @@
+* text=auto eol=lf
+fixtures/** -text
+crates/copperlens/tests/golden/** -text
+spikes/results/** -text
+*.png binary
+*.pdf binary
+*.zip binary
