@@ -1,0 +1,57 @@
+{
+  "runner": "github-ubuntu-latest",
+  "mode": "count",
+  "instrument": true,
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "family": "FlexStrip1200mm",
+  "scale": 10000,
+  "input_edges": 14072,
+  "s": 1024,
+  "eps_nm": 50,
+  "op": "e6_union_difference_samegeom",
+  "size_eps_nm": 100,
+  "resolution": "nm1",
+  "trig": "q62_table",
+  "seed": 1509949446,
+  "samples_ms": [
+    5.483,
+    5.428
+  ],
+  "samples_us": [
+    5483,
+    5428
+  ],
+  "p50_ms": 5.428,
+  "p95_ms": 5.483,
+  "p50_us": 5428,
+  "p95_us": 5483,
+  "peak_rss_kb": 4144,
+  "shapes": 11,
+  "holes": 0,
+  "area_nm2_num": "925115138872841708544",
+  "area_den": 2097152,
+  "hash_ordered": "6b528cecee8a894112383ae569d99f630c1be0ca18e5521973c108af231e40b7",
+  "hash_sorted": "8c94165af1808aa3eb935c64f7ede4df2c7756b190153d0e11912e58e121261b",
+  "deterministic": true,
+  "repair_rounds": 1,
+  "repair_rounds_total": 1,
+  "repair_rounds_per_call": [
+    1
+  ],
+  "marks_per_round": [
+    28,
+    0
+  ],
+  "d_obs_units": "0.500357",
+  "d_obs_units_micro": 500357,
+  "d_obs_event_max_units_micro": 500357,
+  "rounded_events": 28,
+  "snapped_events": 0,
+  "snap_radius_increments": 1,
+  "max_snap_radius_sq": "2",
+  "chord_max_nm_x1000": 47296,
+  "capped_primitives": 0,
+  "skipped": null,
+  "failures": []
+}
