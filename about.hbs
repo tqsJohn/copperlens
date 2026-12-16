@@ -1,0 +1,26 @@
+{{!-- cargo-about 第三方声明模板：按许可分组列出 crate 名、版本与许可全文。输出为纯文本（Markdown），
+用三重花括号避免 HTML 转义。用法：cargo about generate about.hbs --}}
+# Third-party licenses
+
+copperlens includes the following third-party crates, grouped by license.
+
+## Overview
+
+{{#each overview}}
+- {{{name}}} ({{count}})
+{{/each}}
+
+{{#each licenses}}
+## {{{name}}}
+
+Used by:
+
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+```
+{{{text}}}
+```
+
+{{/each}}
