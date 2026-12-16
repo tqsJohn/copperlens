@@ -1,0 +1,57 @@
+{
+  "runner": "local",
+  "mode": "count",
+  "instrument": true,
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "cpu": "Intel(R) Core(TM) Ultra 9 185H",
+  "family": "PaintedPourStrokes",
+  "scale": 100000,
+  "input_edges": 100000,
+  "s": 1024,
+  "eps_nm": 100,
+  "op": "stroke_compare_stroke",
+  "size_eps_nm": 100,
+  "resolution": "nm1",
+  "trig": "q62_table",
+  "seed": 1509949447,
+  "samples_ms": [
+    2538.214,
+    2600.431
+  ],
+  "samples_us": [
+    2538214,
+    2600431
+  ],
+  "p50_ms": 2538.214,
+  "p95_ms": 2600.431,
+  "p50_us": 2538214,
+  "p95_us": 2600431,
+  "peak_rss_kb": 647248,
+  "shapes": 2,
+  "holes": 2154,
+  "area_nm2_num": "8272454725689448049870",
+  "area_den": 2097152,
+  "hash_ordered": "f3d2e99187bb6b7654e98fa6cf04de6c054f85fde52e5c852861842ff9630d62",
+  "hash_sorted": "80bcb808ee60a83ec07c2f756abda9d6cddb97abb017e5727c9a1a9b7b9a698a",
+  "deterministic": true,
+  "repair_rounds": 1,
+  "repair_rounds_total": 1,
+  "repair_rounds_per_call": [
+    1
+  ],
+  "marks_per_round": [
+    20904,
+    0
+  ],
+  "d_obs_units": "0.661424",
+  "d_obs_units_micro": 661424,
+  "d_obs_event_max_units_micro": 661424,
+  "rounded_events": 20904,
+  "snapped_events": 0,
+  "snap_radius_increments": 1,
+  "max_snap_radius_sq": "2",
+  "chord_max_nm_x1000": 0,
+  "capped_primitives": 0,
+  "skipped": null,
+  "failures": []
+}

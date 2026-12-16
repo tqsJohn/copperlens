@@ -1,0 +1,34 @@
+# Independent spike workspace (S-A / S-B / S-C / S-D). Never part of the product
+# workspace; the instrumented i_overlay copy is patched in only here.
+[workspace]
+resolver = "2"
+members = ["harness", "corpus"]
+exclude = ["vendor"]
+
+[workspace.dependencies]
+i_overlay = { version = "=9.3.0", default-features = false }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"
+criterion = "0.5"
+
+[patch.crates-io]
+i_overlay = { path = "vendor/i_overlay-9.3.0-instrumented" }
+
+# Same as the product release profile, so that budget timings transfer.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+# Reference only.
+[profile.release-o3]
+inherits = "release"
+opt-level = 3
+
+# Used by TASK-003 (S-C overflow-checks cost).
+[profile.release-oc]
+inherits = "release"
+overflow-checks = true
