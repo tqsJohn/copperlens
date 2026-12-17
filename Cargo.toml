@@ -66,3 +66,8 @@ opt-level = 3
 
 [profile.release.package.copperlens-geom]
 opt-level = 3
+
+# GAP-1（RT-G1 选项 a）：lto = "fat" 时最终 LTO 优化按 bin 包的 opt-level 执行，
+# bin 包也设为 3，热点包的 O3 才能在链接期生效
+[profile.release.package.copperlens]
+opt-level = 3
