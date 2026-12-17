@@ -28,5 +28,19 @@ crate::diag_codes! {
         TrigOverflow => ("geom_trig_overflow", Error, []),
         /// 对象引用了未定义的 D 码，或宏 aperture 引用了未定义的宏模板。
         ApertureUndefined => ("geom_aperture_undefined", Error, []),
+        /// 多边形坐标超出布尔引擎的安全范围（S-C 预检）：不调用布尔引擎，该层铜面积被阻断。
+        PrecheckOutOfRange => ("geom_precheck_out_of_range", Degraded, []),
+        /// region 的面积随填充规则（nonzero / evenodd）不同，需要 region_fill。
+        RegionFillAmbiguous => ("geom_region_fill_ambiguous", Ambiguous, ["region_fill"]),
+        /// region 轮廓无效（退化或未闭合），需要 region_fill。
+        RegionInvalid => ("geom_region_invalid", Error, ["region_fill"]),
+        /// 宽度为零的描绘没有面积，不参与铜面积合成。
+        ZeroWidthStroke => ("geom_zero_width_stroke", Info, []),
+        /// 圆弧离散到网格上限仍超过弦高容差，实际弦高计入面积区间。
+        FlattenCapped => ("geom_flatten_capped", Info, []),
+        /// 面积的 i128 运算溢出，该层铜面积被阻断。
+        AreaOverflow => ("geom_area_overflow", Degraded, []),
+        /// 布尔引擎内部 panic（已隔离），该层铜面积被阻断。
+        BooleanPanicked => ("geom_boolean_panicked", Degraded, []),
     }
 }
