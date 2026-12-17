@@ -1,0 +1,1 @@
+{"ok":false,"error_code":"unsupported_command","message":"annotate is registered but not supported in this release (S1)","hint":"This command is not supported; run `copperlens schema` to list the available commands."}
