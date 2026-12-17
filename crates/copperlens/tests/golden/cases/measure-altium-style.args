@@ -1,0 +1,3 @@
+measure
+{fixtures}/generated/packages/altium-style
+--json
