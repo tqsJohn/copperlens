@@ -1,0 +1,23 @@
+G04 copperlens synthetic fixture: aperture macro rotated 30 degrees*
+%TF.GenerationSoftware,copperlens,fixture_codegen*%
+%TF.FileFunction,Copper,L1,Top*%
+%TF.FilePolarity,Positive*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+G01*
+%AMROT30PAD*
+0 synthetic rotated pad*
+1,1,$1,1,0,30*
+4,1,4,
+-1,-0.5,
+1,-0.5,
+1,0.5,
+-1,0.5,
+-1,-0.5,
+30*%
+%ADD10ROT30PAD,0.6*%
+D10*
+X5000000Y5000000D03*
+X10000000Y5000000D03*
+M02*

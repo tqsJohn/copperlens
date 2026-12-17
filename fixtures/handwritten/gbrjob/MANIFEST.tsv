@@ -1,0 +1,5 @@
+path	origin	license	sha256	generator	notes
+gerber-syntax-job.gbrjob	handwritten	MIT	eb3e040e3625f869a65f9dcb1ef6f00a9eea072b5618bb4b84af2304e23a8531	-	Gerber-syntax job in the EAGLE style: TF.FileFunction,JobInfo and TJ.B_LayerNum 2, no owner attribute
+json-absent-vs-false.gbrjob	handwritten	MIT	7151ea1cc18c451be57dbae276cd5be488fd87643f9b25af69b261c8461bf019	-	JSON job: Castellated explicitly false, Finish and ImpedanceControlled keys absent
+json-minimal.gbrjob	handwritten	MIT	cc7fd0358f0bd0ae3ee9d195a9f15c92394cbf4c037dc8b0840f4c66cbf45675	-	JSON job: Size 100 x 80, LayerNumber 2, BoardThickness 1.6, 2 FilesAttributes
+json-path-case.gbrjob	handwritten	MIT	a9f119f122dc4e5eaa4a1def6c853624bfe56eb63be97cd647ed4e0d5fecd4c3	-	JSON job with backslash separators for package files gerber/board-F_Cu.gbr and gerber/board-B_Cu.gbr: the first Path differs only in case, the second matches exactly

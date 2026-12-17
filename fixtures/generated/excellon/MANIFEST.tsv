@@ -1,0 +1,5 @@
+path	origin	license	sha256	generator	notes
+inch-lz-header.drl	generated	MIT	48ea1bd1a0ee819015ece444dbca3ed53433447867344854739e528d07e85991	fixture_codegen	string template: M48 with INCH,LZ,00.0000, tool table, G05 drill hits
+kicad-style-x2comment.drl	generated	MIT	9df1506224e8a9cd40deb63396304196a06b14b3ee5990b568a954b497969f9d	fixture_codegen	string template: KiCad-style decimal drill with ;FORMAT={-:-/ absolute / metric / decimal} and XNC TF.FileFunction Plated,1,2,PTH; no METRIC line, the unit comes from the FORMAT comment
+metric-tz-header.drl	generated	MIT	bae64e1b03c27a360b90c3ca56531d895ebc7fe29d90be02df74372bc639d7fd	fixture_codegen	string template: M48 with METRIC,TZ,000.000, tool table, G05 drill hits
+slots-g85.drl	generated	MIT	1c90e367478fc3da30ddf3371a7976df4503dcfeb44c4f247ae6faf815f1a4b9	fixture_codegen	string template: METRIC decimal drill with hits and G85 slots

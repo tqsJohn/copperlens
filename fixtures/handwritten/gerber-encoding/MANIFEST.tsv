@@ -1,0 +1,5 @@
+path	origin	license	sha256	generator	notes
+bom-prefixed.gbr	handwritten	MIT	79b7614d34263cc2bb107927a311de56e1f2b968dad6837a483a00b4b6581b81	-	minimal Gerber starting with the UTF-8 byte order mark EF BB BF
+crlf-mixed.gbr	handwritten	MIT	04ce773ac27b5c4a7c8f6456cb029a4f96a9bc6ee9213e592043fc0ed3fe201d	-	minimal Gerber with CRLF and LF line endings mixed
+latin1-comment.gbr	handwritten	MIT	0ac0b85453b5939d042060ae4cc2fbd5a53bd088046e3bac8cdaae114d368153	-	minimal Gerber whose G04 comment contains the Latin-1 byte 0xE9 (not valid UTF-8)
+trailing-sub.gbr	handwritten	MIT	d19ea247d565060fb5270e7ef82a9362a37c9ee63d4d0b23dfde3c3575a090db	-	minimal Gerber followed by 0x1A (SUB) padding after M02

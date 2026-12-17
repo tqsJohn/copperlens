@@ -1,0 +1,16 @@
+Synthetic report in the style of an Altium CAM output summary.
+This is not a manufacturing file.
+
+Output files:
+  board.GTL  top copper
+  board.GBL  bottom copper
+  board.GTS  top solder mask
+  board.GBS  bottom solder mask
+  board.GTO  top overlay
+  board.GKO  keep-out layer (board outline)
+  board.TXT  NC drill, plated and non-plated sections
+
+Units: millimetres
+Gerber number format: 4.4, leading zeros omitted, absolute
+Drill number format: 4.4, leading zeros kept
+Drill hits: 7

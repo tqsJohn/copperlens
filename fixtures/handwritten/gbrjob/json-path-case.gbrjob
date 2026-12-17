@@ -1,0 +1,16 @@
+{
+  "Header": {
+    "GenerationSoftware": {
+      "Vendor": "copperlens",
+      "Application": "handwritten",
+      "Version": "1"
+    }
+  },
+  "GeneralSpecs": {
+    "LayerNumber": 2
+  },
+  "FilesAttributes": [
+    { "Path": "gerber\\Board-F_Cu.GBR", "FileFunction": "Copper,L1,Top", "FilePolarity": "Positive" },
+    { "Path": "gerber\\board-B_Cu.gbr", "FileFunction": "Copper,L2,Bot", "FilePolarity": "Positive" }
+  ]
+}
