@@ -9,6 +9,7 @@ use copperlens_model::graphics::StepRepeat;
 
 use super::aperture::GeomFail;
 use super::block::Ctx;
+use super::budget::item_weight;
 use super::item::{Item, ItemOrigin};
 
 /// [`expand_step_repeat`] 的失败。
@@ -17,6 +18,17 @@ pub(super) enum RepeatError {
     Budget,
     /// 偏移或平移后的坐标溢出。
     Fail(GeomFail),
+}
+
+/// 复制 SR body（items[start..]）其余副本所需的展开权重：body 权重 × (nx·ny − 1)，溢出时为 None。
+/// nx 或 ny 为 0、或 body 为空时为 0（不复制）。在 [`expand_step_repeat`] 分配之前计费。
+pub(super) fn repeat_extra_weight(items: &[Item], start: usize, sr: &StepRepeat) -> Option<u64> {
+    let body = items.get(start..).unwrap_or_default();
+    if sr.nx == 0 || sr.ny == 0 || body.is_empty() {
+        return Some(0);
+    }
+    let body_weight = body.iter().map(item_weight).fold(0, u64::saturating_add);
+    body_weight.checked_mul(u64::from(sr.nx) * u64::from(sr.ny) - 1)
 }
 
 /// items[start..] 是 SR body 展开得到的副本 (0, 0)：按 for x { for y { … } }（先 Y 后 X）的顺序

@@ -4,7 +4,8 @@
 
 crate::diag_codes! {
     pub enum GeomCode {
-        /// 展开后的图元数或访问的对象数超过 ExpandBudget::max_items：立即停止，该层图元被阻断。
+        /// 图元数、访问对象数或展开权重超过 ExpandBudget（max_items / max_weight）：立即停止，
+        /// 该层图元被阻断。
         ExpandBudgetExceeded => ("geom_expand_budget_exceeded", Degraded, []),
         /// 块 aperture 嵌套深度超过 ExpandBudget::max_block_depth。
         BlockDepthExceeded => ("geom_block_depth_exceeded", Degraded, []),
@@ -42,5 +43,9 @@ crate::diag_codes! {
         AreaOverflow => ("geom_area_overflow", Degraded, []),
         /// 布尔引擎内部 panic（已隔离），该层铜面积被阻断。
         BooleanPanicked => ("geom_boolean_panicked", Degraded, []),
+        /// 本命令的包级展开权重计数器 WorkMeter 耗尽：立即停止，该层及之后被计费的层的图元被阻断。
+        PackageBudgetExceeded => ("geom_package_budget_exceeded", Degraded, []),
+        /// 宏模板的原语数超过 MACRO_PRIMITIVES_MAX：不求值，用到它的层的图元被阻断。
+        MacroTooLarge => ("geom_macro_too_large", Degraded, []),
     }
 }
