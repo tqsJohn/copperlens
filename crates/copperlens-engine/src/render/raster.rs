@@ -6,13 +6,15 @@
 //! - Dark 图元用 BlendMode::SourceOver，Clear 图元用 BlendMode::Clear，按展开顺序（G11）；
 //! - Group（宏 / 带孔光圈）先在临时 Pixmap 上画 On 部件（SourceOver）与 Off 部件（Clear），再以
 //!   SourceOver（Dark flash）或 DestinationOut（Clear flash）按整数像素偏移合到层掩膜：Off 部件只在
-//!   光圈内开洞，不清除下层（G9）；
+//!   光圈内开洞，不清除下层（G9）。部件图形与 flash 位置无关（相对 at 的局部 Q8 坐标），每层按
+//!   GroupKey 只展平一次（与 PDF 的 GroupCache 相同），每次 flash 只平移，像素与逐次展平逐位相同；
 //! - Stroke / ArcStroke 用 stroke_path（LineCap::Round、LineJoin::Round），其余用
 //!   fill_path（FillRule::Winding）。
 
+use std::collections::HashMap;
 use std::slice;
 
-use copperlens_geom::expand::{Exposure, Item, Shape};
+use copperlens_geom::expand::{Exposure, GroupKey, Item, Shape};
 use copperlens_model::graphics::Polarity;
 use copperlens_model::nm::Point;
 use tiny_skia::{
@@ -22,6 +24,10 @@ use tiny_skia::{
 
 use super::transform::{CanvasTransform, Figure, Q8Point};
 
+/// 一层内按 GroupKey 共享的部件图形（局部 Q8 坐标；画不出的部件为 None）。GroupKey 只在一个文件内
+/// 有意义，每层一份。
+type GroupFigures = HashMap<GroupKey, Vec<(Exposure, Option<Figure>)>>;
+
 /// 画出一层的覆盖掩膜（canvas 大小）；Pixmap 无法分配时为 None。
 pub(crate) fn rasterize_layer(
     items: &[&Item],
@@ -29,10 +35,18 @@ pub(crate) fn rasterize_layer(
     tol_nm: i64,
 ) -> Option<Pixmap> {
     let mut mask = Pixmap::new(canvas.width_px(), canvas.height_px())?;
+    let mut groups = GroupFigures::new();
     for item in items {
         match (&item.shape, item.polarity) {
-            (Shape::Group { at, parts, .. }, polarity) => {
-                draw_group(&mut mask, canvas, item, *at, parts, polarity, tol_nm)?;
+            (Shape::Group { key, at, parts }, polarity) => {
+                let figures = groups.entry(*key).or_insert_with(|| {
+                    // L3 保证 Group 的部件不再是 Group
+                    parts
+                        .iter()
+                        .map(|(exposure, shape)| (*exposure, canvas.figure(shape, tol_nm, true)))
+                        .collect()
+                });
+                draw_group(&mut mask, canvas, item, *at, figures, polarity)?;
             }
             (shape, polarity) => {
                 if let Some(figure) = canvas.figure(shape, tol_nm, false) {
@@ -48,15 +62,15 @@ pub(crate) fn rasterize_layer(
     Some(mask)
 }
 
-/// Group：在覆盖其包围盒的临时 Pixmap 上按部件顺序画 On / Off，再合到层掩膜。
+/// Group：在覆盖其包围盒的临时 Pixmap 上按部件顺序画 On / Off（figures 为缓存的局部部件图形），
+/// 再合到层掩膜。
 fn draw_group(
     mask: &mut Pixmap,
     canvas: &CanvasTransform,
     item: &Item,
     at: Point,
-    parts: &[(Exposure, Shape)],
+    figures: &[(Exposure, Option<Figure>)],
     polarity: Polarity,
-    tol_nm: i64,
 ) -> Option<()> {
     let Some((x0, y0, x1, y1)) = canvas.pixel_window(item.bbox()) else {
         return Some(());
@@ -65,9 +79,8 @@ fn draw_group(
     // 部件坐标 = at 的画布坐标 + 局部坐标 − 窗口原点（都是 Q8 整数）
     let (ax, ay) = canvas.px_q8(at);
     let (ox, oy) = (q8_of_px(x0), q8_of_px(y0));
-    for (exposure, shape) in parts {
-        // L3 保证 Group 的部件不再是 Group
-        let Some(figure) = canvas.figure(shape, tol_nm, true) else {
+    for (exposure, figure) in figures {
+        let Some(figure) = figure else {
             continue;
         };
         let mode = match exposure {

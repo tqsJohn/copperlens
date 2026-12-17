@@ -17,8 +17,9 @@
 //!    格式候选追加证据、调整 confidence，chosen 与 Blocked 字段不变（D4 + C3）；
 //! 8. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
-//! 除读取输入外没有副作用。本文件另提供 inspect / query 共用的几何辅助：Profile 层选择、
-//! Dark 中心线包围盒、钻孔 / 槽孔包围盒与 JSON 包围盒。
+//! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
+//! 计数器展开（[`expand_one`]、[`summarize_layers`]）、L2→L3 边界的 JSON 整数界检查（G2）、
+//! Profile 层选择、Dark 中心线包围盒、钻孔 / 槽孔包围盒与 JSON 包围盒。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -31,14 +32,21 @@ use copperlens_formats::gbrjob::{GbrJobDoc, GbrJobImporter, GbrJobSyntax, JobFil
 use copperlens_formats::gerber::GerberImporter;
 use copperlens_formats::importer::Importer;
 use copperlens_formats::{excellon, gerber};
-use copperlens_geom::expand::{expand_layer, ExpandBudget, Expanded, Item, ItemOrigin, Shape};
+use copperlens_geom::expand::{
+    expand_layer_metered, ExpandBudget, Expanded, Item, ItemOrigin, Shape, WorkMeter,
+    PACKAGE_WEIGHT_MAX,
+};
 use copperlens_model::attrs::FileAttribute;
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
-use copperlens_model::diag::{assign_ids, sort_diagnostics, Diagnostic, LayerCode};
-use copperlens_model::drill::{FormatHint, Plating, PlatingInfo, SlotPath};
+use copperlens_model::diag::{
+    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, LayerCode,
+};
+use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath};
 use copperlens_model::graphics::{BBox, ObjectKind, Polarity, Segment, SrcPos};
+use copperlens_model::json::JSON_SAFE_INT_MAX;
 use copperlens_model::layer::{parse_layer_role_override, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
+use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, SourceFile, Span};
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
@@ -52,6 +60,10 @@ const LAYER_ROLE: &str = "layer_role";
 /// region 填充规则覆盖参数（只用于 Gerber，由多边形化使用，解析器不读取）。
 const REGION_FILL: &str = "region_fill";
 const REGION_FILL_VALUES: [&str; 3] = ["nonzero", "evenodd", "skip"];
+
+/// L3 几何坐标（nm）的绝对值上限：坐标限制在 2^53−1 的一半以内，任意两坐标之差（bbox 宽高、
+/// 板框尺寸）也是 JSON 安全整数（G2）。超出的层几何在 L2→L3 边界被阻断。
+pub const JSON_SAFE_COORD_MAX: i64 = JSON_SAFE_INT_MAX / 2;
 
 /// 装载结果：L2 模型与装载过程的全部诊断（已排序并分配 id）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +190,7 @@ pub fn load_board(
         &mut layer_diags,
         overrides,
     );
+    guard_drill_json_range(&mut layers, &mut layer_diags);
 
     diagnostics.extend(layer_diags.into_iter().flatten());
     sort_diagnostics(&mut diagnostics);
@@ -193,18 +206,112 @@ pub fn load_board(
     })
 }
 
-/// 展开每个 Gerber 层（预算 [`ExpandBudget::DEFAULT`]），结果与 `board.layers` 下标对齐；
-/// 非 Gerber 层与 geometry 为 Blocked 的层为 None。
+/// 展开每个 Gerber 层（[`expand_one`]，各层共用一个 `WorkMeter::new(PACKAGE_WEIGHT_MAX)`，按
+/// `board.layers` 下标顺序计费），结果与 `board.layers` 下标对齐；非 Gerber 层与 geometry 为
+/// Blocked 的层为 None。同时保留全部层的图元：engine 内部的命令改用逐层释放的 [`expand_one`] /
+/// [`summarize_layers`]。
 pub fn expand_layers(board: &BoardModel) -> Vec<Option<Expanded>> {
+    let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
     board
         .layers
         .iter()
-        .map(|layer| match &layer.content {
-            LayerContent::Gerber(doc) => doc
-                .geometry
-                .known()
-                .map(|stream| expand_layer(&layer.path, stream, &ExpandBudget::DEFAULT)),
-            LayerContent::Drill(_) | LayerContent::Unparsed => None,
+        .map(|layer| expand_one(layer, &mut meter))
+        .collect()
+}
+
+/// 展开一个 Gerber 层（预算 [`ExpandBudget::DEFAULT`]，权重同时计入 meter），并在 L2→L3 边界做
+/// JSON 整数界检查（[`json_range_guard`]）：越界时追加 json_integer_out_of_range，items 为
+/// Blocked。非 Gerber 层与 geometry 为 Blocked 的层为 None。
+pub fn expand_one(layer: &BoardLayer, meter: &mut WorkMeter) -> Option<Expanded> {
+    let LayerContent::Gerber(doc) = &layer.content else {
+        return None;
+    };
+    let stream = doc.geometry.known()?;
+    let mut expanded = expand_layer_metered(&layer.path, stream, &ExpandBudget::DEFAULT, meter);
+    let guard = match &expanded.items {
+        ResultValue::Known(items) => json_range_guard(&layer.path, items),
+        ResultValue::Blocked(_) => None,
+    };
+    if let Some(diag) = guard {
+        expanded.items = ResultValue::Blocked(push_blocking(&mut expanded.diagnostics, diag));
+    }
+    Some(expanded)
+}
+
+/// 把 diag 并入同一生产者的诊断，sort_diagnostics + assign_ids（本地分配 = 全局重算，见
+/// `diag::assign_ids`），返回它分到的 id（Blocked 的 id 列表）。
+fn push_blocking(diags: &mut Vec<Diagnostic>, diag: Diagnostic) -> Vec<DiagId> {
+    let key = (diag.code, diag.spans.clone(), diag.message.clone());
+    diags.push(diag);
+    sort_diagnostics(diags);
+    assign_ids(diags);
+    diags
+        .iter()
+        .find(|d| (d.code, &d.spans, &d.message) == (key.0, &key.1, &key.2))
+        .map(|d| d.id.clone())
+        .into_iter()
+        .collect()
+}
+
+/// 第一个（展开顺序）包围盒坐标超出 ±[`JSON_SAFE_COORD_MAX`] 的图元的 json_integer_out_of_range
+/// （阻断 `layer:<path>/items`）；都在范围内时为 None。
+pub(crate) fn json_range_guard(path: &str, items: &[Item]) -> Option<Diagnostic> {
+    let item = items.iter().find(|item| !bbox_in_json_range(item.bbox()))?;
+    Some(
+        Diagnostic::new(
+            CommonCode::JsonIntegerOutOfRange,
+            format!(
+                "layer '{path}' has geometry beyond ±{JSON_SAFE_COORD_MAX} nm, which cannot be \
+                 reported as JSON integers (G2); its items are blocked"
+            ),
+        )
+        .with_span(item.origin.pos.to_span(path))
+        .blocking([format!("layer:{path}/items")]),
+    )
+}
+
+fn coord_in_json_range(v: Nm) -> bool {
+    (-JSON_SAFE_COORD_MAX..=JSON_SAFE_COORD_MAX).contains(&v.0)
+}
+
+fn point_in_json_range(p: Point) -> bool {
+    coord_in_json_range(p.x) && coord_in_json_range(p.y)
+}
+
+fn bbox_in_json_range(b: BBox) -> bool {
+    point_in_json_range(b.min) && point_in_json_range(b.max)
+}
+
+/// 一层几何的汇总（inspect 用）：图元包围盒并集、Dark 中心线包围盒与展开诊断。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerGeometry {
+    /// 全部图元包围盒的并集（没有图元时为 Known(None)）；展开被阻断时为 Blocked。
+    pub bbox: ResultValue<Option<BBox>>,
+    /// Dark 图元中心线包围盒的并集（[`dark_centerline_bbox`]）；被阻断或没有 Dark 图元时为 None。
+    pub centerline: Option<BBox>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// 按 `board.layers` 下标顺序逐层 [`expand_one`] 并立即汇总为 [`LayerGeometry`]、释放图元，峰值
+/// 只有一层的图元。结果与 `board.layers` 下标对齐；非 Gerber 层与 geometry 为 Blocked 的层为 None。
+pub fn summarize_layers(board: &BoardModel, meter: &mut WorkMeter) -> Vec<Option<LayerGeometry>> {
+    board
+        .layers
+        .iter()
+        .map(|layer| {
+            let expanded = expand_one(layer, meter)?;
+            let (bbox, centerline) = match &expanded.items {
+                ResultValue::Known(items) => (
+                    ResultValue::Known(items.iter().map(Item::bbox).reduce(BBox::union)),
+                    dark_centerline_bbox(items),
+                ),
+                ResultValue::Blocked(ids) => (ResultValue::Blocked(ids.clone()), None),
+            };
+            Some(LayerGeometry {
+                bbox,
+                centerline,
+                diagnostics: expanded.diagnostics,
+            })
         })
         .collect()
 }
@@ -504,15 +611,100 @@ fn profile_outline(layers: &[BoardLayer]) -> Option<BBox> {
     let &[index] = profiles.as_slice() else {
         return None;
     };
-    let LayerContent::Gerber(doc) = &layers[index].content else {
+    let expanded = expand_one(
+        &layers[index],
+        &mut WorkMeter::new(ExpandBudget::DEFAULT.max_weight),
+    )?;
+    dark_centerline_bbox(expanded.items.known()?)
+}
+
+/// L2→L3 边界的钻孔 JSON 整数界检查（G2）：hits 与 slots 都为 Known 的钻孔层，任一孔心 / 槽孔
+/// 路径点坐标或 Known 孔径超出 ±[`JSON_SAFE_COORD_MAX`] 时出 json_integer_out_of_range，并把
+/// hits、slots 与越界 tool 的 diameter 置为 Blocked。
+fn guard_drill_json_range(layers: &mut [BoardLayer], layer_diags: &mut [Vec<Diagnostic>]) {
+    for (layer, diags) in layers.iter_mut().zip(layer_diags) {
+        let LayerContent::Drill(doc) = &mut layer.content else {
+            continue;
+        };
+        let Some(diag) = drill_json_range_diag(&layer.path, doc) else {
+            continue;
+        };
+        let ids = push_blocking(diags, diag);
+        doc.hits = ResultValue::Blocked(ids.clone());
+        doc.slots = ResultValue::Blocked(ids.clone());
+        for tool in doc.tools.values_mut() {
+            if tool
+                .diameter
+                .known()
+                .is_some_and(|d| !coord_in_json_range(*d))
+            {
+                tool.diameter = ResultValue::Blocked(ids.clone());
+            }
+        }
+    }
+}
+
+/// 钻孔层的越界诊断（见 [`guard_drill_json_range`]）；span 为第一个越界对象（先 tools，再 hits、
+/// slots），都在范围内时为 None。
+fn drill_json_range_diag(path: &str, doc: &DrillDoc) -> Option<Diagnostic> {
+    let (Some(hits), Some(slots)) = (doc.hits.known(), doc.slots.known()) else {
         return None;
     };
-    let expanded = expand_layer(
-        &layers[index].path,
-        doc.geometry.known()?,
-        &ExpandBudget::DEFAULT,
+    let far_tools: Vec<u32> = doc
+        .tools
+        .values()
+        .filter(|t| t.diameter.known().is_some_and(|d| !coord_in_json_range(*d)))
+        .map(|t| t.number)
+        .collect();
+    let first = doc
+        .tools
+        .values()
+        .find(|t| far_tools.contains(&t.number))
+        .map(|t| t.pos)
+        .or_else(|| {
+            hits.iter()
+                .find(|h| !point_in_json_range(h.at))
+                .map(|h| h.pos)
+        })
+        .or_else(|| {
+            slots
+                .iter()
+                .find(|s| !slot_in_json_range(&s.path))
+                .map(|s| s.pos)
+        })?;
+    let mut outputs = vec![format!("file:{path}/hits"), format!("file:{path}/slots")];
+    outputs.extend(
+        far_tools
+            .iter()
+            .map(|n| format!("file:{path}/tools/T{n}/diameter")),
     );
-    dark_centerline_bbox(expanded.items.known()?)
+    Some(
+        Diagnostic::new(
+            CommonCode::JsonIntegerOutOfRange,
+            format!(
+                "drill file '{path}' has a hole position or diameter beyond \
+                 ±{JSON_SAFE_COORD_MAX} nm; hits and slots are blocked"
+            ),
+        )
+        .with_span(first.to_span(path))
+        .blocking(outputs),
+    )
+}
+
+/// 槽孔路径的全部点（Line 两端；Route 起点、各段终点与圆弧圆心）都在 JSON 坐标范围内。
+fn slot_in_json_range(path: &SlotPath) -> bool {
+    match path {
+        SlotPath::Line { from, to } => point_in_json_range(*from) && point_in_json_range(*to),
+        SlotPath::Route { start, segments } => {
+            point_in_json_range(*start)
+                && segments.iter().all(|segment| match segment {
+                    Segment::Line { to } => point_in_json_range(*to),
+                    Segment::Arc(arc) => {
+                        point_in_json_range(arc.end) && point_in_json_range(arc.center)
+                    }
+                })
+        }
+    }
 }
 
 /// 铜层（角色已知）顶层 flash 对象的位置（L2，不展开）。
