@@ -1,0 +1,9 @@
+G04 handwritten sample: arc before any G74 or G75*
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.2*%
+D10*
+X10000000Y0D02*
+G03*
+X0Y10000000I-10000000J0D01*
+M02*

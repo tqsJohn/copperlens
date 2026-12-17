@@ -1,0 +1,14 @@
+G04 handwritten sample: rounded box macro with comments, sums and division*
+%FSLAX46Y46*%
+%MOMM*%
+%AMRoundedBox*
+0 corner radius in $1, corner points in $2 to $9*
+$10=$1/2*
+4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*
+1,1,$1+$1,$2,$3*
+1,1,$1+$1,$6,$7*
+20,1,$10x4,$2,$3,$4,$5,0*%
+%ADD10RoundedBox,0.25X-0.5X-0.25X0.5X-0.25X0.5X0.25X-0.5X0.25*%
+D10*
+X1000000Y1000000D03*
+M02*

@@ -1,0 +1,7 @@
+G04 handwritten sample: X and Y digit counts differ*
+%FSLAX46Y36*%
+%MOMM*%
+%ADD10C,0.5*%
+D10*
+X1000000Y100000D03*
+M02*
