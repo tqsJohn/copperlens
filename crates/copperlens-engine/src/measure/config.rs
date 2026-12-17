@@ -26,5 +26,14 @@ pub const D_EMP_NM: i64 = 1;
 /// D5-4：长度区间下界小于 1 µm 时 uncertain。
 pub const UNCERTAIN_LOWER_NM: i64 = 1_000;
 
-/// 线距“图元对”路径的坐标范围：层外包框边长超过它时改走布尔路径。
+// spike: CERT_D_MAX_NM=4
+/// 面积证书（C4，[`super::certificate`]）接受的最大取整位移 d（nm）：证书求出的 d_cert >
+/// CERT_D_MAX_NM 时该层降级为 empirical（d = D_EMP_NM），并输出 measure_area_certificate_failed。
+/// d_cert ∈ (D_EMP_NM, CERT_D_MAX_NM] 时 certified 区间比 empirical 宽（bound_kind 表示证据强度，
+/// 不表示区间宽度），依据见 docs/spikes/S-D.md。
+pub const CERT_D_MAX_NM: i64 = 4;
+
+// spike: ANALYTIC_COORD_BOUND_NM=536870912
+/// 线距“图元对”路径的坐标范围：层外包框边长超过它时改走布尔路径。= 2^29 nm（≈ 536.9 mm），
+/// 推导见 docs/spikes/S-D.md。
 pub const ANALYTIC_COORD_BOUND_NM: i64 = 1 << 29;
