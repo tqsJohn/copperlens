@@ -2,8 +2,9 @@
 //!
 //! 按层、角色、区域、D 码或刀具列出图元，稳定排序并以不透明游标分页：
 //!
-//! - 行来源：Gerber 层为 [`expand_layers`] 展开后的图元（不做布尔），Excellon 层为钻孔（hole）与
-//!   槽孔（slot）；几何或孔位 Blocked 的层不产生行，列入 skipped_layers；
+//! - 行来源：Gerber 层为 [`crate::load::expand_one`] 展开后的图元（不做布尔），Excellon 层为钻孔（hole）与
+//!   槽孔（slot）；几何或孔位 Blocked 的层不产生行，列入 skipped_layers。按叠层顺序逐层展开（各层
+//!   共用一个包级计数器），本层出行后立即释放图元；未被过滤选中的 Gerber 层也展开，诊断照常并入；
 //! - 过滤：同一条件内任一值匹配即可，空表示不过滤，不同条件之间为 AND。layer 与 path 逐字节相等；
 //!   role 为 LayerRole 的 snake 名（未知名 → invalid_args）；bbox 与行包围盒相交（共享边也算）；
 //!   aperture 只匹配 Gerber 行（"D10" 与 "D010" 按整数归一），tool 只匹配钻孔行（"T1" / "T01" 归一）；
@@ -17,6 +18,7 @@ mod rows;
 
 use std::collections::BTreeSet;
 
+use copperlens_geom::expand::{WorkMeter, PACKAGE_WEIGHT_MAX};
 use copperlens_model::diag::{assign_ids, sort_diagnostics, DiagId};
 use copperlens_model::graphics::BBox;
 use copperlens_model::layer::LayerRole;
@@ -25,7 +27,7 @@ use copperlens_spec::envelope::{CommandError, CommandOutput};
 use copperlens_spec::request::QueryRequest;
 use serde::Serialize;
 
-use crate::load::{expand_layers, load_board, LoadedBoard};
+use crate::load::{load_board, LoadedBoard};
 
 /// 每页行数上限的取值范围。
 const LIMIT_MIN: u32 = 1;
@@ -136,14 +138,15 @@ pub fn run(req: &QueryRequest) -> Result<CommandOutput, CommandError> {
         Some(_) => return Err(cursor::mismatch()),
     };
 
-    let expanded = expand_layers(&board);
-    diagnostics.extend(
-        expanded
-            .iter()
-            .flatten()
-            .flat_map(|e| e.diagnostics.iter().cloned()),
+    let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
+    let page = rows::collect_rows(
+        &board,
+        &mut meter,
+        &mut diagnostics,
+        &filter,
+        offset,
+        u64::from(req.limit),
     );
-    let page = rows::collect_rows(&board, &expanded, &filter, offset, u64::from(req.limit));
     if offset > page.total {
         return Err(cursor::mismatch());
     }

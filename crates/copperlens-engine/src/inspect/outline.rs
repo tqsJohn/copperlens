@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use copperlens_geom::expand::Expanded;
 use copperlens_model::board::{BoardModel, LayerContent};
 use copperlens_model::diag::{
     Candidate, ConsequenceValue, Diagnostic, Evidence, LayerCode, ResolveArg, Stance,
@@ -19,11 +18,10 @@ use copperlens_model::diag::{
 use copperlens_model::graphics::{GraphicsStream, ObjectKind, Polarity};
 use copperlens_model::layer::LayerRole;
 use copperlens_model::nm::Point;
-use copperlens_model::result::ResultValue;
 use copperlens_model::source::{Provenance, Span};
 
 use super::data::OutlineSummary;
-use crate::load::{dark_centerline_bbox, profile_layers};
+use crate::load::{profile_layers, LayerGeometry};
 
 /// 板框缺失 / 歧义时阻断的输出。
 const OUTLINE_OUTPUT: &str = "board:board/outline";
@@ -32,13 +30,13 @@ const LAYER_ROLE: &str = "layer_role";
 /// 板框与相关诊断。
 pub(super) fn outline_of(
     board: &BoardModel,
-    expanded: &[Option<Expanded>],
+    geometry: &[Option<LayerGeometry>],
 ) -> (Option<OutlineSummary>, Vec<Diagnostic>) {
     let profiles = profile_layers(&board.layers);
     match profiles.as_slice() {
         [] => fallback(board),
-        &[index] => single(board, index, expanded),
-        several => (None, vec![multiple_diag(board, several, expanded)]),
+        &[index] => single(board, index, geometry),
+        several => (None, vec![multiple_diag(board, several, geometry)]),
     }
 }
 
@@ -46,10 +44,13 @@ pub(super) fn outline_of(
 fn single(
     board: &BoardModel,
     index: usize,
-    expanded: &[Option<Expanded>],
+    geometry: &[Option<LayerGeometry>],
 ) -> (Option<OutlineSummary>, Vec<Diagnostic>) {
     let layer = &board.layers[index];
-    let Some(ResultValue::Known(items)) = expanded[index].as_ref().map(|e| &e.items) else {
+    let Some(geometry) = geometry[index]
+        .as_ref()
+        .filter(|g| g.bbox.known().is_some())
+    else {
         return (None, Vec::new());
     };
     let mut diags: Vec<Diagnostic> = match &layer.content {
@@ -61,7 +62,7 @@ fn single(
             .collect(),
         LayerContent::Drill(_) | LayerContent::Unparsed => Vec::new(),
     };
-    match dark_centerline_bbox(items) {
+    match geometry.centerline {
         Some(bbox) => (Some(OutlineSummary::from_profile(&layer.path, bbox)), diags),
         None => {
             let (outline, missing) = fallback(board);
@@ -124,7 +125,7 @@ fn missing_diag(board: &BoardModel) -> Diagnostic {
 fn multiple_diag(
     board: &BoardModel,
     indices: &[usize],
-    expanded: &[Option<Expanded>],
+    geometry: &[Option<LayerGeometry>],
 ) -> Diagnostic {
     let paths: Vec<&str> = indices
         .iter()
@@ -149,7 +150,7 @@ fn multiple_diag(
     }
     let candidates: Vec<Candidate> = indices
         .iter()
-        .map(|&i| candidate(board, i, expanded[i].as_ref()))
+        .map(|&i| candidate(board, i, geometry[i].as_ref()))
         .collect();
     paths
         .iter()
@@ -160,13 +161,10 @@ fn multiple_diag(
 }
 
 /// 以某个 Profile 层为板框的候选：证据为该层的识别来源，后果为它给出的板框尺寸。
-fn candidate(board: &BoardModel, index: usize, expanded: Option<&Expanded>) -> Candidate {
+fn candidate(board: &BoardModel, index: usize, geometry: Option<&LayerGeometry>) -> Candidate {
     let layer = &board.layers[index];
     let mut consequence = BTreeMap::new();
-    if let Some(bbox) = expanded
-        .and_then(|e| e.items.known())
-        .and_then(|items| dark_centerline_bbox(items))
-    {
+    if let Some(bbox) = geometry.and_then(|g| g.centerline) {
         if let (Some(width), Some(height)) = (bbox.width(), bbox.height()) {
             consequence.insert("width_nm".to_owned(), ConsequenceValue::Int(width.0));
             consequence.insert("height_nm".to_owned(), ConsequenceValue::Int(height.0));

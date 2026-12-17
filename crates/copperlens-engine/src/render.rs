@@ -1,9 +1,15 @@
 //! render（PNG / PDF）。所有者：TASK-015
 //!
-//! 叠层图：[`load_board`] → 选层 → 图元（Gerber 用 [`expand_layer`] 展开，Excellon 的钻孔 / 槽孔转为
+//! 叠层图：[`load_board`] → 选层 → 图元（Gerber 用 [`expand_one`] 展开，Excellon 的钻孔 / 槽孔转为
 //! 圆与圆头描边）→ 画布 → PNG（tiny-skia 不抗锯齿掩膜 + 整数 alpha 合成）或 PDF（krilla 矢量 +
 //! 亮度蒙版）→ 写 req.out。只用展开结果，不做布尔与多边形化（不经 TASK-013 的 compose，region 一律按
 //! nonzero 填充）。
+//!
+//! - 预算：所选层需要同时保留图元，各层（按绘制顺序，再加决定画布的 Profile 层）共用一个
+//!   `WorkMeter::new(PACKAGE_WEIGHT_MAX)`：Gerber 层的展开权重与钻孔层的 hits + 槽孔段数都计入，超出
+//!   的层不绘制（geom_package_budget_exceeded）。宏 / 带孔光圈（Group）每次 flash 的像素窗口面积按
+//!   绘制顺序累计，超过 [`RENDER_GROUP_PX_MAX`] 的层不绘制（render_work_budget_exceeded）；PDF 的矢量
+//!   预算见 [`RENDER_PDF_VECTOR_WEIGHT_MAX`]。
 //!
 //! - 选层：req.layer 为空时取 side 对应叠层（铜层、视角面的阻焊 / 钢网 / 丝印、钻孔、板框）；非空时
 //!   每个值按层 path 或角色名精确匹配，任一值没有匹配的层 → invalid_args。绘制顺序由远及近：
@@ -32,10 +38,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::slice;
 
-use copperlens_geom::expand::{expand_layer, ExpandBudget, Item, ItemOrigin, Shape};
+use copperlens_geom::expand::{Item, ItemOrigin, Shape, WorkMeter, PACKAGE_WEIGHT_MAX};
 use copperlens_model::board::{BoardLayer, BoardModel, LayerContent};
-use copperlens_model::diag::{assign_ids, sort_diagnostics, DiagId, Diagnostic, RenderCode};
+use copperlens_model::diag::{
+    assign_ids, sort_diagnostics, DiagId, Diagnostic, GeomCode, RenderCode,
+};
 use copperlens_model::drill::{DrillDoc, SlotPath};
 use copperlens_model::graphics::{
     BBox, FilePolarity, GerberDoc, ImagePolarity, Polarity, Segment, SrcPos,
@@ -50,11 +59,18 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use self::palette::{layer_style, Style};
+use self::pdf::Fallback;
 use self::transform::{CanvasTooLarge, CanvasTransform};
-use crate::load::{dark_centerline_bbox, load_board, profile_layers, BBoxJson, LoadedBoard};
+use crate::load::{
+    dark_centerline_bbox, expand_one, load_board, profile_layers, BBoxJson, LoadedBoard,
+};
 
-pub use self::pdf::RENDER_PDF_MAX_MASK_DEPTH;
+pub use self::pdf::{RENDER_PDF_MAX_MASK_DEPTH, RENDER_PDF_VECTOR_WEIGHT_MAX};
 pub use self::transform::{flatten_tolerance_nm, RENDER_MAX_DIM_PX, RENDER_MAX_PIXELS};
+
+/// 一条 render 命令中 Group 图元（宏 / 带孔光圈）每次 flash 的像素窗口面积之和的上限（按绘制顺序
+/// 逐层累计）；超出的层不绘制。
+pub const RENDER_GROUP_PX_MAX: u64 = 4 * RENDER_MAX_PIXELS;
 
 /// 画布超出上限或写文件失败时被置为 null 的输出。
 const SHA256_OUTPUT: &str = "board:board/sha256";
@@ -81,7 +97,7 @@ struct LayerEntry {
     role: Option<LayerRole>,
     rgb: [u8; 3],
     alpha: u8,
-    /// PDF 中该层以栅格嵌入（蒙版嵌套过深）。
+    /// PDF 中该层以栅格嵌入（蒙版嵌套过深或超出矢量预算）。
     raster_fallback: bool,
     /// 被阻断而未绘制。
     skipped: bool,
@@ -107,17 +123,19 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
     } = load_board(&req.inputs, &req.overrides)?;
     let selected = select_layers(&board, req)?;
 
-    // 每层只取一次图元：选中的层，以及（没有 req.bbox 时）决定画布的 Profile 层
+    // 每层只取一次图元：选中的层，以及（没有 req.bbox 时）决定画布的 Profile 层；这也是包级
+    // 计数器的计费顺序
     let profiles = if req.bbox.is_none() {
         profile_layers(&board.layers)
     } else {
         Vec::new()
     };
+    let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
     let mut sources = Sources::new();
     for &index in selected.iter().chain(&profiles) {
         sources
             .entry(index)
-            .or_insert_with(|| layer_items(&board.layers[index], &mut diagnostics));
+            .or_insert_with(|| layer_items(&board.layers[index], &mut meter, &mut diagnostics));
     }
 
     let mut entries = Vec::with_capacity(selected.len());
@@ -161,7 +179,7 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
     };
 
     let visible = canvas.visible_nm();
-    let layers: Vec<DrawLayer<'_>> = selected
+    let mut layers: Vec<DrawLayer<'_>> = selected
         .iter()
         .zip(&styles)
         .map(|(index, style)| DrawLayer {
@@ -175,6 +193,7 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
             style: *style,
         })
         .collect();
+    charge_group_pixels(&mut layers, &mut entries, &canvas, &mut diagnostics);
     let bytes = match req.format {
         RenderFormat::Png => {
             png::compose_png(&layers, &canvas, tol_nm).map_err(CommandError::internal)?
@@ -183,11 +202,17 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
             let page = CanvasTransform::points(bbox, req.side);
             let output = pdf::compose_pdf(&layers, &canvas, &page, tol_nm)
                 .map_err(CommandError::internal)?;
-            for (entry, depth) in entries.iter_mut().zip(&output.fallback_depth) {
-                if let Some(depth) = depth {
-                    entry.raster_fallback = true;
-                    diagnostics.push(fallback_diag(&entry.path, *depth, &canvas));
-                }
+            for (entry, fallback) in entries.iter_mut().zip(&output.fallback) {
+                let Some(fallback) = fallback else {
+                    continue;
+                };
+                entry.raster_fallback = true;
+                diagnostics.push(match *fallback {
+                    Fallback::MaskDepth(depth) => fallback_diag(&entry.path, depth, &canvas),
+                    Fallback::VectorBudget { weight, remaining } => {
+                        vector_fallback_diag(&entry.path, weight, remaining, &canvas)
+                    }
+                });
             }
             output.bytes
         }
@@ -319,35 +344,68 @@ fn draw_rank(layer: &BoardLayer, side: Side) -> (u8, i64) {
     }
 }
 
-/// 一层的图元：Gerber 为展开结果（展开诊断并入 diagnostics），Excellon 为钻孔与槽孔；被阻断时为阻断
-/// 它的诊断（文件未能解析时为空）。
+/// 一层的图元：Gerber 为展开结果（[`expand_one`]，展开诊断并入 diagnostics），Excellon 为钻孔与槽孔；
+/// 权重计入 meter。被阻断时为阻断它的诊断（文件未能解析时为空）。
 fn layer_items(
     layer: &BoardLayer,
+    meter: &mut WorkMeter,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Item>, Vec<DiagId>> {
     match &layer.content {
-        LayerContent::Gerber(doc) => match (&doc.image_polarity, &doc.geometry) {
-            (ResultValue::Known(_), ResultValue::Known(stream)) => {
-                let expanded = expand_layer(&layer.path, stream, &ExpandBudget::DEFAULT);
-                diagnostics.extend(expanded.diagnostics);
-                match expanded.items {
-                    ResultValue::Known(items) => Ok(items),
-                    ResultValue::Blocked(ids) => Err(ids),
-                }
+        LayerContent::Gerber(doc) => {
+            if doc.image_polarity.known().is_none() {
+                return Err(merged_ids(
+                    blocked_ids(&doc.image_polarity),
+                    blocked_ids(&doc.geometry),
+                ));
             }
-            (polarity, geometry) => Err(merged_ids(blocked_ids(polarity), blocked_ids(geometry))),
-        },
-        LayerContent::Drill(doc) => drill_items(doc),
+            let Some(expanded) = expand_one(layer, meter) else {
+                return Err(blocked_ids(&doc.geometry));
+            };
+            diagnostics.extend(expanded.diagnostics);
+            match expanded.items {
+                ResultValue::Known(items) => Ok(items),
+                ResultValue::Blocked(ids) => Err(ids),
+            }
+        }
+        LayerContent::Drill(doc) => drill_items(&layer.path, doc, meter, diagnostics),
         LayerContent::Unparsed => Err(Vec::new()),
     }
 }
 
 /// Excellon 层的 Dark 图元：钻孔为实心圆，槽孔为圆头描边（宽 = 孔径），先 hits 后 slots。孔径未知的
-/// 刀具（未定义）画不出来，跳过。
-fn drill_items(doc: &DrillDoc) -> Result<Vec<Item>, Vec<DiagId>> {
+/// 刀具（未定义）画不出来，跳过。分配前按 hits 数 + 槽孔段数向 meter 计费，超出时不绘制该层。
+fn drill_items(
+    path: &str,
+    doc: &DrillDoc,
+    meter: &mut WorkMeter,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Vec<Item>, Vec<DiagId>> {
     let (Some(hits), Some(slots)) = (doc.hits.known(), doc.slots.known()) else {
         return Err(merged_ids(blocked_ids(&doc.hits), blocked_ids(&doc.slots)));
     };
+    let weight = slots
+        .iter()
+        .map(|slot| slot_shape_count(&slot.path))
+        .fold(count(hits.len()), u64::saturating_add);
+    if let Err(e) = meter.charge(weight) {
+        diagnostics.push(
+            Diagnostic::new(
+                GeomCode::PackageBudgetExceeded,
+                format!(
+                    "drill layer '{path}' needs {weight} weight units but only {} of the command \
+                     budget of {} remain; it is not drawn",
+                    e.limit - e.used,
+                    e.limit
+                ),
+            )
+            .with_span(file_start(path))
+            .blocking([format!("layer:{path}/items")]),
+        );
+        // 与 assign_ids 的结果一致：每个钻孔层至多一条，位置为文件开头
+        let code = GeomCode::PackageBudgetExceeded.as_str();
+        return Err(vec![DiagId(format!("{code}@{path}:0"))]);
+    }
     let diameter = |tool: u32| {
         doc.tools
             .get(&tool)
@@ -371,6 +429,65 @@ fn drill_items(doc: &DrillDoc) -> Result<Vec<Item>, Vec<DiagId>> {
         }
     }
     Ok(items)
+}
+
+/// [`slot_shapes`] 的形状数（不分配）：直线槽 1，路由 max(段数, 1)。
+fn slot_shape_count(path: &SlotPath) -> u64 {
+    match path {
+        SlotPath::Line { .. } => 1,
+        SlotPath::Route { segments, .. } => count(segments.len()).max(1),
+    }
+}
+
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Group 像素预算：按绘制顺序累计每层 Group 图元像素窗口（与栅格化时的 `pixel_window` 相同）的面积，
+/// 整层一次向 `WorkMeter::new(RENDER_GROUP_PX_MAX)` 计费；超出的层清空图元、不绘制（PNG 与 PDF 的
+/// 栅格回退都受约束）。
+fn charge_group_pixels(
+    layers: &mut [DrawLayer<'_>],
+    entries: &mut [LayerEntry],
+    canvas: &CanvasTransform,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut meter = WorkMeter::new(RENDER_GROUP_PX_MAX);
+    for (layer, entry) in layers.iter_mut().zip(entries) {
+        let px = layer
+            .items
+            .iter()
+            .filter(|item| matches!(item.shape, Shape::Group { .. }))
+            .filter_map(|item| canvas.pixel_window(item.bbox()))
+            .map(|(x0, y0, x1, y1)| u64::from(x1 - x0) * u64::from(y1 - y0))
+            .fold(0, u64::saturating_add);
+        let Err(e) = meter.charge(px) else {
+            continue;
+        };
+        let path = &entry.path;
+        layer.items.clear();
+        diagnostics.push(
+            Diagnostic::new(
+                RenderCode::WorkBudgetExceeded,
+                format!(
+                    "layer '{path}' would composite {px} pixels of macro / hole apertures, over \
+                     the remaining render budget of {} (total {RENDER_GROUP_PX_MAX}); it is not \
+                     drawn",
+                    e.limit - e.used
+                ),
+            )
+            .with_span(file_start(path))
+            .blocking([format!("layer:{path}/image")]),
+        );
+        // 与 assign_ids 的结果一致：每层至多一条，位置为文件开头
+        let id = DiagId(format!(
+            "{}@{path}:0",
+            RenderCode::WorkBudgetExceeded.as_str()
+        ));
+        diagnostics.push(skipped_diag(path, slice::from_ref(&id)));
+        entry.skipped = true;
+        entry.blocked_by = vec![id];
+    }
 }
 
 /// 槽孔的形状：直线槽一段描边，路由每段一条描边（圆头相接即圆角连接），没有段时为起点的圆。
@@ -543,6 +660,26 @@ fn fallback_diag(path: &str, depth: usize, canvas: &CanvasTransform) -> Diagnost
         format!(
             "layer '{path}' needs {depth} nested masks in the PDF, more than \
              {RENDER_PDF_MAX_MASK_DEPTH}: it is embedded as a {}x{} pixel raster at {} dpi",
+            canvas.width_px(),
+            canvas.height_px(),
+            canvas.dpi()
+        ),
+    )
+    .with_span(file_start(path))
+}
+
+fn vector_fallback_diag(
+    path: &str,
+    weight: u64,
+    remaining: u64,
+    canvas: &CanvasTransform,
+) -> Diagnostic {
+    Diagnostic::new(
+        RenderCode::PdfVectorBudgetFallback,
+        format!(
+            "layer '{path}' has {weight} weight units of vector content, over the remaining PDF \
+             vector budget of {remaining} (total {RENDER_PDF_VECTOR_WEIGHT_MAX}); it is embedded \
+             as a {}x{} pixel raster at {} dpi",
             canvas.width_px(),
             canvas.height_px(),
             canvas.dpi()

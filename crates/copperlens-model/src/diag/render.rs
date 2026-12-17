@@ -14,5 +14,9 @@ crate::diag_codes! {
         NegativeLayerAsDrawn => ("render_negative_layer_as_drawn", Info, []),
         /// 输出文件写入失败。
         OutputWriteFailed => ("render_output_write_failed", Degraded, []),
+        /// 宏 / 带孔光圈的像素窗口面积超出命令的合成预算：不绘制该层。
+        WorkBudgetExceeded => ("render_work_budget_exceeded", Degraded, []),
+        /// PDF 的矢量权重超出每份文档的预算：该层改为嵌入栅格。
+        PdfVectorBudgetFallback => ("render_pdf_vector_budget_fallback", Info, []),
     }
 }

@@ -1,8 +1,8 @@
 //! 行的生成：Gerber 展开图元与 Excellon 钻孔 / 槽孔，按层序与层内顺序过滤、计数，只物化当前页。
 
-use copperlens_geom::expand::{Expanded, Item, Shape};
+use copperlens_geom::expand::{Item, Shape, WorkMeter};
 use copperlens_model::board::{BoardLayer, BoardModel, LayerContent};
-use copperlens_model::diag::DiagId;
+use copperlens_model::diag::{DiagId, Diagnostic};
 use copperlens_model::drill::DrillDoc;
 use copperlens_model::graphics::{BBox, Polarity};
 use copperlens_model::nm::{Nm, Point};
@@ -11,7 +11,7 @@ use copperlens_model::source::Span;
 use serde::Serialize;
 
 use super::{Filter, SkippedLayer};
-use crate::load::{hole_bbox, slot_bbox, tool_label, BBoxJson};
+use crate::load::{expand_one, hole_bbox, slot_bbox, tool_label, BBoxJson};
 
 /// 一行（字段顺序即 JSON 顺序）。Gerber 行的 tool / diameter_nm / at 为 null，钻孔行的 polarity /
 /// aperture 为 null；at 只在 hole 行给出孔心，slot 行为 null；钻孔行的 object 是在 hits（或
@@ -57,10 +57,12 @@ impl Page {
     }
 }
 
-/// 按层序遍历全部行；expanded 与 board.layers 下标对齐（[`crate::load::expand_layers`]）。
+/// 按层序遍历全部行。每个 Gerber 层（无论是否被过滤选中）在遍历到时用 [`expand_one`] 展开（权重计入
+/// meter），展开诊断并入 diagnostics，本层出行后图元即释放，峰值只有一层。
 pub(super) fn collect_rows(
     board: &BoardModel,
-    expanded: &[Option<Expanded>],
+    meter: &mut WorkMeter,
+    diagnostics: &mut Vec<Diagnostic>,
     filter: &Filter,
     offset: u64,
     limit: u64,
@@ -73,13 +75,17 @@ pub(super) fn collect_rows(
     let mut page = Page::default();
     for i in order {
         let layer = &board.layers[i];
+        let mut expanded = expand_one(layer, meter);
+        if let Some(e) = &mut expanded {
+            diagnostics.append(&mut e.diagnostics);
+        }
         if !selects_layer(filter, layer) {
             continue;
         }
         match &layer.content {
             // tool 只匹配钻孔行
             LayerContent::Gerber(_) if !filter.tool.is_empty() => {}
-            LayerContent::Gerber(doc) => match expanded[i].as_ref().map(|e| &e.items) {
+            LayerContent::Gerber(doc) => match expanded.as_ref().map(|e| &e.items) {
                 Some(ResultValue::Known(items)) => {
                     for item in items {
                         gerber_row(&mut page, window, filter, layer, item);

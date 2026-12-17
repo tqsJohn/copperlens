@@ -1,21 +1,22 @@
 //! inspect 的输出结构（字段顺序即 JSON 顺序）与组装。
 //!
 //! 长度一律为整数 nm；无法确定的值为 null（Blocked 的原因在诊断中）。回显文件内容的文本值
-//! （属性字段、识别来源说明、格式来源说明）经 PII 脱敏，每层最多出一条 layer_pii_redacted。
+//! （属性字段、识别来源说明、格式来源说明）经 PII 脱敏，每层最多出一条 layer_pii_redacted。光圈尺寸
+//! 超出 2^53−1 nm 时为 null，每个 D 码出一条 json_integer_out_of_range（G2）。
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_formats::excellon::overrides::{format_value, FormatSpec};
-use copperlens_geom::expand::{Expanded, Item};
 use copperlens_model::aperture::{ApertureDef, ApertureHole};
 use copperlens_model::attrs::FileAttribute;
 use copperlens_model::board::{BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::decimal::{decimal_to_nm, Decimal, LengthUnit};
-use copperlens_model::diag::{Confidence, DiagId, Diagnostic, LayerCode};
+use copperlens_model::diag::{CommonCode, Confidence, DiagId, Diagnostic, LayerCode};
 use copperlens_model::drill::{DrillDoc, ExcellonFormat, NumberFormat, Plating};
 use copperlens_model::graphics::{
     BBox, CoordFormat, FilePolarity, GerberDoc, ImagePolarity, Notation, ZeroOmission,
 };
+use copperlens_model::json::checked_json_int;
 use copperlens_model::layer::LayerRole;
 use copperlens_model::nm::Nm;
 use copperlens_model::result::ResultValue;
@@ -23,7 +24,7 @@ use copperlens_model::source::{FormatKind, Provenance, Source, Span};
 use serde::Serialize;
 
 use super::pii;
-use crate::load::{hole_bbox, slot_bbox, tool_label, BBoxJson};
+use crate::load::{hole_bbox, slot_bbox, tool_label, BBoxJson, LayerGeometry};
 
 #[derive(Debug, Serialize)]
 pub(super) struct InspectData {
@@ -189,10 +190,11 @@ pub(super) struct ToolSummary {
     pub slots: u64,
 }
 
-/// 组装 inspect 的 data；返回值第二项为 layer_pii_redacted 诊断（每层最多一条）。
+/// 组装 inspect 的 data；返回值第二项为 layer_pii_redacted（每层最多一条）与光圈尺寸的
+/// json_integer_out_of_range（每个 D 码最多一条）诊断。geometry 与 board.layers 下标对齐。
 pub(super) fn inspect_data(
     board: &BoardModel,
-    expanded: &[Option<Expanded>],
+    geometry: &[Option<LayerGeometry>],
     outline: Option<OutlineSummary>,
 ) -> (InspectData, Vec<Diagnostic>) {
     let order: Vec<usize> = match &board.stack_order {
@@ -204,8 +206,13 @@ pub(super) fn inspect_data(
         .iter()
         .map(|&i| {
             let mut redactor = Redactor::default();
-            let summary =
-                layer_summary(board, &board.layers[i], expanded[i].as_ref(), &mut redactor);
+            let summary = layer_summary(
+                board,
+                &board.layers[i],
+                geometry[i].as_ref(),
+                &mut redactor,
+                &mut diags,
+            );
             diags.extend(redactor.diagnostic(&board.layers[i].path));
             summary
         })
@@ -331,8 +338,9 @@ fn holes(board: &BoardModel) -> HoleSummary {
 fn layer_summary(
     board: &BoardModel,
     layer: &BoardLayer,
-    expanded: Option<&Expanded>,
+    geometry: Option<&LayerGeometry>,
     redactor: &mut Redactor,
+    diags: &mut Vec<Diagnostic>,
 ) -> LayerSummary {
     let identity = &layer.identity;
     let mut summary = LayerSummary {
@@ -375,9 +383,8 @@ fn layer_summary(
             summary.units = doc.units.known().copied();
             summary.coord_format = doc.format.known().map(coord_format);
             summary.attributes = attributes(&doc.file_attrs, &layer.path, redactor);
-            summary.bbox_nm = expanded
-                .and_then(|e| e.items.known())
-                .and_then(|items| items.iter().map(Item::bbox).reduce(BBox::union))
+            summary.bbox_nm = geometry
+                .and_then(|g| g.bbox.known().copied().flatten())
                 .map(BBoxJson::from);
             summary.object_counts = Some(ObjectCounts {
                 flashes: doc.stats.flashes,
@@ -386,7 +393,7 @@ fn layer_summary(
                 regions: doc.stats.regions,
                 step_repeats: doc.stats.step_repeats,
             });
-            summary.apertures = Some(apertures(doc));
+            summary.apertures = Some(apertures(doc, &layer.path, diags));
         }
         LayerContent::Drill(doc) => {
             summary.units = doc.format.known().map(|f| f.unit);
@@ -434,8 +441,9 @@ fn attributes(
         .collect()
 }
 
-/// 全部 D 码：aperture 字典与使用统计的并集，按 D 码升序。
-fn apertures(doc: &GerberDoc) -> Vec<ApertureSummary> {
+/// 全部 D 码：aperture 字典与使用统计的并集，按 D 码升序。尺寸超出 JSON 安全整数的 D 码向 diags
+/// 追加一条 json_integer_out_of_range。
+fn apertures(doc: &GerberDoc, path: &str, diags: &mut Vec<Diagnostic>) -> Vec<ApertureSummary> {
     let stream = doc.geometry.known();
     let codes: BTreeSet<_> = stream
         .into_iter()
@@ -465,18 +473,35 @@ fn apertures(doc: &GerberDoc) -> Vec<ApertureSummary> {
             if let Some((entry, unit)) =
                 stream.and_then(|s| s.apertures.get(&code).map(|entry| (entry, s.unit)))
             {
-                describe(&entry.def, unit, &mut summary);
+                if describe(&entry.def, unit, &mut summary) {
+                    diags.push(
+                        Diagnostic::new(
+                            CommonCode::JsonIntegerOutOfRange,
+                            format!(
+                                "aperture D{} of layer '{path}' has a size beyond 2^53−1 nm; its \
+                                 size is reported as null",
+                                code.0
+                            ),
+                        )
+                        .with_span(entry.pos.to_span(path))
+                        .blocking([format!("layer:{path}/apertures/D{}", code.0)]),
+                    );
+                }
             }
             summary
         })
         .collect()
 }
 
-fn describe(def: &ApertureDef, unit: LengthUnit, out: &mut ApertureSummary) {
+/// 填写 out 的形状与尺寸；返回是否有尺寸因超出 JSON 安全整数而为 null。
+fn describe(def: &ApertureDef, unit: LengthUnit, out: &mut ApertureSummary) -> bool {
+    let mut far = false;
     let (shape, size, hole) = match def {
-        ApertureDef::Circle { diameter, hole } => ("circle", nms(&[*diameter], unit), hole),
-        ApertureDef::Rect { x, y, hole } => ("rect", nms(&[*x, *y], unit), hole),
-        ApertureDef::Obround { x, y, hole } => ("obround", nms(&[*x, *y], unit), hole),
+        ApertureDef::Circle { diameter, hole } => {
+            ("circle", nms(&[*diameter], unit, &mut far), hole)
+        }
+        ApertureDef::Rect { x, y, hole } => ("rect", nms(&[*x, *y], unit, &mut far), hole),
+        ApertureDef::Obround { x, y, hole } => ("obround", nms(&[*x, *y], unit, &mut far), hole),
         ApertureDef::Polygon {
             outer_diameter,
             vertices,
@@ -485,7 +510,7 @@ fn describe(def: &ApertureDef, unit: LengthUnit, out: &mut ApertureSummary) {
         } => (
             "polygon",
             // 第二项是顶点数（同样写成 JSON 整数）
-            nms(&[*outer_diameter], unit).map(|mut size| {
+            nms(&[*outer_diameter], unit, &mut far).map(|mut size| {
                 size.push(Nm(i64::from(*vertices)));
                 size
             }),
@@ -495,27 +520,36 @@ fn describe(def: &ApertureDef, unit: LengthUnit, out: &mut ApertureSummary) {
             out.shape = Some("macro");
             out.macro_name = Some(name.clone());
             out.macro_params = Some(params.len());
-            return;
+            return false;
         }
         ApertureDef::Block { objects } => {
             out.shape = Some("block");
             out.block_objects = Some(objects.len());
-            return;
+            return false;
         }
     };
     out.shape = Some(shape);
     out.size_nm = size;
     out.hole_nm = hole.as_ref().and_then(|hole| match hole {
-        ApertureHole::Round { diameter } => nms(&[*diameter], unit),
-        ApertureHole::Rect { x, y } => nms(&[*x, *y], unit),
+        ApertureHole::Round { diameter } => nms(&[*diameter], unit, &mut far),
+        ApertureHole::Rect { x, y } => nms(&[*x, *y], unit, &mut far),
     });
+    far
 }
 
-/// 逐个经 decimal_to_nm 换算；任一失败时为 None。
-fn nms(values: &[Decimal], unit: LengthUnit) -> Option<Vec<Nm>> {
+/// 逐个经 decimal_to_nm 换算；任一失败时为 None。换算成功但超出 JSON 安全整数（2^53−1）时同样为
+/// None，并置 far 为 true。
+fn nms(values: &[Decimal], unit: LengthUnit, far: &mut bool) -> Option<Vec<Nm>> {
     values
         .iter()
-        .map(|d| decimal_to_nm(*d, unit).ok())
+        .map(|d| {
+            let nm = decimal_to_nm(*d, unit).ok()?;
+            if checked_json_int(nm.0).is_none() {
+                *far = true;
+                return None;
+            }
+            Some(nm)
+        })
         .collect()
 }
 

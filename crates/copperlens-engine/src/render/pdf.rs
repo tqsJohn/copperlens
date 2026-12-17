@@ -9,12 +9,15 @@
 //! - Group 的局部图形每个 GroupKey 只展平一次，用 push_transform 平移复用；Off 部件用局部蒙版，只在
 //!   光圈内开洞（G9）；
 //! - 蒙版嵌套深度（Clear run 数 + Group 内 Off run 数的最大值）超过 [`RENDER_PDF_MAX_MASK_DEPTH`] 的
-//!   层改为嵌入该层的栅格：raster 掩膜着色后 `Image::from_rgba8`，按像素网格对齐页面左上角。
+//!   层改为嵌入该层的栅格：raster 掩膜着色后 `Image::from_rgba8`，按像素网格对齐页面左上角；
+//! - 矢量预算：每份文档按绘制顺序累计矢量层可见图元的展开权重（`item_weight`，Group 按全部部件计），
+//!   超过 [`RENDER_PDF_VECTOR_WEIGHT_MAX`] 的层同样改为嵌入栅格（不计入预算），矢量部分的内存因此
+//!   有上界。
 
 use std::collections::HashMap;
 use std::slice;
 
-use copperlens_geom::expand::{Exposure, GroupKey, Item, Shape};
+use copperlens_geom::expand::{item_weight, Exposure, GroupKey, Item, Shape, WorkMeter};
 use copperlens_model::graphics::Polarity;
 use copperlens_model::num::div_round_half_even;
 use krilla::color::{luma, rgb};
@@ -35,14 +38,26 @@ use super::DrawLayer;
 /// 一层允许的蒙版嵌套深度；超过时该层以栅格嵌入。
 pub const RENDER_PDF_MAX_MASK_DEPTH: usize = 64;
 
+/// 一份 PDF 中以矢量绘制的图元展开权重之和的上限；超出的层以栅格嵌入。
+pub const RENDER_PDF_VECTOR_WEIGHT_MAX: u64 = 1_000_000;
+
 /// 局部蒙版白底在 On 部件包围盒外多留的边（Q8，1 pt）。
 const LOCAL_MASK_MARGIN_Q8: i32 = 256;
+
+/// 一层改为栅格嵌入的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    /// 蒙版嵌套深度超过 [`RENDER_PDF_MAX_MASK_DEPTH`]。
+    MaskDepth(usize),
+    /// 该层矢量权重 weight 超过矢量预算的剩余量 remaining（[`RENDER_PDF_VECTOR_WEIGHT_MAX`]）。
+    VectorBudget { weight: u64, remaining: u64 },
+}
 
 /// [`compose_pdf`] 的结果。
 pub(crate) struct PdfOutput {
     pub bytes: Vec<u8>,
-    /// 与输入层一一对应：改为栅格嵌入的层为 Some(蒙版嵌套深度)。
-    pub fallback_depth: Vec<Option<usize>>,
+    /// 与输入层一一对应：改为栅格嵌入的层为 Some(原因)。
+    pub fallback: Vec<Option<Fallback>>,
 }
 
 /// 生成 PDF：raster 为栅格回退用的像素画布，page 为页面坐标（pt）。
@@ -60,23 +75,22 @@ pub(crate) fn compose_pdf(
         CanvasTransform::to_f32(height),
     )
     .ok_or_else(|| format!("invalid PDF page size {width}x{height} (1/256 pt)"))?;
-    let mut fallback_depth = Vec::with_capacity(layers.len());
+    let mut fallback = Vec::with_capacity(layers.len());
+    let mut vector_meter = WorkMeter::new(RENDER_PDF_VECTOR_WEIGHT_MAX);
     {
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
         for layer in layers {
             if layer.items.is_empty() {
-                fallback_depth.push(None);
+                fallback.push(None);
                 continue;
             }
-            let depth = mask_depth(&layer.items);
-            if depth > RENDER_PDF_MAX_MASK_DEPTH {
-                draw_raster(&mut surface, layer, raster, tol_nm)?;
-                fallback_depth.push(Some(depth));
-            } else {
-                draw_vector(&mut surface, layer, page, tol_nm);
-                fallback_depth.push(None);
+            let reason = fallback_reason(&layer.items, &mut vector_meter);
+            match reason {
+                Some(_) => draw_raster(&mut surface, layer, raster, tol_nm)?,
+                None => draw_vector(&mut surface, layer, page, tol_nm),
             }
+            fallback.push(reason);
         }
         surface.finish();
         pdf_page.finish();
@@ -84,10 +98,26 @@ pub(crate) fn compose_pdf(
     let bytes = document
         .finish()
         .map_err(|e| format!("PDF serialization failed: {e:?}"))?;
-    Ok(PdfOutput {
-        bytes,
-        fallback_depth,
-    })
+    Ok(PdfOutput { bytes, fallback })
+}
+
+/// 一层是否改为栅格嵌入：先看蒙版嵌套深度，再向矢量预算计费（只有以矢量绘制的层计费）。
+fn fallback_reason(items: &[&Item], vector_meter: &mut WorkMeter) -> Option<Fallback> {
+    let depth = mask_depth(items);
+    if depth > RENDER_PDF_MAX_MASK_DEPTH {
+        return Some(Fallback::MaskDepth(depth));
+    }
+    let weight = items
+        .iter()
+        .map(|item| item_weight(item))
+        .fold(0, u64::saturating_add);
+    vector_meter
+        .charge(weight)
+        .err()
+        .map(|e| Fallback::VectorBudget {
+            weight,
+            remaining: e.limit - e.used,
+        })
 }
 
 /// 按极性切成 run（保持顺序），去掉排在所有 Dark 之前的 Clear run。
