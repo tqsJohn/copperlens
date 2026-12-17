@@ -323,8 +323,10 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         mcp_tool_name: Some("pcb_measure"),
         summary: "Measure every copper layer: copper area (mm2, 1 um2 resolution), minimum trace \
                   width, minimum spacing and annular ring (integer nm). Each result is an \
-                  interval {value, lower, upper, bound_kind} with an uncertain flag; results \
-                  that cannot be determined are null with a diagnostic.",
+                  interval {value, lower, upper, bound_kind} with an uncertain flag; a result \
+                  that does not apply is {\"not_applicable\": \"<reason>\"} (no_round_draws, \
+                  fewer_than_two_islands, no_measured_holes); a result that cannot be \
+                  determined is null and a diagnostic lists it in affected_outputs.",
         args: &[
             INPUTS,
             ArgSpec {

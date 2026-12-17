@@ -1,3 +1,5 @@
+#![deny(clippy::float_arithmetic)]
+
 pub mod area;
 pub mod boolean;
 pub mod distance;

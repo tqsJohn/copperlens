@@ -56,3 +56,13 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+
+# GAP-1（决策 2）：证书 / 布尔 / 索引热点包按速度优化；其余包保持 opt-level = "z"
+[profile.release.package.rstar]
+opt-level = 3
+
+[profile.release.package.copperlens-engine]
+opt-level = 3
+
+[profile.release.package.copperlens-geom]
+opt-level = 3

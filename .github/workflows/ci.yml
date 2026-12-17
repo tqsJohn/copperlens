@@ -111,12 +111,12 @@ jobs:
             echo "::error::tokio / schemars must not be normal dependencies of copperlens, grep rc=$rc"
             exit 1
           fi
-      - name: no f32 / f64 in model / formats
+      - name: no f32 / f64 in model / formats / geom / engine (non-render)
         run: |
           rc=0
-          grep -rnwE "f32|f64" crates/copperlens-model/src crates/copperlens-formats/src || rc=$?
+          grep -rnwE "f32|f64" crates/copperlens-model/src crates/copperlens-formats/src crates/copperlens-geom/src crates/copperlens-engine/src --exclude-dir=render --exclude=render.rs || rc=$?
           if [ "$rc" -ne 1 ]; then
-            echo "::error::f32 / f64 found in copperlens-model / copperlens-formats sources, grep rc=$rc"
+            echo "::error::f32 / f64 found in model / formats / geom / engine (non-render) sources, grep rc=$rc"
             exit 1
           fi
       # cargo-deny 自身需要 rustc >= 1.95：用预编译二进制，不改 MSRV
@@ -160,3 +160,16 @@ jobs:
           node-version: 22
       - uses: dtolnay/rust-toolchain@1.98.0
       - run: bash scripts/ci/mcp-inspector-smoke.sh
+
+  # GAP-1（决策 2）：证书端到端延迟守护，参考机 ubuntu-latest，不做降级与并行
+  perf-c4:
+    name: perf-c4
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: cargo build --release --locked -p copperlens
+      - run: |
+          bash scripts/ci/gen-c4-scale.sh > "$RUNNER_TEMP/c4-scale.gbr"
+          echo "af1b2928a6541a8e1f4b056bc8b86e62896f4fb75adab673e4e5a7b197380314  $RUNNER_TEMP/c4-scale.gbr" | sha256sum -c -
+      - run: bash scripts/ci/perf-c4.sh target/release/copperlens "$RUNNER_TEMP/c4-scale.gbr" 5000
