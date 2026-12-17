@@ -30,5 +30,7 @@ crate::diag_codes! {
         AnnularToolDiameterBlocked => ("measure_annular_tool_diameter_blocked", Degraded, []),
         /// 图元对路径无法判定相接（只经圆弧弦接触）且没有确定分开的对：min_spacing 为 null。
         SpacingContactUndecided => ("measure_spacing_contact_undecided", Degraded, []),
+        /// 展平顶点估计或线距配对次数超出 measure 工作量预算：受影响字段为 null。
+        WorkBudgetExceeded => ("measure_work_budget_exceeded", Degraded, []),
     }
 }

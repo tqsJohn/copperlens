@@ -37,3 +37,16 @@ pub const CERT_D_MAX_NM: i64 = 4;
 /// 线距“图元对”路径的坐标范围：层外包框边长超过它时改走布尔路径。= 2^29 nm（≈ 536.9 mm），
 /// 推导见 docs/spikes/S-D.md。
 pub const ANALYTIC_COORD_BOUND_NM: i64 = 1 << 29;
+
+/// 单层 compose / 面积证书 / 线距之前的展平顶点估计上限（[`super::budget`]）：C2 的 1e6 输入边
+/// × 4；GAP-1 语料（10,000 个 C0.6 flash + 134 条 C0.25 走线）约 1.3M，余量约 3 倍。超出时该层
+/// copper_area / min_spacing 为 Blocked（measure_work_budget_exceeded），不调用布尔引擎。
+pub const MEASURE_LAYER_VERTEX_MAX: u64 = 4_000_000;
+
+/// 一次 measure 命令全部层累计的展平顶点估计上限：约 8 个满额层或 24 个 GAP-1 规模的层。
+pub const MEASURE_PACKAGE_VERTEX_MAX: u64 = 32_000_000;
+
+/// 单层线距的核心距离求值次数上限（图元对路径的岛阶段与半径循环、布尔路径的半径循环）：按 2e5 个
+/// 基元 × 平均 8 个包围盒邻居 × (1 次合并 + ≤ 4 轮半径加倍) ≈ 8e6 的 2 倍取值。超出时该层
+/// min_spacing 为 Blocked（measure_work_budget_exceeded）。
+pub const SPACING_PAIR_EVAL_MAX: u64 = 16_000_000;

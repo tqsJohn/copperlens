@@ -22,6 +22,11 @@
 //! 候选对用 rstar 索引（[`ItemIndex`]）按包围盒筛选：搜索半径 R 从 2^16 缩放单位起逐次加倍，直到已找到
 //! 的最小上界 ≤ R（未检查的对包围盒相距 > R，间隙必然更大）或 R 覆盖整层。平局按
 //! (value, 图元 a 的对象, 图元 b 的对象) 取最小。
+//!
+//! 工作量（SEC-003）：两条路径对每次核心距离求值（岛阶段与半径循环中的 core_distance / poly_poly）
+//! 计数，超过 [`SPACING_PAIR_EVAL_MAX`] 时该层 min_spacing 为 Blocked（measure_work_budget_exceeded）。
+//! 最佳对的最近点（[`closest_pair`]）经边索引只看最小距离附近的边对（PERF-004）；poly_poly 的接触
+//! 检测只看落在对方包围盒内的顶点与边，布尔路径的形状两两内部不相交，只算边距离（PERF-005）。
 
 use std::collections::HashMap;
 
@@ -45,7 +50,7 @@ use copperlens_model::num::div_round_half_even;
 use copperlens_model::source::Span;
 
 use super::area::file_start;
-use super::config::{ANALYTIC_COORD_BOUND_NM, D_EMP_NM};
+use super::config::{ANALYTIC_COORD_BOUND_NM, D_EMP_NM, SPACING_PAIR_EVAL_MAX};
 use super::{Candidate, Length, MeasureValue, MinTracker, NotApplicable};
 
 pub(super) type P = ScaledPoint;
@@ -72,16 +77,17 @@ pub(super) struct SpacingInput<'a> {
 }
 
 /// 一层的 min_spacing。不足两个岛为 NotApplicable（另有 info 诊断 measure_spacing_not_applicable）；
-/// 岛的连通无法判定为 Blocked（measure_spacing_contact_undecided）；整数运算溢出为 Blocked
-/// （arithmetic_overflow）。两种 Blocked 的诊断都登记 `layer:<path>/min_spacing`。
+/// 岛的连通无法判定为 Blocked（measure_spacing_contact_undecided）；核心距离求值次数超过
+/// SPACING_PAIR_EVAL_MAX 为 Blocked（measure_work_budget_exceeded）；整数运算溢出为 Blocked
+/// （arithmetic_overflow）。三种 Blocked 的诊断都登记 `layer:<path>/min_spacing`。
 pub(super) fn min_spacing(
     input: &SpacingInput<'_>,
     diags: &mut Vec<Diagnostic>,
 ) -> MeasureValue<Length> {
     let path = input.layer_path;
     let outcome = match route(input, diags) {
-        Route::Pairs => pair_path(input),
-        Route::Boolean => boolean_path(input),
+        Route::Pairs => pair_path(input, SPACING_PAIR_EVAL_MAX),
+        Route::Boolean => boolean_path(input, SPACING_PAIR_EVAL_MAX),
     };
     match outcome {
         Ok(Spacing::Found(length)) => MeasureValue::Known(length),
@@ -114,6 +120,17 @@ pub(super) fn min_spacing(
             );
             MeasureValue::Blocked
         }
+        Ok(Spacing::BudgetExceeded) => {
+            diags.push(
+                Diagnostic::new(
+                    MeasureCode::WorkBudgetExceeded,
+                    format!("min_spacing of layer {path} needs more than {SPACING_PAIR_EVAL_MAX} pair evaluations; it is not computed"),
+                )
+                .with_span(file_start(path))
+                .blocking([format!("layer:{path}/min_spacing")]),
+            );
+            MeasureValue::Blocked
+        }
         Err(Overflow) => {
             diags.push(
                 Diagnostic::new(
@@ -128,12 +145,13 @@ pub(super) fn min_spacing(
     }
 }
 
-/// 一条路径的结果：最小线距；没有可比的岛对；或全部候选都是可能接触的对（a、b 为最小候选的图元
-/// 下标）。
+/// 一条路径的结果：最小线距；没有可比的岛对；全部候选都是可能接触的对（a、b 为最小候选的图元
+/// 下标）；或核心距离求值次数超过 pair_max。
 enum Spacing {
     Found(Length),
     NoPair,
     Undecided { a: u32, b: u32 },
+    BudgetExceeded,
 }
 
 enum Route {
@@ -288,9 +306,10 @@ fn area2(contour: &[P]) -> Option<i128> {
 // ---------------------------------------------------------------------------
 // 填充多边形（annular 共用）
 
-/// 填充多边形（缩放坐标）：轮廓、填充规则、边、各边是否精确与（边数多时的）边索引。
+/// 填充多边形（缩放坐标）：填充规则、各轮廓的边、各边是否精确与（边数多时的）边索引。零长度边跳过；
+/// 至少有两个不同点的轮廓，每个顶点都是一条边的起点，所以不另存轮廓（只有一个点的退化轮廓没有边，
+/// 也不参与顶点包含检测）。
 pub(super) struct Poly {
-    pub contours: Vec<Vec<P>>,
     even_odd: bool,
     pub edges: Vec<Seg>,
     /// 与 edges 一一对应：该边就是真实边界的一段（坐标精确），不是圆弧的弦。
@@ -325,7 +344,6 @@ impl Poly {
         let bbox = boxes.iter().copied().reduce(BBox::union);
         let index = (edges.len() > EDGE_INDEX_MIN).then(|| ItemIndex::new(&boxes));
         Poly {
-            contours,
             even_odd,
             edges,
             exact: flags,
@@ -614,9 +632,29 @@ enum Core {
 
 impl Core {
     fn segments(&self) -> &[Seg] {
+        self.side().segs()
+    }
+
+    fn side(&self) -> Side<'_> {
         match self {
-            Core::Segs(segs) => segs,
-            Core::Poly(poly) => &poly.edges,
+            Core::Segs(segs) => Side::Segs(segs),
+            Core::Poly(poly) => Side::Poly(poly),
+        }
+    }
+}
+
+/// [`closest_pair`] 的一侧：线段组，或多边形（边即线段，可经边索引查询）。
+#[derive(Clone, Copy)]
+enum Side<'a> {
+    Segs(&'a [Seg]),
+    Poly(&'a Poly),
+}
+
+impl<'a> Side<'a> {
+    fn segs(self) -> &'a [Seg] {
+        match self {
+            Side::Segs(segs) => segs,
+            Side::Poly(poly) => &poly.edges,
         }
     }
 }
@@ -827,7 +865,7 @@ fn core_distance(
         (Core::Poly(p), Core::Segs(s)) | (Core::Segs(s), Core::Poly(p)) => {
             poly_segs(p, s, limit, need2)?
         }
-        (Core::Poly(p), Core::Poly(q)) => poly_poly(p, q, limit, need2)?,
+        (Core::Poly(p), Core::Poly(q)) => poly_poly(p, q, limit, need2, false)?,
     };
     Ok(found.filter(|d| within(d.bound, limit)))
 }
@@ -913,38 +951,21 @@ fn exact_contact(p: &Poly, q: &Poly) -> Result<bool, Overflow> {
     Ok(false)
 }
 
-fn poly_poly(p: &Poly, q: &Poly, limit: i64, need2: i128) -> Result<Option<CoreDist>, Overflow> {
+/// 两个多边形的 2 倍距离界（接触时为 0，deep 表示有顶点深入对方 ≥ need2 / 2）。disjoint 表示两者
+/// 内部不相交（同一次布尔运算输出的不同形状）：不会有顶点落在对方内部，接触时边距离就是 0，所以
+/// 只算边距离。否则顶点包含只检查落在对方包围盒内的顶点（经边索引取边的起点，见 [`Poly`]），边相交
+/// 遍历边数较少的一侧、查询较多一侧的索引。
+fn poly_poly(
+    p: &Poly,
+    q: &Poly,
+    limit: i64,
+    need2: i128,
+    disjoint: bool,
+) -> Result<Option<CoreDist>, Overflow> {
     if exact_contact(p, q)? {
         return Ok(Some(CoreDist {
             bound: DistBound::ZERO,
             deep: true,
-        }));
-    }
-    let mut touch = false;
-    let mut deep = false;
-    for (outer, inner) in [(p, q), (q, p)] {
-        for &v in inner.contours.iter().flatten() {
-            if ovf(outer.contains(v))? {
-                touch = true;
-                deep = deep || outer.deep(v, need2)?;
-            }
-        }
-    }
-    if !touch {
-        'edges: for &(a, b) in &q.edges {
-            for i in p.edges_near(seg_box((a, b)), 0) {
-                let (c, d) = p.edges[i];
-                if ovf(segments_intersect(a, b, c, d))? {
-                    touch = true;
-                    break 'edges;
-                }
-            }
-        }
-    }
-    if touch {
-        return Ok(Some(CoreDist {
-            bound: DistBound::ZERO,
-            deep,
         }));
     }
     let (small, large) = if p.edges.len() <= q.edges.len() {
@@ -952,13 +973,50 @@ fn poly_poly(p: &Poly, q: &Poly, limit: i64, need2: i128) -> Result<Option<CoreD
     } else {
         (q, p)
     };
+    if !disjoint {
+        let mut touch = false;
+        let mut deep = false;
+        for (outer, inner) in [(p, q), (q, p)] {
+            let (Some(outer_box), Some(inner_box)) = (outer.bbox, inner.bbox) else {
+                continue;
+            };
+            if !boxes_meet(outer_box, inner_box) {
+                continue;
+            }
+            for i in inner.candidates(outer_box) {
+                let v = inner.edges[i].0;
+                if ovf(outer.contains(v))? {
+                    touch = true;
+                    deep = deep || outer.deep(v, need2)?;
+                }
+            }
+        }
+        if !touch {
+            'edges: for &(a, b) in &small.edges {
+                for i in large.edges_near(seg_box((a, b)), 0) {
+                    let (c, d) = large.edges[i];
+                    if ovf(segments_intersect(a, b, c, d))? {
+                        touch = true;
+                        break 'edges;
+                    }
+                }
+            }
+        }
+        if touch {
+            return Ok(Some(CoreDist {
+                bound: DistBound::ZERO,
+                deep,
+            }));
+        }
+    }
     Ok(edge_distance(large, &small.edges, limit)?.map(|bound| CoreDist { bound, deep: false }))
 }
 
 // ---------------------------------------------------------------------------
 // 图元对路径
 
-fn pair_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
+/// pair_max：核心距离求值次数上限（岛阶段与半径循环合计）。
+fn pair_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Overflow> {
     let prims = build_prims(input.items, input.region_fill)?;
     if prims.len() < 2 {
         return Ok(Spacing::NoPair);
@@ -970,11 +1028,16 @@ fn pair_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
     // （certain ⪯ 真实分岛 ⪯ possible）
     let mut islands = UnionFind::new(prims.len());
     let mut possible = UnionFind::new(prims.len());
+    let mut evals = 0u64;
     for (i, a) in prims.iter().enumerate() {
         for j in index.intersecting(a.bbox) {
             let j = j as usize;
             if j <= i || islands.find(i) == islands.find(j) {
                 continue;
+            }
+            evals += 1;
+            if evals > pair_max {
+                return Ok(Spacing::BudgetExceeded);
             }
             let b = &prims[j];
             let (reach, need2) = pair_terms(a, b)?;
@@ -1005,6 +1068,10 @@ fn pair_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
                 if j <= i || islands.find(i) == islands.find(j) {
                     continue;
                 }
+                evals += 1;
+                if evals > pair_max {
+                    return Ok(Spacing::BudgetExceeded);
+                }
                 let b = &prims[j];
                 let (reach, need2) = pair_terms(a, b)?;
                 let limit = ovf(reach.checked_add(radius))?;
@@ -1033,7 +1100,12 @@ fn pair_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
                     b: b.item,
                 });
             }
-            let location = gap_point(a.core.segments(), b.core.segments(), a.diameter, b.diameter)?;
+            // 最佳对的核心距离（不计入 pair_max）确定 closest_pair 的搜索范围
+            let (reach, need2) = pair_terms(a, b)?;
+            let limit = ovf(reach.checked_add(radius))?;
+            let near = core_distance(&a.core, &b.core, limit, need2)?.map(|cd| cd.bound);
+            let (dist, pa, pb) = closest_pair(a.core.side(), b.core.side(), search_limit(near))?;
+            let location = gap_point_from(dist, pa, pb, a.diameter, b.diameter)?;
             let path = input.layer_path;
             let evidence = vec![
                 input.items[a.item as usize].origin.pos.to_span(path),
@@ -1118,36 +1190,100 @@ fn pair_candidate(
     })
 }
 
-/// 两组线段之间最近的一对点（缩放坐标）与其 2 倍距离。
-fn closest_pair(x: &[Seg], y: &[Seg]) -> Result<(DistBound, P, P), Overflow> {
-    let mut best: Option<(DistBound, P, P)> = None;
-    for &(a, b) in x {
-        for &(c, d) in y {
-            let tries = [
-                (a, (c, d), false),
-                (b, (c, d), false),
-                (c, (a, b), true),
-                (d, (a, b), true),
-            ];
-            for (p, (s0, s1), flip) in tries {
-                let dist = ovf(point_seg_dist(p, s0, s1, 2))?;
-                if best.as_ref().is_none_or(|(m, _, _)| dist < *m) {
-                    let foot = project(p, s0, s1)?;
-                    best = Some(if flip {
-                        (dist, foot, p)
-                    } else {
-                        (dist, p, foot)
-                    });
-                }
+/// [`closest_pair`] 的初始搜索范围（缩放单位）：⌈bound.ceil / 2⌉ + 1；最佳对的核心距离未知时为
+/// i64::MAX（全部线段对）。
+fn search_limit(bound: Option<DistBound>) -> i64 {
+    bound
+        .and_then(|b| i64::try_from(b.ceil.div_ceil(2)).ok())
+        .and_then(|r| r.checked_add(1))
+        .unwrap_or(i64::MAX)
+}
+
+/// 两组线段之间最近的一对点（缩放坐标）与其 2 倍距离。结果（含平局选择）与按 x 外层、y 内层全量
+/// 扫描、严格 `<` 更新相同：只求值包围盒相距 ≤ limit 的线段对，并按 (x 下标, y 下标) 的原顺序求值。
+/// 被剪掉的对真实距离 > limit，2 倍距离的 floor ≥ 2·limit；所以找到的最小值 ceil < 2·limit 时，
+/// 它就是全局最小，且全量扫描中首个达到它的对一定在候选中。否则 limit 加倍重试，直到候选覆盖全部
+/// 线段对。
+fn closest_pair(x: Side<'_>, y: Side<'_>, limit: i64) -> Result<(DistBound, P, P), Overflow> {
+    let (xs, ys) = (x.segs(), y.segs());
+    let total = xs.len().saturating_mul(ys.len());
+    let mut limit = limit.max(0);
+    loop {
+        let pairs = near_pairs(x, y, limit);
+        let full = pairs.len() == total;
+        let found = scan_pairs(xs, ys, pairs)?;
+        let reach2 = 2 * u128::try_from(limit).unwrap_or(0);
+        match found {
+            Some(best) if full || best.0.ceil < reach2 => return Ok(best),
+            None if full => return Err(Overflow),
+            _ => limit = limit.saturating_mul(2).max(1),
+        }
+    }
+}
+
+/// 包围盒相距 ≤ limit 的线段对 (x 下标, y 下标)，升序。多边形一侧经边索引查询（两侧都是多边形时
+/// 遍历边数较少的一侧）。
+fn near_pairs(x: Side<'_>, y: Side<'_>, limit: i64) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let query = |poly: &Poly, segs: &[Seg], swap: bool, pairs: &mut Vec<(usize, usize)>| {
+        for (k, &s) in segs.iter().enumerate() {
+            let near = poly.edges_near(seg_box(s), limit).into_iter();
+            pairs.extend(near.map(|e| if swap { (e, k) } else { (k, e) }));
+        }
+    };
+    match (x, y) {
+        (Side::Poly(p), Side::Poly(q)) if p.edges.len() > q.edges.len() => {
+            query(p, &q.edges, true, &mut pairs);
+        }
+        (_, Side::Poly(q)) => query(q, x.segs(), false, &mut pairs),
+        (Side::Poly(p), Side::Segs(ys)) => query(p, ys, true, &mut pairs),
+        (Side::Segs(xs), Side::Segs(ys)) => {
+            for (xi, &a) in xs.iter().enumerate() {
+                let near = inflate(seg_box(a), limit);
+                let hits = ys.iter().enumerate();
+                pairs.extend(
+                    hits.filter(|&(_, &b)| boxes_meet(near, seg_box(b)))
+                        .map(|(yi, _)| (xi, yi)),
+                );
             }
         }
     }
-    ovf(best)
+    pairs.sort_unstable();
+    pairs
 }
 
-/// 最近点连线上、按两侧直径偏移后的间隙中点（nm）。
-fn gap_point(x: &[Seg], y: &[Seg], da: i64, db: i64) -> Result<Point, Overflow> {
-    let (dist, pa, pb) = closest_pair(x, y)?;
+/// 按给定顺序求值线段对：每对检查 4 个端点到对方线段的距离，严格 `<` 时更新。
+fn scan_pairs(
+    xs: &[Seg],
+    ys: &[Seg],
+    pairs: Vec<(usize, usize)>,
+) -> Result<Option<(DistBound, P, P)>, Overflow> {
+    let mut best: Option<(DistBound, P, P)> = None;
+    for (xi, yi) in pairs {
+        let ((a, b), (c, d)) = (xs[xi], ys[yi]);
+        let tries = [
+            (a, (c, d), false),
+            (b, (c, d), false),
+            (c, (a, b), true),
+            (d, (a, b), true),
+        ];
+        for (p, (s0, s1), flip) in tries {
+            let dist = ovf(point_seg_dist(p, s0, s1, 2))?;
+            if best.as_ref().is_none_or(|(m, _, _)| dist < *m) {
+                let foot = project(p, s0, s1)?;
+                best = Some(if flip {
+                    (dist, foot, p)
+                } else {
+                    (dist, p, foot)
+                });
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// 最近点 pa、pb（2 倍距离 dist）连线上、按两侧直径偏移后的间隙中点（nm）。
+fn gap_point_from(dist: DistBound, pa: P, pb: P, da: i64, db: i64) -> Result<Point, Overflow> {
     // pa + (pb − pa)·t，t = (X + d_a − d_b) / (2X)，X 为 2 倍距离
     let x2 = ovf(i128::try_from(dist.floor).ok())?;
     let at = if x2 == 0 {
@@ -1194,7 +1330,8 @@ fn project(p: P, a: P, b: P) -> Result<P, Overflow> {
 // ---------------------------------------------------------------------------
 // 布尔路径
 
-fn boolean_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
+/// pair_max：核心距离求值次数上限（半径循环合计）。
+fn boolean_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Overflow> {
     let shapes: Vec<Poly> = input
         .shapes
         .iter()
@@ -1218,6 +1355,7 @@ fn boolean_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
     let widen = 4 * (i128::from(s) + d_emp);
     let extent = ovf(boxes.iter().copied().reduce(BBox::union))?;
     let mut radius = START_RADIUS;
+    let mut evals = 0u64;
     loop {
         let mut tracker = MinTracker::default();
         for i in 0..shapes.len() {
@@ -1226,7 +1364,11 @@ fn boolean_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
                 if j <= i {
                     continue;
                 }
-                let found = poly_poly(&shapes[i], &shapes[j], radius, 0)?
+                evals += 1;
+                if evals > pair_max {
+                    return Ok(Spacing::BudgetExceeded);
+                }
+                let found = poly_poly(&shapes[i], &shapes[j], radius, 0, true)?
                     .filter(|d| within(d.bound, radius));
                 let Some(cd) = found else {
                     continue;
@@ -1254,8 +1396,10 @@ fn boolean_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
                 return Ok(Spacing::NoPair);
             };
             let (a, b) = (&shapes[best.pair.0], &shapes[best.pair.1]);
-            let (_, pa, pb) = closest_pair(&a.edges, &b.edges)?;
-            let location = gap_point(&a.edges, &b.edges, 0, 0)?;
+            // 最佳对的边距离（不计入 pair_max）确定 closest_pair 的搜索范围；只算一次最近点
+            let near = poly_poly(a, b, radius, 0, true)?.map(|cd| cd.bound);
+            let (dist, pa, pb) = closest_pair(Side::Poly(a), Side::Poly(b), search_limit(near))?;
+            let location = gap_point_from(dist, pa, pb, 0, 0)?;
             let evidence = covering_items(input, [pa, pb])?;
             return ovf(tracker.finish(location, evidence)).map(Spacing::Found);
         }
@@ -1328,9 +1472,339 @@ impl UnionFind {
 
 #[cfg(test)]
 mod tests {
-    use copperlens_geom::distance::contour_edges;
+    use copperlens_geom::boolean::{overlay_checked, BoolOp, Fill};
+    use copperlens_geom::distance::{contour_edges, point_seg_dist, segments_intersect, DistBound};
+    use copperlens_geom::expand::{Item, ItemOrigin, Shape};
+    use copperlens_geom::precheck::CheckedEngineInput;
+    use copperlens_model::graphics::{Arc, ArcDir, Polarity, SrcPos};
+    use copperlens_model::nm::{Nm, Point};
 
-    use super::{Poly, P};
+    use super::{
+        arc_chain, closest_pair, core_distance, edge_distance, exact_contact, ovf, pair_path,
+        poly_poly, project, search_limit, seg_box, Core, CoreDist, Overflow, Poly, Seg, Spacing,
+        SpacingInput, P,
+    };
+
+    type Contours = Vec<Vec<P>>;
+
+    fn p(x: i64, y: i64) -> P {
+        P { x, y }
+    }
+
+    /// 改动前的全量实现（PERF-004 对拍参照）。
+    fn closest_pair_full(x: &[Seg], y: &[Seg]) -> Result<(DistBound, P, P), Overflow> {
+        let mut best: Option<(DistBound, P, P)> = None;
+        for &(a, b) in x {
+            for &(c, d) in y {
+                let tries = [
+                    (a, (c, d), false),
+                    (b, (c, d), false),
+                    (c, (a, b), true),
+                    (d, (a, b), true),
+                ];
+                for (p, (s0, s1), flip) in tries {
+                    let dist = ovf(point_seg_dist(p, s0, s1, 2))?;
+                    if best.as_ref().is_none_or(|(m, _, _)| dist < *m) {
+                        let foot = project(p, s0, s1)?;
+                        best = Some(if flip {
+                            (dist, foot, p)
+                        } else {
+                            (dist, p, foot)
+                        });
+                    }
+                }
+            }
+        }
+        ovf(best)
+    }
+
+    /// 改动前的实现（PERF-005 对拍参照）：遍历两侧全部轮廓顶点与 q 的全部边。
+    fn poly_poly_full(
+        (p, p_contours): (&Poly, &[Vec<P>]),
+        (q, q_contours): (&Poly, &[Vec<P>]),
+        limit: i64,
+        need2: i128,
+    ) -> Result<Option<CoreDist>, Overflow> {
+        if exact_contact(p, q)? {
+            return Ok(Some(CoreDist {
+                bound: DistBound::ZERO,
+                deep: true,
+            }));
+        }
+        let mut touch = false;
+        let mut deep = false;
+        for ((outer, _), (_, inner)) in [
+            ((p, p_contours), (q, q_contours)),
+            ((q, q_contours), (p, p_contours)),
+        ] {
+            for &v in inner.iter().flatten() {
+                if ovf(outer.contains(v))? {
+                    touch = true;
+                    deep = deep || outer.deep(v, need2)?;
+                }
+            }
+        }
+        if !touch {
+            'edges: for &(a, b) in &q.edges {
+                for i in p.edges_near(seg_box((a, b)), 0) {
+                    let (c, d) = p.edges[i];
+                    if ovf(segments_intersect(a, b, c, d))? {
+                        touch = true;
+                        break 'edges;
+                    }
+                }
+            }
+        }
+        if touch {
+            return Ok(Some(CoreDist {
+                bound: DistBound::ZERO,
+                deep,
+            }));
+        }
+        let (small, large) = if p.edges.len() <= q.edges.len() {
+            (p, q)
+        } else {
+            (q, p)
+        };
+        Ok(edge_distance(large, &small.edges, limit)?.map(|bound| CoreDist { bound, deep: false }))
+    }
+
+    /// 锯齿：底边 y0 → 沿齿边从 x = 2n·step 回到 0，奇数齿高 + tip（up 为 false 时齿朝下）。
+    fn saw(n: i64, step: i64, base: i64, edge: i64, tip: i64) -> Vec<P> {
+        let w = 2 * n * step;
+        let mut c = vec![p(0, base), p(w, base)];
+        for k in (0..=2 * n).rev() {
+            c.push(p(k * step, edge + if k % 2 == 1 { tip } else { 0 }));
+        }
+        c
+    }
+
+    fn square(x0: i64, y0: i64, side: i64) -> Vec<P> {
+        vec![
+            p(x0, y0),
+            p(x0 + side, y0),
+            p(x0 + side, y0 + side),
+            p(x0, y0 + side),
+        ]
+    }
+
+    fn reversed(mut c: Vec<P>) -> Vec<P> {
+        c.reverse();
+        c
+    }
+
+    /// 八边形（近似圆，整数顶点），逆时针。
+    fn octagon(cx: i64, cy: i64, r: i64) -> Vec<P> {
+        let h = r * 5 / 12;
+        vec![
+            p(cx + r, cy - h),
+            p(cx + r, cy + h),
+            p(cx + h, cy + r),
+            p(cx - h, cy + r),
+            p(cx - r, cy + h),
+            p(cx - r, cy - h),
+            p(cx - h, cy - r),
+            p(cx + h, cy - r),
+        ]
+    }
+
+    fn poly(contours: &[Vec<P>]) -> Poly {
+        Poly::new(contours.to_vec(), false)
+    }
+
+    /// 铺铜：外框 + 每格一个方孔（顺时针）。
+    fn pour(cells: i64) -> Vec<Vec<P>> {
+        let mut contours = vec![square(0, 0, cells * 2_000)];
+        for j in 0..cells {
+            for i in 0..cells {
+                contours.push(reversed(square(i * 2_000 + 500, j * 2_000 + 500, 1_000)));
+            }
+        }
+        contours
+    }
+
+    fn arc_segs() -> Vec<Seg> {
+        let arc = Arc {
+            start: Point {
+                x: Nm(30_000),
+                y: Nm(0),
+            },
+            end: Point {
+                x: Nm(-30_000),
+                y: Nm(0),
+            },
+            center: Point { x: Nm(0), y: Nm(0) },
+            dir: ArcDir::Ccw,
+            full_circle: false,
+        };
+        let (chain, _) = arc_chain(&arc, p(0, 0)).expect("arc chain");
+        chain.windows(2).map(|w| (w[0], w[1])).collect()
+    }
+
+    #[test]
+    fn closest_pair_indexed_matches_full_scan() {
+        let short_a: Vec<Seg> = (0..40)
+            .map(|k| (p(k * 300, 0), p(k * 300 + 200, 90)))
+            .collect();
+        let short_b: Vec<Seg> = (0..40)
+            .map(|k| (p(k * 290 + 50, 700 + k % 3 * 40), p(k * 290 + 150, 650)))
+            .collect();
+        let cases: Vec<(Core, Core)> = vec![
+            (
+                Core::Poly(poly(&[saw(50, 50, 0, 1_000, 100)])),
+                Core::Poly(poly(&[reversed(saw(50, 50, 3_000, 1_250, -100))])),
+            ),
+            (
+                Core::Poly(poly(&pour(4))),
+                Core::Poly(poly(&[octagon(2_000 + 1_000, 2_000 + 1_000, 300)])),
+            ),
+            (
+                Core::Segs(arc_segs()),
+                Core::Poly(poly(&[saw(50, 50, 40_000, 31_000, 100)])),
+            ),
+            (Core::Segs(short_a), Core::Segs(short_b)),
+        ];
+        for (x, y) in &cases {
+            let near = core_distance(x, y, 1 << 40, 0)
+                .ok()
+                .flatten()
+                .map(|cd| cd.bound);
+            for (x, y) in [(x, y), (y, x)] {
+                let full = closest_pair_full(x.segments(), y.segments())
+                    .ok()
+                    .expect("full");
+                for limit in [search_limit(near), 0, 1, 1_000, i64::MAX] {
+                    let got = closest_pair(x.side(), y.side(), limit)
+                        .ok()
+                        .expect("indexed");
+                    assert_eq!(got, full, "limit {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn poly_poly_pruned_matches_full() {
+        let big = square(0, 0, 10_000);
+        let groups: Vec<(Contours, Contours)> = vec![
+            // 嵌套
+            (
+                vec![saw(20, 250, 0, 9_000, 500)],
+                vec![octagon(5_000, 4_000, 1_000)],
+            ),
+            // 边接触
+            (vec![big], vec![square(10_000, 2_000, 3_000)]),
+            // 交叉
+            (
+                vec![saw(20, 250, 0, 9_000, 500)],
+                vec![square(4_000, 8_000, 3_000)],
+            ),
+            // 分离
+            (pour(3), vec![octagon(3_000, 3_000, 200)]),
+            // 一侧 ≤ 32 条边（无索引）
+            (
+                vec![saw(20, 250, 0, 9_000, 500)],
+                vec![square(12_000, 12_000, 1_000)],
+            ),
+        ];
+        for (pc, qc) in &groups {
+            let (pp, qq) = (poly(pc), poly(qc));
+            for need2 in [-10, 0, 10] {
+                for ((a, ac), (b, bc)) in [((&pp, pc), (&qq, qc)), ((&qq, qc), (&pp, pc))] {
+                    let want = poly_poly_full((a, ac), (b, bc), 1 << 40, need2)
+                        .ok()
+                        .flatten()
+                        .map(|cd| (cd.bound, cd.deep));
+                    let got = poly_poly(a, b, 1 << 40, need2, false)
+                        .ok()
+                        .flatten()
+                        .map(|cd| (cd.bound, cd.deep));
+                    assert_eq!(got, want, "need2 {need2}");
+                }
+            }
+        }
+
+        // 同一次 Union 输出的形状（带孔外框与孔中的小块）：disjoint 与否 bound 相同
+        let subject = vec![
+            square(0, 0, 10_000),
+            reversed(square(2_000, 2_000, 6_000)),
+            square(4_000, 4_000, 2_000),
+            square(12_000, 0, 1_000),
+        ];
+        let input = CheckedEngineInput::new(subject).expect("in range");
+        let empty = CheckedEngineInput::new(Vec::new()).expect("empty");
+        let shapes = overlay_checked(input, empty, BoolOp::Subject, Fill::NonZero).expect("union");
+        assert_eq!(shapes.len(), 3);
+        let polys: Vec<Poly> = shapes
+            .iter()
+            .map(|s| {
+                let mut contours = vec![s.outer.clone()];
+                contours.extend(s.holes.iter().cloned());
+                Poly::new(contours, false)
+            })
+            .collect();
+        for a in &polys {
+            for b in &polys {
+                let bound = |disjoint| {
+                    poly_poly(a, b, 1 << 40, 0, disjoint)
+                        .ok()
+                        .flatten()
+                        .map(|cd| cd.bound)
+                };
+                assert_eq!(bound(true), bound(false));
+            }
+        }
+    }
+
+    #[test]
+    fn pair_budget_exhaustion_is_reported() {
+        // 100 条 45° 平行细线：宽 5 µm、间距 10 µm、长 10 mm，包围盒两两相交但不接触
+        let step = 14_142; // 10 µm·√2（沿 x 平移）
+        let items: Vec<Item> = (0..100)
+            .map(|k| Item {
+                polarity: Polarity::Dark,
+                shape: Shape::Stroke {
+                    from: Point {
+                        x: Nm(k * step),
+                        y: Nm(0),
+                    },
+                    to: Point {
+                        x: Nm(k * step + 7_071_068),
+                        y: Nm(7_071_068),
+                    },
+                    width: Nm(5_000),
+                },
+                origin: ItemOrigin {
+                    object: u32::try_from(k).expect("small"),
+                    instance: 0,
+                    pos: SrcPos {
+                        byte_start: 0,
+                        byte_end: 0,
+                        line: 1,
+                        col: 1,
+                    },
+                    aperture: None,
+                },
+            })
+            .collect();
+        let input = SpacingInput {
+            layer_path: "lines.gbr",
+            items: &items,
+            region_fill: None,
+            shapes: &[],
+        };
+        assert!(matches!(
+            pair_path(&input, 1_000),
+            Ok(Spacing::BudgetExceeded)
+        ));
+        // 预算足够时得到线距：10 µm 间距 − 5 µm 线宽
+        match pair_path(&input, u64::MAX) {
+            Ok(Spacing::Found(length)) => {
+                assert!(length.lower.0 <= 5_000 && 5_000 <= length.upper.0);
+            }
+            _ => panic!("expected a spacing"),
+        }
+    }
 
     #[test]
     fn with_exact_skips_zero_length_edges_in_step() {

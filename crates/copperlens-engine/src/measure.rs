@@ -18,7 +18,14 @@
 //! 2. FilePolarity = Negative，或 image_polarity 覆盖为 negative → measure_negative_layer_unsupported；
 //! 3. geometry 或展开结果 Blocked → measure_layer_geometry_blocked（message 引用上游诊断 id）；
 //! 4. compose 阻断（region 无效 / 填充歧义、预检越界等）→ 沿用 compose 的 geom_* 诊断，copper_area
-//!    与 min_spacing 都登记在它的 affected_outputs 中。
+//!    与 min_spacing 都登记在它的 affected_outputs 中；
+//! 5. 工作量预算（SEC-003）→ measure_work_budget_exceeded：compose 之前该层的展平顶点估计
+//!    （[`budget`]）超过 MEASURE_LAYER_VERTEX_MAX，或使一条命令的累计估计超过
+//!    MEASURE_PACKAGE_VERTEX_MAX 时，不调用 compose，copper_area / min_spacing 为 null；线距配对
+//!    求值次数超过 SPACING_PAIR_EVAL_MAX 时 min_spacing 为 null。
+//!
+//! 展开用一条命令共享的 WorkMeter（PACKAGE_WEIGHT_MAX，SEC-006），包级耗尽时按规则 3 阻断。未请求
+//! annular_ring 时各层的图元在该层测完后立即释放。
 //!
 //! 层被拒绝时 annular_ring 中该层的 min 同样为 null（同一条诊断登记 `layer:<path>/annular_ring`）。
 
@@ -27,6 +34,7 @@ pub mod certificate;
 pub mod config;
 
 mod annular;
+mod budget;
 mod spacing;
 mod uncertain;
 mod width;
@@ -34,10 +42,10 @@ mod width;
 use std::collections::BTreeSet;
 
 use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions, RegionFill};
-use copperlens_geom::expand::{expand_layer, ExpandBudget, Item};
+use copperlens_geom::expand::{self, ExpandBudget, Item, WorkMeter, PACKAGE_WEIGHT_MAX};
 use copperlens_geom::flatten::FLATTEN_TOLERANCE_NM;
 use copperlens_geom::polygon::SCALE_S;
-use copperlens_model::board::{BoardLayer, LayerContent};
+use copperlens_model::board::{BoardLayer, BoardModel, LayerContent};
 use copperlens_model::diag::{assign_ids, sort_diagnostics, DiagId, Diagnostic, MeasureCode};
 use copperlens_model::graphics::{FilePolarity, GerberDoc, GraphicsStream, ImagePolarity};
 use copperlens_model::interval::{nm_interval_from_scaled, BoundKind, Interval};
@@ -54,7 +62,8 @@ use crate::load::{load_board, LoadedBoard};
 
 use self::annular::{AnnularRing, CopperLayer};
 use self::area::{copper_area, file_start, Composition, CopperArea};
-use self::config::D_EMP_NM;
+use self::budget::layer_vertex_estimate;
+use self::config::{D_EMP_NM, MEASURE_LAYER_VERTEX_MAX, MEASURE_PACKAGE_VERTEX_MAX};
 use self::spacing::{min_spacing, SpacingInput};
 use self::uncertain::judge_length;
 use self::width::min_width;
@@ -295,6 +304,15 @@ impl Wants {
     }
 }
 
+/// 一条命令内跨层累计的状态：measure 产生的诊断、不参与测量的计数与两个包级计数器（展开权重、
+/// 展平顶点估计）。
+struct Tally {
+    produced: Vec<Diagnostic>,
+    excluded: Excluded,
+    expand_meter: WorkMeter,
+    work_meter: WorkMeter,
+}
+
 /// `copperlens measure` / `pcb_measure`。
 pub fn run(req: &MeasureRequest) -> Result<CommandOutput, CommandError> {
     let LoadedBoard {
@@ -302,37 +320,19 @@ pub fn run(req: &MeasureRequest) -> Result<CommandOutput, CommandError> {
         mut diagnostics,
     } = load_board(&req.inputs, &req.overrides)?;
     let wants = Wants::new(&req.only);
-    let filter: BTreeSet<&str> = req.layer.iter().map(String::as_str).collect();
-    let mut selected: Vec<(&BoardLayer, LayerRole)> = board
-        .layers
-        .iter()
-        .filter_map(|layer| {
-            let role = *layer.identity.role.known()?;
-            let picked =
-                role.is_copper() && (filter.is_empty() || filter.contains(layer.path.as_str()));
-            picked.then_some((layer, role))
-        })
-        .collect();
-    selected.sort_by(|a, b| a.0.path.as_bytes().cmp(b.0.path.as_bytes()));
-
-    let mut produced = Vec::new();
-    let mut excluded = Excluded::default();
-    let mut layers = Vec::with_capacity(selected.len());
-    let mut expanded = Vec::with_capacity(selected.len());
-    for (layer, role) in selected {
-        let fill = region_fill(&req.overrides, &layer.path);
-        let (measure, geometry) = measure_layer(
-            layer,
-            role,
-            fill,
-            wants,
-            &diagnostics,
-            &mut produced,
-            &mut excluded,
-        );
-        layers.push(measure);
-        expanded.push((layer.path.as_str(), geometry));
-    }
+    let mut tally = Tally {
+        produced: Vec::new(),
+        excluded: Excluded::default(),
+        expand_meter: WorkMeter::new(PACKAGE_WEIGHT_MAX),
+        work_meter: WorkMeter::new(MEASURE_PACKAGE_VERTEX_MAX),
+    };
+    let (layers, expanded) = measure_layers(&board, req, wants, &diagnostics, &mut tally);
+    debug_assert!(wants.annular || retained_geometry_layers(&expanded) == 0);
+    let Tally {
+        mut produced,
+        mut excluded,
+        ..
+    } = tally;
 
     let annular_ring = wants.annular.then(|| {
         let copper: Vec<CopperLayer<'_>> = expanded
@@ -363,6 +363,86 @@ pub fn run(req: &MeasureRequest) -> Result<CommandOutput, CommandError> {
     Ok(CommandOutput::new(&data, diagnostics)?.with_flatten_tolerance_nm(FLATTEN_TOLERANCE_NM))
 }
 
+/// 逐个测量所选铜层（LayerRole 为 copper_*，按 --layer 过滤，path 字节序）；只在请求了 annular_ring
+/// 时保留各层的几何（否则该层的图元在测完后立即释放，SEC-006）。
+fn measure_layers<'b>(
+    board: &'b BoardModel,
+    req: &MeasureRequest,
+    wants: Wants,
+    upstream: &[Diagnostic],
+    tally: &mut Tally,
+) -> (Vec<LayerMeasure>, Vec<(&'b str, Geometry<'b>)>) {
+    let filter: BTreeSet<&str> = req.layer.iter().map(String::as_str).collect();
+    let mut selected: Vec<(&BoardLayer, LayerRole)> = board
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            let role = *layer.identity.role.known()?;
+            let picked =
+                role.is_copper() && (filter.is_empty() || filter.contains(layer.path.as_str()));
+            picked.then_some((layer, role))
+        })
+        .collect();
+    selected.sort_by(|a, b| a.0.path.as_bytes().cmp(b.0.path.as_bytes()));
+
+    let mut layers = Vec::with_capacity(selected.len());
+    let mut expanded = Vec::with_capacity(selected.len());
+    for (layer, role) in selected {
+        let fill = region_fill(&req.overrides, &layer.path);
+        let (measure, geometry) = measure_layer(layer, role, fill, wants, upstream, tally);
+        layers.push(measure);
+        expanded.push((
+            layer.path.as_str(),
+            if wants.annular { geometry } else { None },
+        ));
+    }
+    (layers, expanded)
+}
+
+/// 为 annular_ring 保留了几何（图元）的层数。
+fn retained_geometry_layers(expanded: &[(&str, Geometry<'_>)]) -> usize {
+    expanded.iter().filter(|(_, g)| g.is_some()).count()
+}
+
+/// 单层 / 包级展平顶点预算：estimate > layer_max 时不计费；否则计入 meter（原子，失败时 used 不变）。
+/// 失败时返回 meter 的剩余额度。
+fn charge_layer_work(meter: &mut WorkMeter, estimate: u64, layer_max: u64) -> Result<(), u64> {
+    if estimate > layer_max {
+        return Err(meter.remaining());
+    }
+    meter.charge(estimate).map_err(|_| meter.remaining())
+}
+
+/// compose 之前的工作量预算检查；超出时输出 measure_work_budget_exceeded（阻断请求了的
+/// copper_area / min_spacing）并返回 false。
+fn within_work_budget(
+    path: &str,
+    wants: Wants,
+    items: &[Item],
+    work_meter: &mut WorkMeter,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let estimate = layer_vertex_estimate(items);
+    let Err(remaining) = charge_layer_work(work_meter, estimate, MEASURE_LAYER_VERTEX_MAX) else {
+        return true;
+    };
+    let blocked = [(wants.area, "copper_area"), (wants.spacing, "min_spacing")]
+        .into_iter()
+        .filter(|(wanted, _)| *wanted)
+        .map(|(_, field)| format!("layer:{path}/{field}"));
+    diags.push(
+        Diagnostic::new(
+            MeasureCode::WorkBudgetExceeded,
+            format!(
+                "layer {path} needs about {estimate} flattened vertices for copper_area / min_spacing, over the measure work budget ({MEASURE_LAYER_VERTEX_MAX} per layer, {remaining} left in this command); these measurements are not computed"
+            ),
+        )
+        .with_span(file_start(path))
+        .blocking(blocked),
+    );
+    false
+}
+
 /// 该文件的 region_fill 覆盖（load_board 已校验取值）。
 fn region_fill(overrides: &[FileOverride], path: &str) -> Option<RegionFill> {
     let value = overrides
@@ -385,9 +465,14 @@ fn measure_layer<'a>(
     fill: Option<RegionFill>,
     wants: Wants,
     upstream: &[Diagnostic],
-    diags: &mut Vec<Diagnostic>,
-    excluded: &mut Excluded,
+    tally: &mut Tally,
 ) -> (LayerMeasure, Geometry<'a>) {
+    let Tally {
+        produced: diags,
+        excluded,
+        expand_meter,
+        work_meter,
+    } = tally;
     let path = layer.path.as_str();
     let mut out = LayerMeasure {
         path: layer.path.clone(),
@@ -418,7 +503,7 @@ fn measure_layer<'a>(
             return (out, None);
         }
     };
-    let expanded = expand_layer(path, stream, &ExpandBudget::DEFAULT);
+    let expanded = expand::expand_layer_metered(path, stream, &ExpandBudget::DEFAULT, expand_meter);
     diags.extend(expanded.diagnostics);
     let items = match expanded.items {
         ResultValue::Known(items) => items,
@@ -441,7 +526,7 @@ fn measure_layer<'a>(
         excluded.non_round_draws += outcome.excluded_draws;
         out.min_width = Some(outcome.min_width);
     }
-    if wants.area || wants.spacing {
+    if (wants.area || wants.spacing) && within_work_budget(path, wants, &items, work_meter, diags) {
         let composed = compose_layer(
             &items,
             &ComposeOptions {
@@ -545,7 +630,84 @@ fn id_list(ids: &[DiagId]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MeasureValue, NotApplicable};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use copperlens_geom::expand::WorkMeter;
+    use copperlens_spec::request::{MeasureKind, MeasureRequest};
+
+    use super::{
+        charge_layer_work, measure_layers, retained_geometry_layers, Excluded, MeasureValue,
+        NotApplicable, Tally, Wants,
+    };
+    use crate::load::load_board;
+
+    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, text).expect("write test file");
+        path
+    }
+
+    fn copper(layer: &str, side: &str, body: &str) -> String {
+        format!("%TF.FileFunction,Copper,{layer},{side}*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.6*%\nD10*\n{body}M02*\n")
+    }
+
+    /// 2 个铜层 + 1 个 Excellon 的包上，run() 为 annular_ring 保留几何的层数。
+    fn retained_layers(only: &[MeasureKind]) -> usize {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let drill = "M48\n;FORMAT={-:-/ absolute / metric / decimal}\n; #@! TF.FileFunction,Plated,1,2,PTH\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nX1.0Y1.0\nM30\n";
+        let inputs = vec![
+            write(
+                dir.path(),
+                "top.gbr",
+                &copper("L1", "Top", "X1000000Y1000000D03*\n"),
+            ),
+            write(
+                dir.path(),
+                "bot.gbr",
+                &copper("L2", "Bot", "X1000000Y1000000D03*\n"),
+            ),
+            write(dir.path(), "pth.drl", drill),
+        ];
+        let req = MeasureRequest {
+            inputs,
+            overrides: Vec::new(),
+            only: only.to_vec(),
+            layer: Vec::new(),
+        };
+        let loaded = load_board(&req.inputs, &req.overrides).expect("loads");
+        let mut tally = Tally {
+            produced: Vec::new(),
+            excluded: Excluded::default(),
+            expand_meter: WorkMeter::new(u64::MAX),
+            work_meter: WorkMeter::new(u64::MAX),
+        };
+        let wants = Wants::new(&req.only);
+        let (layers, expanded) =
+            measure_layers(&loaded.board, &req, wants, &loaded.diagnostics, &mut tally);
+        assert_eq!(layers.len(), 2);
+        retained_geometry_layers(&expanded)
+    }
+
+    #[test]
+    fn unrequested_annular_retains_no_layer_items() {
+        assert_eq!(retained_layers(&[MeasureKind::CopperArea]), 0);
+        assert_eq!(retained_layers(&MeasureKind::ALL), 2);
+    }
+
+    #[test]
+    fn package_vertex_meter_blocks_third_layer() {
+        let mut meter = WorkMeter::new(1_000);
+        assert_eq!(charge_layer_work(&mut meter, 400, 500), Ok(()));
+        assert_eq!(charge_layer_work(&mut meter, 400, 500), Ok(()));
+        assert_eq!(charge_layer_work(&mut meter, 400, 500), Err(200));
+        assert_eq!(meter.used(), 800);
+
+        // 单层上限先于包级计费
+        let mut fresh = WorkMeter::new(1_000);
+        assert_eq!(charge_layer_work(&mut fresh, 600, 500), Err(1_000));
+        assert_eq!(fresh.used(), 0);
+    }
 
     #[test]
     fn measure_value_serializes_three_states() {
