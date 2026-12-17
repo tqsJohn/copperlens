@@ -1,11 +1,12 @@
 //! annular_ring：镀铜孔在各铜层焊盘上的环宽。所有者：TASK-016
 //!
-//! 孔取自全部 Excellon 文件的钻孔（tool 直径 Known）：槽孔计入 excluded.slots，NonPlated 孔计入
-//! excluded.nonplated_holes，镀铜未知的孔单独汇总到 unknown_plating（每个文件一条
+//! 孔取自全部 Excellon 文件的钻孔：槽孔计入 excluded.slots，NonPlated 孔（含 tool 直径 Blocked 的）
+//! 计入 excluded.nonplated_holes，镀铜未知的孔单独汇总到 unknown_plating（每个文件一条
 //! measure_annular_plating_unknown，resolve_with drill_plating）。钻孔格式的判定先于焊盘查找：任一
 //! 钻孔文件的格式 Blocked（或孔位 Blocked）时 annular_ring 直接为 null，并输出
 //! measure_annular_drill_format_blocked（resolve_with 取自上游的 excellon_format 候选），与是否存在
-//! 铜层无关。
+//! 铜层无关。镀铜或镀铜未知的孔所用 tool 不在 tool 表中或直径 Blocked 时，这些孔可能是最小值，
+//! annular_ring 同样为 null（每个文件一条 measure_annular_tool_diameter_blocked，引用上游诊断 id）。
 //!
 //! 焊盘 = 铜层上包含孔心的 Dark flash 图元（不含 draw 与 region；包含判定精确，边界上算包含）。
 //! Q = 2·环宽（2 倍缩放单位）：
@@ -20,17 +21,20 @@
 //!   "polygon_e6"，否则 "boolean_e6"。合成结果不含孔心（被 Clear 挖去）时按没有焊盘处理。
 //!
 //! per_layer 为每个铜层上全部镀铜孔的最小值与已测孔数；plated / unknown_plating 为全部铜层的最小值；
-//! 每层没有焊盘包含孔心的镀铜孔汇总为一条 measure_hole_without_pad（warning）。被拒绝出数的层 min
-//! 为 null（其拒绝诊断登记了 `layer:<path>/annular_ring`）。
+//! 没有候选时为 `{"not_applicable": "no_measured_holes"}`。每层没有焊盘包含孔心的镀铜孔汇总为一条
+//! measure_hole_without_pad（warning）。被拒绝出数的层 min 为 null（其拒绝诊断登记了
+//! `layer:<path>/annular_ring`）；子集上的最小值不能冒充全板最小值，所以有被拒绝的层时，对应类别
+//! 有孔的 plated / unknown_plating 也为 null，并在该层的拒绝诊断中追加
+//! `board:board/annular_ring/plated`（或 `/unknown_plating`）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions};
 use copperlens_geom::distance::{point_point_dist2, point_seg_dist, DistBound};
 use copperlens_geom::expand::{Exposure, Item, Shape};
 use copperlens_geom::index::ItemIndex;
 use copperlens_model::board::{BoardModel, LayerContent};
-use copperlens_model::diag::{CommonCode, Diagnostic, MeasureCode, ResolveArg};
+use copperlens_model::diag::{CommonCode, DiagId, Diagnostic, MeasureCode, ResolveArg};
 use copperlens_model::drill::{DrillDoc, Plating};
 use copperlens_model::graphics::{BBox, GraphicsStream, Polarity, SrcPos};
 use copperlens_model::interval::BoundKind;
@@ -43,10 +47,12 @@ use super::area::file_start;
 use super::config::D_EMP_NM;
 use super::spacing::{scale, scaled, shift, Deviations, Poly, P};
 use super::width::draw_positions;
-use super::{id_list, Candidate, Length, MinTracker};
+use super::{id_list, Candidate, Length, MeasureValue, MinTracker, NotApplicable};
 
 /// annular_ring 的输出路径。
 const OUTPUT: &str = "board:board/annular_ring";
+const PLATED_OUTPUT: &str = "board:board/annular_ring/plated";
+const UNKNOWN_OUTPUT: &str = "board:board/annular_ring/unknown_plating";
 
 /// 一个铜层：path 与可测量时的图形流和展开图元（被拒绝出数的层为 None）。
 pub(super) struct CopperLayer<'a> {
@@ -57,8 +63,8 @@ pub(super) struct CopperLayer<'a> {
 /// annular_ring 的输出。
 #[derive(Debug, Serialize)]
 pub(super) struct AnnularRing {
-    plated: Option<Length>,
-    unknown_plating: Option<Length>,
+    plated: MeasureValue<Length>,
+    unknown_plating: MeasureValue<Length>,
     per_layer: Vec<PerLayer>,
 }
 
@@ -66,8 +72,16 @@ pub(super) struct AnnularRing {
 #[derive(Debug, Serialize)]
 struct PerLayer {
     path: String,
-    min: Option<Length>,
+    min: MeasureValue<Length>,
     hole_count: u64,
+}
+
+/// 一个钻孔文件中 tool 直径未定的镀铜 / 镀铜未知孔：孔数、tool 号、上游诊断 id 与第一个孔的位置。
+struct BlockedTools {
+    holes: u64,
+    tools: BTreeSet<u32>,
+    ids: BTreeSet<DiagId>,
+    first: SrcPos,
 }
 
 /// annular_ring 与排除计数；ring 为 None 时输出 null（diags 中有阻断诊断）。
@@ -122,16 +136,31 @@ pub(super) fn annular_ring(
     let mut plated = Vec::new();
     let mut unknown = Vec::new();
     let (mut slots, mut nonplated_holes) = (0u64, 0u64);
+    let mut blocked: BTreeMap<&str, BlockedTools> = BTreeMap::new();
     for &(path, doc) in &drills {
         if let ResultValue::Known(s) = &doc.slots {
             slots += s.len() as u64;
         }
         let mut unknown_here = 0u64;
         for hit in doc.hits.known().into_iter().flatten() {
-            let Some(tool) = doc.tools.get(&hit.tool) else {
-                continue;
-            };
-            let Some(diameter) = tool.diameter.known() else {
+            let tool = doc.tools.get(&hit.tool);
+            let diameter = tool.and_then(|t| t.diameter.known());
+            let (Some(tool), Some(diameter)) = (tool, diameter) else {
+                if tool.is_some_and(|t| t.plating.value == Plating::NonPlated) {
+                    nonplated_holes += 1;
+                    continue;
+                }
+                let entry = blocked.entry(path).or_insert_with(|| BlockedTools {
+                    holes: 0,
+                    tools: BTreeSet::new(),
+                    ids: BTreeSet::new(),
+                    first: hit.pos,
+                });
+                entry.holes += 1;
+                entry.tools.insert(hit.tool);
+                if let Some(ResultValue::Blocked(ids)) = tool.map(|t| &t.diameter) {
+                    entry.ids.extend(ids.iter().cloned());
+                }
                 continue;
             };
             let hole = Hole {
@@ -152,6 +181,17 @@ pub(super) fn annular_ring(
         if unknown_here > 0 {
             diags.push(plating_unknown(path, unknown_here));
         }
+    }
+
+    if !blocked.is_empty() {
+        for (path, b) in &blocked {
+            diags.push(tool_diameter_blocked(path, b, &drills));
+        }
+        return AnnularOutcome {
+            ring: None,
+            slots,
+            nonplated_holes,
+        };
     }
 
     match measure_all(layers, &plated, &unknown, diags) {
@@ -218,6 +258,33 @@ fn drills_blocked(
     blocked
 }
 
+/// 一个钻孔文件中 tool 直径未定的镀铜 / 镀铜未知孔：阻断 annular_ring，message 引用上游诊断 id。
+fn tool_diameter_blocked(path: &str, b: &BlockedTools, drills: &[(&str, &DrillDoc)]) -> Diagnostic {
+    let tools: Vec<String> = b.tools.iter().map(|t| format!("T{t}")).collect();
+    let ids: Vec<DiagId> = b.ids.iter().cloned().collect();
+    let doc = drills.iter().find(|(p, _)| *p == path).map(|(_, d)| *d);
+    let mut reasons = Vec::new();
+    if !ids.is_empty() {
+        reasons.push(format!("see {}", id_list(&ids)));
+    }
+    for t in &b.tools {
+        if doc.is_some_and(|d| !d.tools.contains_key(t)) {
+            reasons.push(format!("tool T{t} is not in the tool table"));
+        }
+    }
+    Diagnostic::new(
+        MeasureCode::AnnularToolDiameterBlocked,
+        format!(
+            "{} plated or unknown-plating hole(s) in {path} use tool(s) {} whose diameter is not determined ({}); annular_ring is not computed",
+            b.holes,
+            tools.join(", "),
+            reasons.join("; ")
+        ),
+    )
+    .with_span(b.first.to_span(path))
+    .blocking([OUTPUT])
+}
+
 fn plating_unknown(path: &str, count: u64) -> Diagnostic {
     let d = Diagnostic::new(
         MeasureCode::AnnularPlatingUnknown,
@@ -249,13 +316,15 @@ fn measure_all(
     // 候选的位置与证据，按 Candidate.pair.0 取回
     let mut found: Vec<(Point, Vec<Span>)> = Vec::new();
     let mut per_layer = Vec::with_capacity(layers.len());
+    let mut rejected: Vec<&str> = Vec::new();
     for (li, layer) in layers.iter().enumerate() {
         let Some((stream, items)) = layer.geometry else {
             per_layer.push(PerLayer {
                 path: layer.path.to_owned(),
-                min: None,
+                min: MeasureValue::Blocked,
                 hole_count: 0,
             });
+            rejected.push(layer.path);
             continue;
         };
         let pads = Pads::new(layer.path, stream, items);
@@ -315,20 +384,43 @@ fn measure_all(
             hole_count,
         });
     }
-    Some(AnnularRing {
+    let mut ring = AnnularRing {
         plated: finish(overall, &found)?,
         unknown_plating: finish(overall_unknown, &found)?,
         per_layer,
-    })
+    };
+    // 被拒绝的层上可能有更小的环宽：该类别有孔时，全板最小值不能取自其余层
+    if !rejected.is_empty() {
+        for (holes, value, output) in [
+            (plated, &mut ring.plated, PLATED_OUTPUT),
+            (unknown, &mut ring.unknown_plating, UNKNOWN_OUTPUT),
+        ] {
+            if holes.is_empty() {
+                continue;
+            }
+            *value = MeasureValue::Blocked;
+            let layer_outputs: Vec<String> = rejected
+                .iter()
+                .map(|p| format!("layer:{p}/annular_ring"))
+                .collect();
+            for d in diags.iter_mut() {
+                let rejects = d.affected_outputs.iter().any(|o| layer_outputs.contains(o));
+                if rejects && !d.affected_outputs.iter().any(|o| o == output) {
+                    d.affected_outputs.push(output.to_owned());
+                }
+            }
+        }
+    }
+    Some(ring)
 }
 
-/// 没有候选时为 Some(None)；溢出时为 None。
-fn finish(tracker: MinTracker, found: &[(Point, Vec<Span>)]) -> Option<Option<Length>> {
+/// 没有候选时为 NotApplicable(NoMeasuredHoles)；溢出时为 None。
+fn finish(tracker: MinTracker, found: &[(Point, Vec<Span>)]) -> Option<MeasureValue<Length>> {
     let Some(best) = tracker.best() else {
-        return Some(None);
+        return Some(MeasureValue::NotApplicable(NotApplicable::NoMeasuredHoles));
     };
     let (location, evidence) = found.get(best.pair.0)?.clone();
-    tracker.finish(location, evidence).map(Some)
+    tracker.finish(location, evidence).map(MeasureValue::Known)
 }
 
 /// 一个铜层上的焊盘（Dark flash 图元）与 Clear 图元的索引。

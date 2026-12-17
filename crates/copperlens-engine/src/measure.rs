@@ -7,6 +7,10 @@
 //! 2·⌊X⌋ + [X 非整数]，严格落在 (2⌊X⌋, 2⌊X⌋ + 2) 内，不会跨过 round-half-even 的分界），
 //! 所以无理数距离的 value 也精确。uncertain 按 D5-4 判定（[`uncertain`]）。
 //!
+//! 每个字段为三态 [`MeasureValue`]：Known 为结果对象；NotApplicable 为 `{"not_applicable": reason}`
+//! （没有圆光圈 draw、不足两个岛、没有已测孔）；Blocked 为 null，且必有一条诊断的 affected_outputs
+//! 登记该字段。未请求的字段省略。
+//!
 //! 拒绝出数（字段为 null，诊断的 affected_outputs 为 `layer:<path>/<字段>`）：
 //!
 //! 1. image_polarity Blocked → measure_image_polarity_negative（候选与 resolve_with 取自上游
@@ -43,7 +47,8 @@ use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, Span};
 use copperlens_spec::envelope::{CommandError, CommandOutput};
 use copperlens_spec::request::{MeasureKind, MeasureRequest};
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
 use crate::load::{load_board, LoadedBoard};
 
@@ -53,6 +58,42 @@ use self::config::D_EMP_NM;
 use self::spacing::{min_spacing, SpacingInput};
 use self::uncertain::judge_length;
 use self::width::min_width;
+
+/// measure 字段的三态（ARCH-008）：Known(v) 序列化为 v；NotApplicable(reason) 序列化为
+/// `{"not_applicable": reason}`；Blocked 序列化为 null。Blocked 不携带 DiagId（measure 的诊断 id 在
+/// run 末尾才分配），与诊断的关联由诊断 affected_outputs 中登记的字段路径表达。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeasureValue<T> {
+    Known(T),
+    NotApplicable(NotApplicable),
+    Blocked,
+}
+
+/// 字段不适用的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotApplicable {
+    /// 该层没有可测线宽的圆光圈 draw。
+    NoRoundDraws,
+    /// 铜岛少于 2 个。
+    FewerThanTwoIslands,
+    /// 没有可测的孔 / 焊盘对。
+    NoMeasuredHoles,
+}
+
+impl<T: Serialize> Serialize for MeasureValue<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            MeasureValue::Known(v) => v.serialize(s),
+            MeasureValue::NotApplicable(reason) => {
+                let mut map = s.serialize_map(Some(1))?;
+                map.serialize_entry("not_applicable", reason)?;
+                map.end()
+            }
+            MeasureValue::Blocked => s.serialize_none(),
+        }
+    }
+}
 
 /// 长度类测量结果（nm）：区间、uncertain 判定、方法、位置与证据 span。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -188,23 +229,24 @@ impl MinTracker {
 #[derive(Debug, Serialize)]
 struct MeasureData {
     layers: Vec<LayerMeasure>,
-    /// 未请求时省略；Some(None) 为 null（钻孔格式 / 孔位 Blocked）。
+    /// 未请求时省略；Blocked 为 null（钻孔格式 / 孔位 / 镀铜孔的 tool 直径 Blocked）。
     #[serde(skip_serializing_if = "Option::is_none")]
-    annular_ring: Option<Option<AnnularRing>>,
+    annular_ring: Option<MeasureValue<AnnularRing>>,
     excluded: Excluded,
 }
 
-/// 一个铜层的测量结果；未请求的字段省略，被拒绝或不适用的字段为 null。
+/// 一个铜层的测量结果：未请求的字段省略；被拒绝的字段为 null（Blocked）；不适用的字段为
+/// `{"not_applicable": reason}`。
 #[derive(Debug, Serialize)]
 struct LayerMeasure {
     path: String,
     role: LayerRole,
     #[serde(skip_serializing_if = "Option::is_none")]
-    copper_area: Option<Option<CopperArea>>,
+    copper_area: Option<MeasureValue<CopperArea>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    min_width: Option<Option<Length>>,
+    min_width: Option<MeasureValue<Length>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    min_spacing: Option<Option<Length>>,
+    min_spacing: Option<MeasureValue<Length>>,
 }
 
 /// 不参与测量的对象计数。
@@ -305,7 +347,9 @@ pub fn run(req: &MeasureRequest) -> Result<CommandOutput, CommandError> {
         let outcome = annular::annular_ring(&board, &diagnostics, &copper, &mut produced);
         excluded.slots = outcome.slots;
         excluded.nonplated_holes = outcome.nonplated_holes;
-        outcome.ring
+        outcome
+            .ring
+            .map_or(MeasureValue::Blocked, MeasureValue::Known)
     });
 
     diagnostics.extend(produced);
@@ -348,9 +392,9 @@ fn measure_layer<'a>(
     let mut out = LayerMeasure {
         path: layer.path.clone(),
         role,
-        copper_area: wants.area.then_some(None),
-        min_width: wants.width.then_some(None),
-        min_spacing: wants.spacing.then_some(None),
+        copper_area: wants.area.then_some(MeasureValue::Blocked),
+        min_width: wants.width.then_some(MeasureValue::Blocked),
+        min_spacing: wants.spacing.then_some(MeasureValue::Blocked),
     };
     let outputs = wants.layer_outputs(path);
     let stream = match &layer.content {
@@ -425,7 +469,9 @@ fn measure_layer<'a>(
                 sliver_minus: composed.sliver_minus,
             };
             if wants.area {
-                out.copper_area = Some(copper_area(path, &items, fill, composition, diags));
+                // None 时 geom_area_overflow 已阻断 copper_area
+                let area = copper_area(path, &items, fill, composition, diags);
+                out.copper_area = Some(area.map_or(MeasureValue::Blocked, MeasureValue::Known));
             }
             if wants.spacing {
                 let input = SpacingInput {
@@ -495,4 +541,22 @@ fn reject(path: &str, doc: &GerberDoc, upstream: &[Diagnostic]) -> Option<Diagno
 fn id_list(ids: &[DiagId]) -> String {
     let names: Vec<&str> = ids.iter().map(|id| id.0.as_str()).collect();
     names.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MeasureValue, NotApplicable};
+
+    #[test]
+    fn measure_value_serializes_three_states() {
+        let text = |v: &MeasureValue<u8>| serde_json::to_string(v).expect("serializes");
+        assert_eq!(text(&MeasureValue::Known(1)), "1");
+        assert_eq!(
+            text(&MeasureValue::NotApplicable(
+                NotApplicable::FewerThanTwoIslands
+            )),
+            r#"{"not_applicable":"fewer_than_two_islands"}"#
+        );
+        assert_eq!(text(&MeasureValue::Blocked), "null");
+    }
 }
