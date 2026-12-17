@@ -11,7 +11,9 @@
 //! 全程用 typed 结构 + RawValue 序列化，不经 `serde_json::Value` / `json!`（G2：那会把 area_mm2
 //! 之类的 RawValue 数字转成浮点文本）。
 
-use copperlens_model::diag::{assign_ids, sort_diagnostics, Diagnostic};
+use copperlens_model::diag::{
+    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, DIAG_RESPONSE_NONBLOCKING_MAX,
+};
 use copperlens_model::error::ErrorCode;
 use copperlens_model::json::AreaQuantum;
 use serde::Serialize;
@@ -139,7 +141,8 @@ struct ErrorEnvelope<'a> {
     hint: &'static str,
 }
 
-/// 成功信封的紧凑 JSON：先 sort_diagnostics + assign_ids，status 由 [`status_of`] 决定。
+/// 成功信封的紧凑 JSON：先 sort_diagnostics + assign_ids，再由 [`cap_response`] 限制不阻断诊断
+/// 的条数，status 由 [`status_of`] 决定。
 ///
 /// 诊断序列化可能失败（如 ConsequenceValue::Int 超出 2^53−1），此时返回 internal 错误。
 pub fn success_json(command: &str, out: CommandOutput) -> Result<String, CommandError> {
@@ -150,6 +153,7 @@ pub fn success_json(command: &str, out: CommandOutput) -> Result<String, Command
     } = out;
     sort_diagnostics(&mut diagnostics);
     assign_ids(&mut diagnostics);
+    cap_response(&mut diagnostics);
     let envelope = Envelope {
         ok: true,
         status: status_of(&diagnostics),
@@ -167,6 +171,35 @@ pub fn success_json(command: &str, out: CommandOutput) -> Result<String, Command
     serde_json::to_string(&envelope).map_err(|e| {
         CommandError::internal(format!("failed to serialize the {command} result: {e}"))
     })
+}
+
+/// 信封兜底：按当前顺序保留全部阻断诊断与前 DIAG_RESPONSE_NONBLOCKING_MAX 条不阻断诊断，
+/// 有丢弃时追加一条 diagnostics_truncated。
+///
+/// 在 assign_ids 之后执行且只删除不阻断诊断：data 中 Blocked 引用的都是阻断诊断，必然保留，
+/// 保留诊断的 id 不变（不重新分配）。
+fn cap_response(diagnostics: &mut Vec<Diagnostic>) {
+    let mut nonblocking = 0usize;
+    diagnostics.retain(|d| {
+        if !d.affected_outputs.is_empty() {
+            return true;
+        }
+        nonblocking += 1;
+        nonblocking <= DIAG_RESPONSE_NONBLOCKING_MAX
+    });
+    let dropped = nonblocking.saturating_sub(DIAG_RESPONSE_NONBLOCKING_MAX);
+    if dropped == 0 {
+        return;
+    }
+    let mut truncated = Diagnostic::new(
+        CommonCode::DiagnosticsTruncated,
+        format!(
+            "{dropped} more non-blocking diagnostic(s) are not listed; the response keeps every blocking diagnostic and the first {DIAG_RESPONSE_NONBLOCKING_MAX} others"
+        ),
+    );
+    truncated.id = DiagId("diagnostics_truncated@-".to_owned());
+    diagnostics.push(truncated);
+    sort_diagnostics(diagnostics);
 }
 
 /// 失败信封的紧凑 JSON；hint 取自 `ErrorCode::hint()`。

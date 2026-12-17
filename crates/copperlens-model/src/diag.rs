@@ -13,7 +13,7 @@
 //!  "affected_outputs":[".."],"resolve_with":[..]}
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Serialize, Serializer};
 
@@ -435,4 +435,89 @@ pub fn assign_ids(diags: &mut [Diagnostic]) {
             format!("{base}#{count}")
         });
     }
+}
+
+/// 生产方按 (文件, code) 保留的诊断条数上限，超出部分只计数（见 [`DiagCap`]）。
+pub const DIAG_PER_CODE_MAX: usize = 100;
+
+/// 一次响应保留的不阻断诊断条数上限（阻断诊断全部保留）。
+pub const DIAG_RESPONSE_NONBLOCKING_MAX: usize = 1000;
+
+/// [`DiagCap`] 截断的一组诊断：code、第一条被截断者的首个 span 与被截断的条数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suppressed {
+    pub code: DiagCode,
+    pub first: Option<Span>,
+    pub count: u64,
+}
+
+/// 一个 (path, code) 组的截断状态。
+#[derive(Debug)]
+struct CapGroup {
+    code: DiagCode,
+    kept: usize,
+    covered: BTreeSet<String>,
+    first: Option<Span>,
+    count: u64,
+}
+
+/// 按 (首个 span 的 path, code) 分组的诊断截断器。
+///
+/// 每组前 `max` 条保留；之后的诊断只有在不阻断、或其 affected_outputs 已全部被同组保留的
+/// 诊断覆盖时才截断（只计数），因此任何 Blocked 字段都不会丢失阻断来源。
+#[derive(Debug, Default)]
+pub struct DiagCap {
+    groups: BTreeMap<(String, &'static str), CapGroup>,
+}
+
+impl DiagCap {
+    /// 登记一条诊断：返回 true 表示保留，false 表示截断（已计数）。
+    pub fn admit(&mut self, d: &Diagnostic, max: usize) -> bool {
+        let first_span = d.spans.first();
+        let path = first_span.map_or("", |span| span.path.as_str());
+        let group = self
+            .groups
+            .entry((path.to_owned(), d.code.as_str()))
+            .or_insert_with(|| CapGroup {
+                code: d.code,
+                kept: 0,
+                covered: BTreeSet::new(),
+                first: None,
+                count: 0,
+            });
+        let covered = d
+            .affected_outputs
+            .iter()
+            .all(|output| group.covered.contains(output));
+        if group.kept >= max && covered {
+            if group.count == 0 {
+                group.first = first_span.cloned();
+            }
+            group.count += 1;
+            return false;
+        }
+        group.kept += 1;
+        group.covered.extend(d.affected_outputs.iter().cloned());
+        true
+    }
+
+    /// 被截断的各组，按组键（path, code）顺序，只含确有截断的组。
+    pub fn suppressed(self) -> Vec<Suppressed> {
+        self.groups
+            .into_values()
+            .filter(|group| group.count > 0)
+            .map(|group| Suppressed {
+                code: group.code,
+                first: group.first,
+                count: group.count,
+            })
+            .collect()
+    }
+}
+
+/// 按输入顺序逐条经 [`DiagCap::admit`] 截断：返回保留的诊断与被截断的各组。
+pub fn cap_per_code(diags: Vec<Diagnostic>, max: usize) -> (Vec<Diagnostic>, Vec<Suppressed>) {
+    let mut cap = DiagCap::default();
+    let kept = diags.into_iter().filter(|d| cap.admit(d, max)).collect();
+    (kept, cap.suppressed())
 }

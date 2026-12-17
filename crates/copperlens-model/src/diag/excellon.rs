@@ -38,5 +38,7 @@ crate::diag_codes! {
         UnknownCommand => ("excellon_unknown_command", Warning, []),
         /// 用户覆盖与文件声明不同，以覆盖为准。
         OverrideApplied => ("excellon_override_applied", Info, []),
+        /// 同一文件同一 code 的诊断（或未知命令的种类）超过上限，其余只计数不列出。
+        DiagnosticsSuppressed => ("excellon_diagnostics_suppressed", Info, []),
     }
 }

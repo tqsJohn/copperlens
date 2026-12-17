@@ -8,5 +8,7 @@ crate::diag_codes! {
         DecimalOutOfRange => ("decimal_out_of_range", Error, []),
         DecimalSyntaxInvalid => ("decimal_syntax_invalid", Error, []),
         ArithmeticOverflow => ("arithmetic_overflow", Error, []),
+        /// 响应中的不阻断诊断超过上限，其余未列出（信封兜底）。
+        DiagnosticsTruncated => ("diagnostics_truncated", Info, []),
     }
 }

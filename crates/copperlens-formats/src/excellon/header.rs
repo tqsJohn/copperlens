@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use copperlens_model::attrs::FileAttribute;
 use copperlens_model::decimal::LengthUnit;
-use copperlens_model::diag::{Diagnostic, ExcellonCode};
+use copperlens_model::diag::{Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX};
 use copperlens_model::drill::{Plating, ZeroMode};
 use copperlens_model::graphics::SrcPos;
 use copperlens_model::source::Source;
@@ -71,6 +71,7 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
         type_section: None,
         incremental: None,
         unknown: BTreeMap::new(),
+        unknown_overflow: None,
     };
     for line in lines {
         if scanner.section == Section::Ended {
@@ -98,6 +99,8 @@ struct Scanner<'a, 'p> {
     incremental: Option<(SrcPos, u32)>,
     /// 未知命令：归并键 → (第一次出现的位置, 次数)。
     unknown: BTreeMap<String, (SrcPos, u32)>,
+    /// 归并键已满 DIAG_PER_CODE_MAX 个之后其他种类的未知命令：第一次出现的位置与次数。
+    unknown_overflow: Option<(SrcPos, u32)>,
 }
 
 impl<'a> Scanner<'a, '_> {
@@ -213,7 +216,12 @@ impl<'a> Scanner<'a, '_> {
     }
 
     fn unknown(&mut self, code: &[u8], pos: SrcPos) {
-        self.unknown.entry(command_key(code)).or_insert((pos, 0)).1 += 1;
+        let key = command_key(code);
+        if self.unknown.len() >= DIAG_PER_CODE_MAX && !self.unknown.contains_key(&key) {
+            self.unknown_overflow.get_or_insert((pos, 0)).1 += 1;
+            return;
+        }
+        self.unknown.entry(key).or_insert((pos, 0)).1 += 1;
     }
 
     /// 整行注释的结构化提取。
@@ -326,6 +334,16 @@ impl<'a> Scanner<'a, '_> {
             let message = format!("unknown command {key} is ignored{}", occurrences(count));
             self.out.diags.push(
                 Diagnostic::new(ExcellonCode::UnknownCommand, message).with_span(pos.to_span(path)),
+            );
+        }
+        if let Some((pos, count)) = self.unknown_overflow {
+            let message = format!(
+                "{count} more unknown command(s) of other kinds are ignored and not listed; only \
+                 the first {DIAG_PER_CODE_MAX} kinds are listed"
+            );
+            self.out.diags.push(
+                Diagnostic::new(ExcellonCode::DiagnosticsSuppressed, message)
+                    .with_span(pos.to_span(path)),
             );
         }
         if self.section != Section::Ended {
