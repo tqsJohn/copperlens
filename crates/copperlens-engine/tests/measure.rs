@@ -89,6 +89,11 @@ fn interval(v: &Value) -> (i64, i64, i64) {
     (n("lower"), n("value"), n("upper"))
 }
 
+/// “没有可测孔”的不适用对象。
+fn no_measured_holes() -> Value {
+    serde_json::json!({ "not_applicable": "no_measured_holes" })
+}
+
 fn reasons(v: &Value) -> Vec<&str> {
     v["uncertain_reasons"]
         .as_array()
@@ -334,7 +339,7 @@ fn annular_ring_circle_pad_offset_drill() {
     assert_eq!(ring["plated"]["bound_kind"], "proven");
     assert_eq!(ring["plated"]["method"], "analytic");
     assert_eq!(ring["plated"]["location"]["x"], 30_000);
-    assert!(ring["unknown_plating"].is_null());
+    assert_eq!(ring["unknown_plating"], no_measured_holes());
     let per_layer = ring["per_layer"].as_array().expect("per_layer");
     assert_eq!(per_layer.len(), 1);
     assert_eq!(per_layer[0]["hole_count"], 1);
@@ -356,7 +361,7 @@ fn annular_ring_unknown_plating_separate() {
     );
     let out = measure(&[pad, holes]);
     let ring = &out["data"]["annular_ring"];
-    assert!(ring["plated"].is_null(), "{out}");
+    assert_eq!(ring["plated"], no_measured_holes(), "{out}");
     assert_eq!(
         interval(&ring["unknown_plating"]),
         (300_000, 300_000, 300_000)
@@ -386,8 +391,8 @@ fn annular_ring_npth_excluded() {
     );
     let out = measure(&[pad, holes]);
     let ring = &out["data"]["annular_ring"];
-    assert!(ring["plated"].is_null(), "{out}");
-    assert!(ring["unknown_plating"].is_null());
+    assert_eq!(ring["plated"], no_measured_holes(), "{out}");
+    assert_eq!(ring["unknown_plating"], no_measured_holes());
     assert_eq!(ring["per_layer"][0]["hole_count"], 0);
     assert_eq!(out["data"]["excluded"]["nonplated_holes"], 1);
     assert!(diags(&out, "measure_hole_without_pad").is_empty());

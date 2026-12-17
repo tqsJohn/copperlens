@@ -8,12 +8,16 @@
 //!   填充多边形（region 的圆弧同样内接离散，涉及它们的对 method = "polygon_e6"）。近似核心与真实核心
 //!   在同一方向上的径向差 ≤ e（离散偏差，圆、胶囊与多边形为 0），所以真实间隙 ∈
 //!   [近似 − e_a − e_b, 近似 + e_a + e_b]，近似间隙 = max(0, 核心距离 − 两侧半径)，bound_kind = proven。
-//!   岛 = union-find（按基元）：只有确定相接 / 重叠（间隙上界 ≤ 0，或核心相交且有顶点深入对方足够深）
-//!   的两个基元才合并；不确定的对保持分开，其区间含 0，结果为 uncertain；
-//! - 布尔路径（其余层）：compose_layer 输出的每个 ScaledShape 为一个岛，岛间边距离 g，真实间隙
-//!   ∈ [g − 2·s_dark − 2·D_EMP_NM, g + 2·s_clear + 2·D_EMP_NM]（s 为 TASK-013 多边形相对真实形状的
-//!   偏差上界 [`Deviations`]：Dark 多边形偏小使间隙偏大，Clear 多边形偏小使间隙偏小），
-//!   bound_kind = empirical，method = "boolean_e6"。
+//!   岛用两套 union-find（按基元）夹逼真实分岛：certain 只合并确定相接 / 重叠的对（两侧精确边——
+//!   region 的 Line 边与 Polygon 的边——闭线段相交，间隙上界 ≤ 0，或核心相交且有顶点深入对方足够深）；
+//!   possible 另外合并间隙下界为 0 的对。候选只取 certain 中不同岛的对（下界）；其中 possible 同岛的对
+//!   上界取 UNBOUNDED2，不参与上界，所以区间包含真实最小值。全部候选都是这种对时为 Blocked
+//!   （measure_spacing_contact_undecided）；
+//! - 布尔路径（其余层）：compose_layer 输出的每个 ScaledShape 为一个岛，岛间边距离 g。每个岛边界在
+//!   任一方向上偏离真实边界至多 s + D_EMP_NM（s 为全部图元 TASK-013 多边形相对真实形状的偏差上界
+//!   [`Deviations`] 的最大值；Off 部件与多轮廓圆弧 region 会使多边形超出真实形状），所以间隙两侧
+//!   对称放宽 2·(s + D_EMP_NM)：真实间隙 ∈ [g − 2·(s + D), g + 2·(s + D)]，bound_kind = empirical，
+//!   method = "boolean_e6"。
 //!
 //! 候选对用 rstar 索引（[`ItemIndex`]）按包围盒筛选：搜索半径 R 从 2^16 缩放单位起逐次加倍，直到已找到
 //! 的最小上界 ≤ R（未检查的对包围盒相距 > R，间隙必然更大）或 R 覆盖整层。平局按
@@ -25,8 +29,8 @@ use copperlens_geom::area::area2_checked;
 use copperlens_geom::boolean::compose::RegionFill;
 use copperlens_geom::boolean::{overlay_checked, BoolOp, Fill};
 use copperlens_geom::distance::{
-    contour_edges, isqrt_floor_ceil, orient, point_seg_dist, point_seg_dist2, seg_seg_dist,
-    segments_intersect, Dist2, DistBound,
+    isqrt_floor_ceil, orient, point_seg_dist, point_seg_dist2, seg_seg_dist, segments_intersect,
+    Dist2, DistBound,
 };
 use copperlens_geom::expand::{Exposure, Item, Shape};
 use copperlens_geom::flatten::{concave_arc_vertices, convex_arc_vertices, ArcSpan};
@@ -42,16 +46,22 @@ use copperlens_model::source::Span;
 
 use super::area::file_start;
 use super::config::{ANALYTIC_COORD_BOUND_NM, D_EMP_NM};
-use super::{Candidate, Length, MinTracker};
+use super::{Candidate, Length, MeasureValue, MinTracker, NotApplicable};
 
 pub(super) type P = ScaledPoint;
 type Seg = (P, P);
+
+/// 每个轮廓各边是否精确（见 [`Poly::with_exact`]）。
+type EdgeMarks = Vec<Vec<bool>>;
 
 /// 初始搜索半径（缩放单位）。
 const START_RADIUS: i64 = 1 << 16;
 
 /// 多边形边数超过它时建边索引。
 const EDGE_INDEX_MIN: usize = 32;
+
+/// 不参与上界的候选的 upper2（可能接触的对）。
+const UNBOUNDED2: i128 = i128::MAX / 8;
 
 /// 线距的输入：一层展开后的图元、该层的 region_fill 覆盖与 compose 的输出形状（布尔路径用）。
 pub(super) struct SpacingInput<'a> {
@@ -61,17 +71,21 @@ pub(super) struct SpacingInput<'a> {
     pub shapes: &'a [ScaledShape],
 }
 
-/// 一层的 min_spacing。None 时 diags 中有说明：不足两个岛为 measure_spacing_not_applicable（info），
-/// 整数运算溢出为阻断 min_spacing 的 arithmetic_overflow。
-pub(super) fn min_spacing(input: &SpacingInput<'_>, diags: &mut Vec<Diagnostic>) -> Option<Length> {
+/// 一层的 min_spacing。不足两个岛为 NotApplicable（另有 info 诊断 measure_spacing_not_applicable）；
+/// 岛的连通无法判定为 Blocked（measure_spacing_contact_undecided）；整数运算溢出为 Blocked
+/// （arithmetic_overflow）。两种 Blocked 的诊断都登记 `layer:<path>/min_spacing`。
+pub(super) fn min_spacing(
+    input: &SpacingInput<'_>,
+    diags: &mut Vec<Diagnostic>,
+) -> MeasureValue<Length> {
     let path = input.layer_path;
     let outcome = match route(input, diags) {
         Route::Pairs => pair_path(input),
         Route::Boolean => boolean_path(input),
     };
     match outcome {
-        Ok(Some(length)) => Some(length),
-        Ok(None) => {
+        Ok(Spacing::Found(length)) => MeasureValue::Known(length),
+        Ok(Spacing::NoPair) => {
             diags.push(
                 Diagnostic::new(
                     MeasureCode::SpacingNotApplicable,
@@ -79,7 +93,26 @@ pub(super) fn min_spacing(input: &SpacingInput<'_>, diags: &mut Vec<Diagnostic>)
                 )
                 .with_span(file_start(path)),
             );
-            None
+            MeasureValue::NotApplicable(NotApplicable::FewerThanTwoIslands)
+        }
+        Ok(Spacing::Undecided { a, b }) => {
+            let span = |i: u32| input.items[i as usize].origin.pos.to_span(path);
+            let (sa, sb) = (span(a), span(b));
+            let at = |s: &Span| format!("{}:{}:{}", s.path, s.line, s.col);
+            diags.push(
+                Diagnostic::new(
+                    MeasureCode::SpacingContactUndecided,
+                    format!(
+                        "objects at {} and {} may touch (their contact depends on arc discretization); island connectivity cannot be decided, min_spacing is not computed",
+                        at(&sa),
+                        at(&sb)
+                    ),
+                )
+                .with_span(sa)
+                .with_span(sb)
+                .blocking([format!("layer:{path}/min_spacing")]),
+            );
+            MeasureValue::Blocked
         }
         Err(Overflow) => {
             diags.push(
@@ -90,9 +123,17 @@ pub(super) fn min_spacing(input: &SpacingInput<'_>, diags: &mut Vec<Diagnostic>)
                 .with_span(file_start(path))
                 .blocking([format!("layer:{path}/min_spacing")]),
             );
-            None
+            MeasureValue::Blocked
         }
     }
+}
+
+/// 一条路径的结果：最小线距；没有可比的岛对；或全部候选都是可能接触的对（a、b 为最小候选的图元
+/// 下标）。
+enum Spacing {
+    Found(Length),
+    NoPair,
+    Undecided { a: u32, b: u32 },
 }
 
 enum Route {
@@ -247,18 +288,39 @@ fn area2(contour: &[P]) -> Option<i128> {
 // ---------------------------------------------------------------------------
 // 填充多边形（annular 共用）
 
-/// 填充多边形（缩放坐标）：轮廓、填充规则、边与（边数多时的）边索引。
+/// 填充多边形（缩放坐标）：轮廓、填充规则、边、各边是否精确与（边数多时的）边索引。
 pub(super) struct Poly {
     pub contours: Vec<Vec<P>>,
     even_odd: bool,
     pub edges: Vec<Seg>,
+    /// 与 edges 一一对应：该边就是真实边界的一段（坐标精确），不是圆弧的弦。
+    exact: Vec<bool>,
     index: Option<ItemIndex>,
     bbox: Option<BBox>,
 }
 
 impl Poly {
+    /// 全部边都不标为精确（annular、布尔路径）。
     pub(super) fn new(contours: Vec<Vec<P>>, even_odd: bool) -> Poly {
-        let edges: Vec<Seg> = contours.iter().flat_map(|c| contour_edges(c)).collect();
+        Poly::with_exact(contours, even_odd, Vec::new())
+    }
+
+    /// exact[c][k] 标记 contours[c][k] → contours[c][(k + 1) % n] 这条边（缺省为 false）；零长度边
+    /// 与 contour_edges 一样跳过，edges 与 exact 保持一一对应。
+    pub(super) fn with_exact(contours: Vec<Vec<P>>, even_odd: bool, exact: Vec<Vec<bool>>) -> Poly {
+        let mut edges: Vec<Seg> = Vec::new();
+        let mut flags = Vec::new();
+        for (ci, contour) in contours.iter().enumerate() {
+            let n = contour.len();
+            for k in 0..n {
+                let (a, b) = (contour[k], contour[(k + 1) % n]);
+                if a != b {
+                    let flag = exact.get(ci).and_then(|m| m.get(k));
+                    edges.push((a, b));
+                    flags.push(flag.copied().unwrap_or(false));
+                }
+            }
+        }
         let boxes: Vec<BBox> = edges.iter().map(|&e| seg_box(e)).collect();
         let bbox = boxes.iter().copied().reduce(BBox::union);
         let index = (edges.len() > EDGE_INDEX_MIN).then(|| ItemIndex::new(&boxes));
@@ -266,6 +328,7 @@ impl Poly {
             contours,
             even_odd,
             edges,
+            exact: flags,
             index,
             bbox,
         }
@@ -631,10 +694,12 @@ fn shape_prims(
             if ovf(area2(&contour))? == 0 {
                 return Ok(());
             }
-            (Core::Poly(Poly::new(vec![contour], false)), 0, 0, false)
+            let exact = vec![vec![true; contour.len()]];
+            let poly = Poly::with_exact(vec![contour], false, exact);
+            (Core::Poly(poly), 0, 0, false)
         }
         Shape::Region { contours, .. } => {
-            let (contours, dev) = ovf(region_contours(contours, at))?;
+            let (contours, exact, dev) = ovf(region_contours(contours, at))?;
             let empty = if contours.len() == 1 {
                 ovf(area2(&contours[0]))? == 0
             } else {
@@ -648,7 +713,8 @@ fn shape_prims(
             if empty {
                 return Ok(());
             }
-            (Core::Poly(Poly::new(contours, even_odd)), 0, dev, false)
+            let poly = Poly::with_exact(contours, even_odd, exact);
+            (Core::Poly(poly), 0, dev, false)
         }
         Shape::Group { at: g, parts, .. } => {
             let origin = point(*g)?;
@@ -706,26 +772,36 @@ fn arc_chain(arc: &Arc, at: P) -> Option<(Vec<P>, i64)> {
     Some((chain.vertices, dev))
 }
 
-/// region 轮廓（平移 at）的多边形（圆弧内接离散）与最大偏差。
-fn region_contours(contours: &[Contour], at: P) -> Option<(Vec<Vec<P>>, i64)> {
+/// region 轮廓（平移 at）的多边形（圆弧内接离散）、各边是否精确（Segment::Line 的边为 true，圆弧的
+/// 弦与隐式闭合边为 false；下标 k 为点 k → 点 k + 1 的边）与最大偏差。
+fn region_contours(contours: &[Contour], at: P) -> Option<(Vec<Vec<P>>, EdgeMarks, i64)> {
     let mut out = Vec::with_capacity(contours.len());
+    let mut marks = Vec::with_capacity(contours.len());
     let mut dev = 0i64;
     for contour in contours {
         let mut points = vec![shift(scaled(contour.start)?, at)?];
+        let mut exact = Vec::new();
         for segment in &contour.segments {
             match segment {
-                Segment::Line { to } => points.push(shift(scaled(*to)?, at)?),
+                Segment::Line { to } => {
+                    points.push(shift(scaled(*to)?, at)?);
+                    exact.push(true);
+                }
                 Segment::Arc(arc) => {
                     let (chain, d) = arc_chain(arc, at)?;
                     dev = dev.max(d);
                     let skip = usize::from(points.last() == chain.first());
+                    exact.extend(std::iter::repeat_n(false, chain.len() - skip));
                     points.extend(chain.into_iter().skip(skip));
                 }
             }
         }
+        // 最后一点 → 起点
+        exact.push(false);
         out.push(points);
+        marks.push(exact);
     }
-    Some((out, dev))
+    Some((out, marks, dev))
 }
 
 // ---------------------------------------------------------------------------
@@ -814,7 +890,36 @@ fn poly_segs(p: &Poly, s: &[Seg], limit: i64, need2: i128) -> Result<Option<Core
     Ok(edge_distance(p, s, limit)?.map(|bound| CoreDist { bound, deep: false }))
 }
 
+/// 两侧各有一条精确边相交（闭线段：含端点接触与共线重叠）：真实形状有公共点。
+fn exact_contact(p: &Poly, q: &Poly) -> Result<bool, Overflow> {
+    let (small, large) = if p.edges.len() <= q.edges.len() {
+        (p, q)
+    } else {
+        (q, p)
+    };
+    for (k, &(a, b)) in small.edges.iter().enumerate() {
+        if !small.exact[k] {
+            continue;
+        }
+        let mut near = large.edges_near(seg_box((a, b)), 0);
+        near.sort_unstable();
+        for i in near {
+            let (c, d) = large.edges[i];
+            if large.exact[i] && ovf(segments_intersect(a, b, c, d))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn poly_poly(p: &Poly, q: &Poly, limit: i64, need2: i128) -> Result<Option<CoreDist>, Overflow> {
+    if exact_contact(p, q)? {
+        return Ok(Some(CoreDist {
+            bound: DistBound::ZERO,
+            deep: true,
+        }));
+    }
     let mut touch = false;
     let mut deep = false;
     for (outer, inner) in [(p, q), (q, p)] {
@@ -853,16 +958,18 @@ fn poly_poly(p: &Poly, q: &Poly, limit: i64, need2: i128) -> Result<Option<CoreD
 // ---------------------------------------------------------------------------
 // 图元对路径
 
-fn pair_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
+fn pair_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
     let prims = build_prims(input.items, input.region_fill)?;
     if prims.len() < 2 {
-        return Ok(None);
+        return Ok(Spacing::NoPair);
     }
     let boxes: Vec<BBox> = prims.iter().map(|p| p.bbox).collect();
     let index = ItemIndex::new(&boxes);
 
-    // 岛：确定相接 / 重叠的基元合并
+    // 岛：certain 合并确定相接 / 重叠的对，possible 另外合并间隙下界为 0 的对
+    // （certain ⪯ 真实分岛 ⪯ possible）
     let mut islands = UnionFind::new(prims.len());
+    let mut possible = UnionFind::new(prims.len());
     for (i, a) in prims.iter().enumerate() {
         for j in index.intersecting(a.bbox) {
             let j = j as usize;
@@ -874,6 +981,9 @@ fn pair_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
             if let Some(cd) = core_distance(&a.core, &b.core, reach, need2)? {
                 if certain_contact(&cd, need2)? {
                     islands.union(i, j);
+                    possible.union(i, j);
+                } else if possible_contact(a, b, &cd)? {
+                    possible.union(i, j);
                 }
             }
         }
@@ -882,7 +992,7 @@ fn pair_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
     // 只有一个岛时没有可比的对（否则搜索半径会一直加倍到整层）
     let first = islands.find(0);
     if (1..prims.len()).all(|i| islands.find(i) == first) {
-        return Ok(None);
+        return Ok(Spacing::NoPair);
     }
 
     let extent = ovf(boxes.iter().copied().reduce(BBox::union))?;
@@ -899,7 +1009,12 @@ fn pair_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
                 let (reach, need2) = pair_terms(a, b)?;
                 let limit = ovf(reach.checked_add(radius))?;
                 if let Some(cd) = core_distance(&a.core, &b.core, limit, need2)? {
-                    tracker.push(pair_candidate(input, &prims, i, j, &cd)?);
+                    let mut candidate = pair_candidate(input, &prims, i, j, &cd)?;
+                    // 可能同岛：间隙只能作为下界
+                    if possible.find(i) == possible.find(j) {
+                        candidate.upper2 = UNBOUNDED2;
+                    }
+                    tracker.push(candidate);
                 }
             }
         }
@@ -909,16 +1024,22 @@ fn pair_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
             || i128::from(radius) >= span_of(extent)
         {
             let Some(best) = tracker.best() else {
-                return Ok(None);
+                return Ok(Spacing::NoPair);
             };
             let (a, b) = (&prims[best.pair.0], &prims[best.pair.1]);
+            if tracker.upper2() == Some(UNBOUNDED2) {
+                return Ok(Spacing::Undecided {
+                    a: a.item,
+                    b: b.item,
+                });
+            }
             let location = gap_point(a.core.segments(), b.core.segments(), a.diameter, b.diameter)?;
             let path = input.layer_path;
             let evidence = vec![
                 input.items[a.item as usize].origin.pos.to_span(path),
                 input.items[b.item as usize].origin.pos.to_span(path),
             ];
-            return ovf(tracker.finish(location, evidence)).map(Some);
+            return ovf(tracker.finish(location, evidence)).map(Spacing::Found);
         }
         radius = ovf(radius.checked_mul(2))?;
     }
@@ -941,6 +1062,14 @@ fn certain_contact(cd: &CoreDist, need2: i128) -> Result<bool, Overflow> {
         return Ok(need2 <= 0 || cd.deep);
     }
     Ok(ovf(i128::try_from(cd.bound.ceil).ok())? + need2 <= 0)
+}
+
+/// 真实形状可能相接：间隙下界 max(0, ⌊X⌋ − d_a − d_b) − 2·(e_a + e_b) ≤ 0。
+fn possible_contact(a: &Prim, b: &Prim, cd: &CoreDist) -> Result<bool, Overflow> {
+    let diameters = i128::from(a.diameter) + i128::from(b.diameter);
+    let e2 = 2 * (i128::from(a.dev) + i128::from(b.dev));
+    let floor = ovf(i128::try_from(cd.bound.floor).ok())? - diameters;
+    Ok(floor.max(0) - e2 <= 0)
 }
 
 /// 一对基元的间隙候选（2 倍缩放单位）：近似间隙 G = max(0, X − d_a − d_b)，真实值 ∈
@@ -1065,7 +1194,7 @@ fn project(p: P, a: P, b: P) -> Result<P, Overflow> {
 // ---------------------------------------------------------------------------
 // 布尔路径
 
-fn boolean_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
+fn boolean_path(input: &SpacingInput<'_>) -> Result<Spacing, Overflow> {
     let shapes: Vec<Poly> = input
         .shapes
         .iter()
@@ -1076,17 +1205,17 @@ fn boolean_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
         })
         .collect();
     if shapes.len() < 2 {
-        return Ok(None);
+        return Ok(Spacing::NoPair);
     }
     let boxes: Vec<BBox> = shapes
         .iter()
         .map(|s| ovf(s.bbox))
         .collect::<Result<_, _>>()?;
     let index = ItemIndex::new(&boxes);
-    let (s_dark, s_clear) = deviations(input.items)?;
+    let s = deviation(input.items)?;
     let d_emp = i128::from(ovf(scale(D_EMP_NM))?);
-    let widen_lo = 4 * (i128::from(s_dark) + d_emp);
-    let widen_hi = 4 * (i128::from(s_clear) + d_emp);
+    // 两个岛的边界都可能在真实边界的任一侧：每侧 2·(s + D)，2 倍单位
+    let widen = 4 * (i128::from(s) + d_emp);
     let extent = ovf(boxes.iter().copied().reduce(BBox::union))?;
     let mut radius = START_RADIUS;
     loop {
@@ -1107,8 +1236,8 @@ fn boolean_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
                 tracker.push(Candidate {
                     floor2: floor,
                     exact: cd.bound.is_exact(),
-                    lower2: (floor - widen_lo).max(0),
-                    upper2: ceil + widen_hi,
+                    lower2: (floor - widen).max(0),
+                    upper2: ceil + widen,
                     kind: BoundKind::Empirical,
                     method: "boolean_e6",
                     key: [i as u64, j as u64, 0, 0, 0, 0],
@@ -1122,13 +1251,13 @@ fn boolean_path(input: &SpacingInput<'_>) -> Result<Option<Length>, Overflow> {
             || i128::from(radius) >= span_of(extent)
         {
             let Some(best) = tracker.best() else {
-                return Ok(None);
+                return Ok(Spacing::NoPair);
             };
             let (a, b) = (&shapes[best.pair.0], &shapes[best.pair.1]);
             let (_, pa, pb) = closest_pair(&a.edges, &b.edges)?;
             let location = gap_point(&a.edges, &b.edges, 0, 0)?;
             let evidence = covering_items(input, [pa, pb])?;
-            return ovf(tracker.finish(location, evidence)).map(Some);
+            return ovf(tracker.finish(location, evidence)).map(Spacing::Found);
         }
         radius = ovf(radius.checked_mul(2))?;
     }
@@ -1150,18 +1279,14 @@ fn covering_items(input: &SpacingInput<'_>, points: [P; 2]) -> Result<Vec<Span>,
     Ok(spans)
 }
 
-/// 布尔路径的偏差上界（缩放单位）：Dark 与 Clear 图元各自的最大值。
-fn deviations(items: &[Item]) -> Result<(i64, i64), Overflow> {
+/// 布尔路径的偏差上界（缩放单位）：全部图元（不分极性）偏差的最大值。
+fn deviation(items: &[Item]) -> Result<i64, Overflow> {
     let mut dev = Deviations::default();
-    let (mut dark, mut clear) = (0i64, 0i64);
+    let mut s = 0i64;
     for item in items {
-        let d = ovf(dev.of(&item.shape))?;
-        match item.polarity {
-            Polarity::Dark => dark = dark.max(d),
-            Polarity::Clear => clear = clear.max(d),
-        }
+        s = s.max(ovf(dev.of(&item.shape))?);
     }
-    Ok((dark, clear))
+    Ok(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,5 +1323,28 @@ impl UnionFind {
         }
         self.parent[b] = a;
         self.size[a] += self.size[b];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use copperlens_geom::distance::contour_edges;
+
+    use super::{Poly, P};
+
+    #[test]
+    fn with_exact_skips_zero_length_edges_in_step() {
+        let p = |x: i64, y: i64| P { x, y };
+        // 重复点 (10, 0) 与首尾重复的 (0, 0) 产生两条零长度边
+        let contour = vec![p(0, 0), p(10, 0), p(10, 0), p(10, 10), p(0, 10), p(0, 0)];
+        let exact = vec![true, false, false, true, false, true];
+        let poly = Poly::with_exact(vec![contour.clone()], false, vec![exact]);
+        let edges: Vec<_> = contour_edges(&contour).collect();
+        assert_eq!(poly.edges, edges);
+        assert_eq!(poly.exact.len(), poly.edges.len());
+        // 0→1 true；1→2 零长度跳过；2→3 false；3→4 true；4→5 false；5→0 零长度跳过
+        assert_eq!(poly.exact, [true, false, true, false]);
+        let plain = Poly::new(vec![contour], false);
+        assert_eq!(plain.exact, [false; 4]);
     }
 }

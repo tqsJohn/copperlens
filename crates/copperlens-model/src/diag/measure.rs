@@ -26,5 +26,9 @@ crate::diag_codes! {
         SpacingNotApplicable => ("measure_spacing_not_applicable", Info, []),
         /// 面积证书不成立：该层 copper_area 降级为 empirical。
         AreaCertificateFailed => ("measure_area_certificate_failed", Info, []),
+        /// 镀铜或镀铜未知的孔所用 tool 直径未定：annular_ring 为 null。
+        AnnularToolDiameterBlocked => ("measure_annular_tool_diameter_blocked", Degraded, []),
+        /// 图元对路径无法判定相接（只经圆弧弦接触）且没有确定分开的对：min_spacing 为 null。
+        SpacingContactUndecided => ("measure_spacing_contact_undecided", Degraded, []),
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! 只统计 Dark 极性、圆光圈画的直线与圆弧（展开后的 Stroke / ArcStroke，来源对象是 draw），
 //! width = 光圈直径（整数 nm），区间 [d, d]、proven、method = "aperture_size"，location = draw 起点，
-//! evidence = 对象 span。width = 0 的 draw 不计入（无面积，与 geom_zero_width_stroke 一致）；flash、
+//! evidence = 对象 span；没有可计入的 draw 时为 NotApplicable(no_round_draws)。width = 0 的 draw 不计入（无面积，与 geom_zero_width_stroke 一致）；flash、
 //! region 不计入；矩形等非圆光圈的 draw 计入 excluded 并输出 measure_width_excluded_draws（info）；
 //! 层内有 Clear 极性对象时输出 measure_width_clear_polarity（warning：清除部分可能使实际线宽更小）。
 
@@ -16,11 +16,11 @@ use copperlens_model::nm::{Nm, Point};
 
 use copperlens_model::aperture::ApertureDef;
 
-use super::Length;
+use super::{Length, MeasureValue, NotApplicable};
 
 /// 一层的线宽结果与被排除的非圆光圈 draw 数。
 pub struct WidthOutcome {
-    pub min_width: Option<Length>,
+    pub min_width: MeasureValue<Length>,
     pub excluded_draws: u64,
 }
 
@@ -71,22 +71,28 @@ pub fn min_width(
             .with_span(clear.origin.pos.to_span(layer_path)),
         );
     }
-    let min_width = best.and_then(|(w, i)| {
-        let item = &items[i];
-        let start = match &item.shape {
-            Shape::Stroke { from, .. } => *from,
-            Shape::ArcStroke { arc, .. } => arc.start,
-            _ => Point::default(),
-        };
-        let interval = Interval::new(Nm(w), Nm(w), Nm(w), BoundKind::Proven)?;
-        Some(Length::new(
-            interval,
-            0,
-            "aperture_size",
-            start,
-            vec![item.origin.pos.to_span(layer_path)],
-        ))
-    });
+    let min_width = match best {
+        None => MeasureValue::NotApplicable(NotApplicable::NoRoundDraws),
+        Some((w, i)) => {
+            let item = &items[i];
+            let start = match &item.shape {
+                Shape::Stroke { from, .. } => *from,
+                Shape::ArcStroke { arc, .. } => arc.start,
+                _ => Point::default(),
+            };
+            // 宽度 ≥ 0，区间 [w, w] 总是有效；None 分支不可达，不另出诊断
+            match Interval::new(Nm(w), Nm(w), Nm(w), BoundKind::Proven) {
+                Some(interval) => MeasureValue::Known(Length::new(
+                    interval,
+                    0,
+                    "aperture_size",
+                    start,
+                    vec![item.origin.pos.to_span(layer_path)],
+                )),
+                None => MeasureValue::Blocked,
+            }
+        }
+    };
     WidthOutcome {
         min_width,
         excluded_draws: excluded,
