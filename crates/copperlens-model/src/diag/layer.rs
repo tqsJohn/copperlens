@@ -18,5 +18,15 @@ crate::diag_codes! {
         JobLayerCountMismatch => ("layer_job_layer_count_mismatch", Warning, []),
         /// 多个文件的层功能相同（PITFALLS Z3）。
         RoleDuplicate => ("layer_role_duplicate", Warning, ["layer_role"]),
+        /// 没有 Profile 层，gbrjob 也没有声明 Size：板框未知。
+        OutlineMissing => ("layer_outline_missing", Degraded, ["layer_role"]),
+        /// 多个层被识别为 Profile：板框有歧义。
+        OutlineMultiple => ("layer_outline_multiple", Ambiguous, ["layer_role"]),
+        /// Profile 层的线段端点存在奇数度点：板框没有闭合。
+        OutlineOpen => ("layer_outline_open", Warning, []),
+        /// 输入中有多个 job 文件：只采用 path 字节序最前者。
+        JobMultiple => ("layer_job_multiple", Warning, []),
+        /// 输出中疑似个人信息的值被替换为 `"<redacted>"`。
+        PiiRedacted => ("layer_pii_redacted", Info, []),
     }
 }

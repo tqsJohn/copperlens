@@ -1,0 +1,3 @@
+inspect
+{fixtures}/generated/packages/kicad-style.zip
+--json

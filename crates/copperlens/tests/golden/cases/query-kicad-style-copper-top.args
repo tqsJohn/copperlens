@@ -1,0 +1,7 @@
+query
+{fixtures}/generated/packages/kicad-style.zip
+--role
+copper_top
+--limit
+5
+--json
