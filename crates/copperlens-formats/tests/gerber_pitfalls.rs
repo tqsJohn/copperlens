@@ -457,6 +457,14 @@ fn g74_zero_arc_and_g75_full_circle() {
         (arc.start, arc.end, arc.center),
         (p(5_000_000, 0), p(5_000_000, 0), p(0, 0))
     );
+
+    // 没有默认偏移（GS §4.8.2）：缺 J 的圆弧无法确定圆心，不按 0 处理
+    let (doc, diags) = mem(&format!(
+        "{HEAD}G75*\nG01*\nD10*\nX1000000Y0D02*\nG03*\nX0Y1000000I-1000000D01*\nM02*\n"
+    ));
+    let d = only(&diags, "gerber_arc_center_unresolved");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(blocked(&doc.geometry), std::slice::from_ref(&d.id));
 }
 
 #[test]
@@ -521,6 +529,21 @@ fn modal_d01_info_and_operation_missing_ambiguous() {
     let d = only(&diags, "gerber_operation_missing");
     assert_eq!(d.severity, Severity::Ambiguous);
     assert_eq!(blocked(&doc.geometry), std::slice::from_ref(&d.id));
+
+    // plot state 未定义（GS §2.7）：带 I / J 的 D01 可能是直线或圆弧
+    let (doc, diags) = mem(&format!(
+        "{HEAD}G75*\nD10*\nX0Y0D02*\nX1000000Y1000000I500000J0D01*\nM02*\n"
+    ));
+    let d = only(&diags, "gerber_operation_missing");
+    assert_eq!(d.severity, Severity::Ambiguous);
+    assert_eq!(blocked(&doc.geometry), std::slice::from_ref(&d.id));
+
+    // 不带 I / J 的 D01 只符合直线语法：按直线处理，整个文件只记 1 条 syntax_variant
+    let (doc, diags) = mem(&format!(
+        "{HEAD}D10*\nX0Y0D02*\nX1000000Y0D01*\nX1000000Y1000000D01*\nM02*\n"
+    ));
+    assert_eq!(codes(&diags), ["gerber_syntax_variant"]);
+    assert_eq!(geometry(&doc).objects.len(), 2);
 }
 
 #[test]

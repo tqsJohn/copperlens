@@ -29,7 +29,7 @@ crate::diag_codes! {
         DeprecatedNondefault => ("gerber_deprecated_nondefault", Error, []),
         /// 第一段圆弧之前既没有 G74 也没有 G75。
         QuadrantModeMissing => ("gerber_quadrant_mode_missing", Ambiguous, ["arc_mode"]),
-        /// G74 的 4 个候选圆心都不满足方向与 ≤ 90° 的要求。
+        /// G74 的 4 个候选圆心都不满足方向与 ≤ 90° 的要求，或圆弧 D01 缺 I / J（没有默认偏移）。
         ArcCenterUnresolved => ("gerber_arc_center_unresolved", Error, []),
         /// 圆弧起点半径与终点半径之差超过阈值。
         ArcRadiusMismatch => ("gerber_arc_radius_mismatch", Warning, []),
@@ -37,7 +37,7 @@ crate::diag_codes! {
         ArcTinyChord => ("gerber_arc_tiny_chord", Ambiguous, []),
         /// 无 D 码的坐标紧跟在 D01 之后，按 D01 处理（GS §8.3.2）。
         ModalD01 => ("gerber_modal_d01", Info, []),
-        /// 无 D 码的坐标出现在 D02 / D03 / Dnn 之后，操作未定义。
+        /// 无 D 码的坐标出现在 D02 / D03 / Dnn 之后，或带 I / J 的 D01 出现在任何 G01 / G02 / G03 之前，操作未定义。
         OperationMissing => ("gerber_operation_missing", Ambiguous, []),
         /// 当前点的某个坐标轴尚未定义，命令却省略了该轴。
         FirstCoordinateAxisMissing => ("gerber_first_coordinate_axis_missing", Ambiguous, []),

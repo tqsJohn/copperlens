@@ -44,9 +44,7 @@ const COMBINED_G: &str =
     "G code combined with coordinate data or another code in one word (deprecated, GS §8.3.1)";
 const COMBINED_M: &str = "M code combined with other codes in one word (e.g. D02M02)";
 const PLOT_ASSUMED: &str =
-    "D01 before any G01 / G02 / G03: the plot state is undefined, linear (G01) is assumed";
-const ARC_OFFSET_OMITTED: &str =
-    "circular D01 without both I and J: the missing offset is taken as 0";
+    "D01 without I / J before any G01 / G02 / G03: the plot state is undefined (GS §2.7) and only the linear D01 syntax matches, so it is drawn as a line (GS §4.8.2)";
 
 /// 本文件各输出字段在 affected_outputs 中的键。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +109,7 @@ pub(crate) fn run(
         current: (Axis::Unset, Axis::Unset),
         aperture: None,
         plot: None,
+        plot_assumed: false,
         quadrant: None,
         last_op: None,
         polarity: Polarity::Dark,
@@ -528,9 +527,11 @@ impl Tally {
 struct Tallies {
     modal_d01: Tally,
     operation_missing: Tally,
+    plot_missing: Tally,
     axis_missing: Tally,
     quadrant_missing: Tally,
     center_unresolved: Tally,
+    offset_missing: Tally,
     radius_mismatch: Tally,
     tiny_chord: Tally,
     coordinate_invalid: Tally,
@@ -641,6 +642,8 @@ struct Interp<'a> {
     current: (Axis, Axis),
     aperture: Option<DCode>,
     plot: Option<Plot>,
+    /// plot state 未定义时按直线处理的 D01 已报过 syntax_variant（只报一次，不改变 plot state）。
+    plot_assumed: bool,
     quadrant: Option<QuadrantMode>,
     last_op: Option<LastOp>,
     polarity: Polarity,
@@ -1360,12 +1363,17 @@ impl Interp<'_> {
     }
 
     fn d01(&mut self, cmd: &WordCmd<'_>, pos: SrcPos, variant: &mut Option<&'static str>) {
+        // plot state 未定义（GS §2.7）：不带 I / J 的 D01 只符合直线语法（GS §4.8.2）；
+        // 带 I / J 时可能是直线或任一方向的圆弧，无法确定
         let plot = match self.plot {
-            Some(plot) => plot,
+            Some(plot) => Some(plot),
+            None if cmd.i.is_some() || cmd.j.is_some() => None,
             None => {
-                variant.get_or_insert(PLOT_ASSUMED);
-                self.plot = Some(Plot::Linear);
-                Plot::Linear
+                if !self.plot_assumed {
+                    self.plot_assumed = true;
+                    variant.get_or_insert(PLOT_ASSUMED);
+                }
+                Some(Plot::Linear)
             }
         };
         let from = self.current;
@@ -1373,12 +1381,16 @@ impl Interp<'_> {
         self.current = to;
         self.check_axes(&[from, to], pos);
         match plot {
-            Plot::Linear => self.line(from, to, pos),
-            Plot::Arc(dir) => {
-                if cmd.i.is_none() || cmd.j.is_none() {
-                    variant.get_or_insert(ARC_OFFSET_OMITTED);
+            Some(Plot::Linear) => self.line(from, to, pos),
+            Some(Plot::Arc(dir)) => self.arc(dir, from, to, cmd, pos),
+            None => {
+                self.tallies.plot_missing.hit(pos);
+                match &mut self.region {
+                    Some(region) => region.push(known(from), None, pos),
+                    None => {
+                        self.use_aperture(pos, false);
+                    }
                 }
-                self.arc(dir, from, to, cmd, pos);
             }
         }
     }
@@ -1411,12 +1423,16 @@ impl Interp<'_> {
             self.stats.arcs += 1;
             self.use_aperture(pos, false)
         };
+        // 没有默认偏移，偏移为 0 时也必须显式写出 I0 / J0（GS §4.8.2）
+        if cmd.i.is_none() || cmd.j.is_none() {
+            self.tallies.offset_missing.hit(pos);
+        }
         let i = cmd
             .i
-            .map_or(Axis::Known(Nm::ZERO), |t| self.coordinate(t, pos, None));
+            .map_or(Axis::Opaque, |t| self.coordinate(t, pos, None));
         let j = cmd
             .j
-            .map_or(Axis::Known(Nm::ZERO), |t| self.coordinate(t, pos, None));
+            .map_or(Axis::Opaque, |t| self.coordinate(t, pos, None));
         if self.quadrant.is_none() {
             self.tallies.quadrant_missing.hit(pos);
             if [cmd.i, cmd.j].iter().flatten().any(|t| t.starts_with('-')) {
@@ -1696,6 +1712,15 @@ impl Interp<'_> {
             ),
         );
         self.emit_tally(
+            t.plot_missing,
+            GerberCode::OperationMissing,
+            true,
+            format!(
+                "{} D01 operation(s) with I / J appear before any G01 / G02 / G03; the plot state is undefined (GS §2.7), so each may be a line or a clockwise or counterclockwise arc",
+                t.plot_missing.count
+            ),
+        );
+        self.emit_tally(
             t.axis_missing,
             GerberCode::FirstCoordinateAxisMissing,
             true,
@@ -1711,6 +1736,15 @@ impl Interp<'_> {
             format!(
                 "{} single quadrant arc(s) have no candidate center that sweeps at most 90 degrees in the given direction",
                 t.center_unresolved.count
+            ),
+        );
+        self.emit_tally(
+            t.offset_missing,
+            GerberCode::ArcCenterUnresolved,
+            true,
+            format!(
+                "{} circular D01 operation(s) lack I or J; there is no default offset (an offset of 0 must be written as I0 / J0, GS §4.8.2), so the arc center is undefined",
+                t.offset_missing.count
             ),
         );
         self.emit_tally(
