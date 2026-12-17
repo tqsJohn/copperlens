@@ -1,1 +1,761 @@
 //! 层识别编排（X2 > gbrjob > 文件名）。所有者：TASK-009
+//!
+//! 纯函数，无 I/O：把各来源对层角色的声明（[`RoleClaim`]）合并为每层的 [`LayerIdentity`]，
+//! 并给出叠层顺序。gbrjob 的路径匹配由调用方完成，匹配结果经 [`claim_from_job`] 转成
+//! RoleClaim 后传入，本模块不依赖任何格式解析器。
+//!
+//! 优先级层级（tier，越小越优先）与 confidence：
+//!
+//! | tier | 来源 | confidence |
+//! |---|---|---|
+//! | 0 | user_override（layer_role 覆盖） | high |
+//! | 1 | x2_attribute / x2_comment / xnc_attribute | high |
+//! | 2 | gbrjob | high |
+//! | 3 | naming_rule（Exact） | medium |
+//! | 4 | naming_rule（Weak） | low |
+//!
+//! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
+//! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
+//! 两条声明相容 = role 相同，且 copper_index、plating 相同或至少一方未给出（None）：
+//! 文件名规则不知道底层铜的序号，"B_Cu" 不应与 X2 的 `Copper,L2,Bot` 冲突。
+
+use std::collections::BTreeMap;
+
+use copperlens_model::attrs::FileAttribute;
+use copperlens_model::diag::{
+    assign_ids, sort_diagnostics, Candidate, Confidence, DiagId, Diagnostic, Evidence, LayerCode,
+    ResolveArg, Stance,
+};
+use copperlens_model::drill::Plating;
+use copperlens_model::layer::{
+    parse_file_function, parse_layer_role_override, FileFunction, LayerIdentity, LayerRole,
+    RoleClaim,
+};
+use copperlens_model::result::ResultValue;
+use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
+use copperlens_naming::{classify, Strength};
+
+/// 消歧参数名。
+const LAYER_ROLE: &str = "layer_role";
+
+/// layer_stackup_order_unknown 阻断的输出。
+const STACKUP_OUTPUT: &str = "board:board/stackup";
+const COPPER_COUNT_OUTPUT: &str = "board:board/copper_layer_count";
+
+/// 没有任何声明时给出的 layer_role 示例值（常见的层功能，均可直接使用）。
+const GERBER_EXAMPLES: [&str; 9] = [
+    "Copper:L1:Top",
+    "Copper:L2:Bot",
+    "Soldermask:Top",
+    "Soldermask:Bot",
+    "Legend:Top",
+    "Legend:Bot",
+    "Paste:Top",
+    "Paste:Bot",
+    "Profile:NP",
+];
+const EXCELLON_EXAMPLES: [&str; 2] = ["Plated:1:2:PTH", "NonPlated:1:2:NPTH"];
+
+/// 一个待识别的层：文件 path、嗅探格式与调用方收集的声明（X2 / XNC 属性与 gbrjob）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifyInput {
+    pub path: String,
+    pub format: FormatKind,
+    pub claims: Vec<RoleClaim>,
+}
+
+/// 取文件属性中的 `.FileFunction`，每条转为一个 RoleClaim；来源沿用属性的 source
+/// （x2_attribute / x2_comment / xnc_attribute），span 指向属性所在位置。
+/// 不合法的值不产生 claim，改出 layer_file_function_invalid。
+pub fn claims_from_file_attrs(
+    path: &str,
+    attrs: &[FileAttribute],
+) -> (Vec<RoleClaim>, Vec<Diagnostic>) {
+    let mut claims = Vec::new();
+    let mut diags = Vec::new();
+    for attr in attrs.iter().filter(|a| a.name == ".FileFunction") {
+        let fields: Vec<&str> = attr.fields.iter().map(String::as_str).collect();
+        let span = attr.pos.to_span(path);
+        match parse_file_function(&fields) {
+            Ok(function) => claims.push(declared_claim(
+                attr.source,
+                &function,
+                fields.join(","),
+                Some(span),
+            )),
+            Err(err) => diags.push(
+                Diagnostic::new(
+                    LayerCode::FileFunctionInvalid,
+                    format!(".FileFunction attribute ignored: {err}"),
+                )
+                .with_span(span),
+            ),
+        }
+    }
+    finish(&mut diags);
+    (claims, diags)
+}
+
+/// 把 gbrjob 中某个文件的 FileFunction 声明转为 RoleClaim（source = gbrjob，span 指向作业
+/// 文件中的声明）。不合法时返回 layer_file_function_invalid。
+///
+/// 诊断装箱返回：Diagnostic 超过 clippy::result_large_err 的 Err 大小上限，调用方用
+/// `*diag` 取出。
+pub fn claim_from_job(file_function: &str, span: Span) -> Result<RoleClaim, Box<Diagnostic>> {
+    let fields: Vec<&str> = file_function.split(',').collect();
+    match parse_file_function(&fields) {
+        Ok(function) => Ok(declared_claim(
+            Source::Gbrjob,
+            &function,
+            file_function.to_owned(),
+            Some(span),
+        )),
+        Err(err) => {
+            let mut diags = [Diagnostic::new(
+                LayerCode::FileFunctionInvalid,
+                format!("gbrjob FileFunction ignored: {err}"),
+            )
+            .with_span(span)];
+            finish(&mut diags);
+            let [diag] = diags;
+            Err(Box::new(diag))
+        }
+    }
+}
+
+/// 识别每个输入层的角色，结果与 inputs 一一对应。
+///
+/// 对每层：layer_role 覆盖（arg == "layer_role" 且 file == path）作为 tier 0；文件名规则按
+/// 格式过滤（Drill 规则只用于 Excellon，其余只用于 Gerber）后作为 tier 3 / 4；与传入的声明
+/// 一起按 tier 排序后判定。全部层判定后检查功能重复（PITFALLS Z3）：同一层位置有两个及以上
+/// 文件时每组报一条 layer_role_duplicate，各层 role 不变。
+pub fn identify_layers(
+    inputs: &[IdentifyInput],
+    overrides: &[FileOverride],
+) -> (Vec<LayerIdentity>, Vec<Diagnostic>) {
+    let mut diags = Vec::new();
+    let mut identities: Vec<LayerIdentity> = inputs
+        .iter()
+        .map(|input| identify_one(input, overrides, &mut diags))
+        .collect();
+    diags.extend(duplicate_diags(inputs, &identities));
+    finish(&mut diags);
+    for (input, identity) in inputs.iter().zip(&mut identities) {
+        if identity.role.is_blocked() {
+            identity.role = ResultValue::Blocked(blocking_ids(&diags, &role_output(&input.path)));
+        }
+    }
+    (identities, diags)
+}
+
+/// 叠层顺序：返回 layers 的下标，从顶到底依次为 legend_top、paste_top、soldermask_top、
+/// copper_top、copper_inner（按 copper_index 升序）、copper_bottom、soldermask_bottom、
+/// paste_bottom、legend_bottom，然后是 profile、drill、other、unknown（role 被阻断的层同
+/// unknown），同一位置按 path 字节序。paths 与 layers 一一对应。
+///
+/// 内层铜缺 copper_index，或两个及以上铜层占据同一位置（顶层 / 底层各只有一个，内层按
+/// 序号，PITFALLS Z3）时为 Blocked，并出 layer_stackup_order_unknown。job_layer_number 与
+/// 识别出的铜层数不一致时出 layer_job_layer_count_mismatch（不阻断）。
+pub fn stack_order(
+    layers: &[LayerIdentity],
+    paths: &[&str],
+    job_layer_number: Option<u32>,
+) -> (ResultValue<Vec<usize>>, Vec<Diagnostic>) {
+    assert_eq!(
+        layers.len(),
+        paths.len(),
+        "stack_order needs one path per layer"
+    );
+    let mut diags = Vec::new();
+
+    let mut missing_index = Vec::new();
+    let mut positions: BTreeMap<(LayerRole, Option<u32>), Vec<&str>> = BTreeMap::new();
+    for (layer, &path) in layers.iter().zip(paths) {
+        match layer.role.known() {
+            Some(&role) if role.is_copper() => match position_key(role, layer.copper_index) {
+                Some(key) => positions.entry(key).or_default().push(path),
+                None => missing_index.push(path),
+            },
+            _ => {}
+        }
+    }
+    let duplicated: Vec<&str> = positions
+        .values()
+        .filter(|group| group.len() >= 2)
+        .flatten()
+        .copied()
+        .collect();
+    let blocked = !missing_index.is_empty() || !duplicated.is_empty();
+    if blocked {
+        diags.push(stackup_diag(&missing_index, &duplicated));
+    }
+
+    let copper_count = layers
+        .iter()
+        .filter(|layer| layer.role.known().is_some_and(|role| role.is_copper()))
+        .count();
+    if let Some(declared) = job_layer_number {
+        if usize::try_from(declared).ok() != Some(copper_count) {
+            diags.push(Diagnostic::new(
+                LayerCode::JobLayerCountMismatch,
+                format!(
+                    "gbrjob declares {declared} copper layers but {copper_count} were identified"
+                ),
+            ));
+        }
+    }
+
+    finish(&mut diags);
+    let order = if blocked {
+        ResultValue::Blocked(blocking_ids(&diags, STACKUP_OUTPUT))
+    } else {
+        let mut order: Vec<usize> = (0..layers.len()).collect();
+        order.sort_by_key(|&i| {
+            let role = layers[i].role.known().copied();
+            let inner_index = match role {
+                Some(LayerRole::CopperInner) => layers[i].copper_index,
+                _ => None,
+            };
+            (stack_rank(role), inner_index, paths[i])
+        });
+        ResultValue::Known(order)
+    };
+    (order, diags)
+}
+
+/// 判定一层。需要阻断时 role 先填空的 Blocked，由调用方在分配诊断 id 后补上。
+fn identify_one(
+    input: &IdentifyInput,
+    overrides: &[FileOverride],
+    diags: &mut Vec<Diagnostic>,
+) -> LayerIdentity {
+    let path = input.path.as_str();
+    let mut claims = override_claims(path, overrides, diags);
+    claims.extend(input.claims.iter().cloned());
+    claims.extend(naming_claims(path, input.format));
+    claims.sort_by_key(tier);
+
+    let Some(first) = claims.first() else {
+        diags.push(unknown_diag(path, input.format));
+        return LayerIdentity {
+            role: ResultValue::Known(LayerRole::Unknown),
+            copper_index: None,
+            plating: None,
+            source: None,
+            detail: None,
+            confidence: Confidence::Low,
+            conflicted: false,
+            claims,
+        };
+    };
+
+    let decisive_tier = tier(first);
+    let mut adopted = RoleValue::of(first);
+    let mut ambiguous = false;
+    let mut conflicted = false;
+    for claim in &claims {
+        let value = RoleValue::of(claim);
+        if adopted.compatible(value) {
+            adopted.absorb(value);
+        } else if tier(claim) == decisive_tier {
+            ambiguous = true;
+        } else {
+            conflicted = true;
+        }
+    }
+
+    if ambiguous {
+        diags.push(ambiguous_diag(path, &claims, decisive_tier));
+        return LayerIdentity {
+            role: ResultValue::Blocked(Vec::new()),
+            copper_index: None,
+            plating: None,
+            source: None,
+            detail: None,
+            confidence: Confidence::Low,
+            conflicted: true,
+            claims,
+        };
+    }
+    if conflicted {
+        diags.push(conflict_diag(path, &claims, adopted));
+    }
+    LayerIdentity {
+        role: ResultValue::Known(adopted.role),
+        copper_index: adopted.copper_index,
+        plating: adopted.plating,
+        source: Some(first.source),
+        detail: Some(first.detail.clone()),
+        confidence: tier_confidence(decisive_tier),
+        conflicted,
+        claims,
+    }
+}
+
+/// 一条声明给出的角色值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoleValue {
+    role: LayerRole,
+    copper_index: Option<u32>,
+    plating: Option<Plating>,
+}
+
+impl RoleValue {
+    fn of(claim: &RoleClaim) -> RoleValue {
+        RoleValue {
+            role: claim.role,
+            copper_index: claim.copper_index,
+            plating: claim.plating,
+        }
+    }
+
+    fn of_function(function: &FileFunction) -> RoleValue {
+        RoleValue {
+            role: function.role(),
+            copper_index: function.copper_index(),
+            plating: function.plating(),
+        }
+    }
+
+    /// role 相同，copper_index 与 plating 相同或至少一方未给出。
+    fn compatible(self, other: RoleValue) -> bool {
+        self.role == other.role
+            && agrees(self.copper_index, other.copper_index)
+            && agrees(self.plating, other.plating)
+    }
+
+    /// 用相容声明补全未给出的字段（按 tier 顺序，先到者为准）。
+    fn absorb(&mut self, other: RoleValue) {
+        self.copper_index = self.copper_index.or(other.copper_index);
+        self.plating = self.plating.or(other.plating);
+    }
+}
+
+fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// 来源的优先级层级。
+fn tier(claim: &RoleClaim) -> u8 {
+    match claim.source {
+        Source::UserOverride => 0,
+        Source::X2Attribute | Source::X2Comment | Source::XncAttribute => 1,
+        Source::Gbrjob => 2,
+        // 文件名规则；其他来源在层识别中只是启发式线索（S1 不产生），与之同级
+        Source::NamingRule
+        | Source::StandardHeader
+        | Source::GeneratorComment
+        | Source::G04Metadata
+        | Source::Sidecar
+        | Source::GeometryEvidence => {
+            if claim.weak {
+                4
+            } else {
+                3
+            }
+        }
+    }
+}
+
+fn tier_confidence(tier: u8) -> Confidence {
+    match tier {
+        0..=2 => Confidence::High,
+        3 => Confidence::Medium,
+        _ => Confidence::Low,
+    }
+}
+
+fn declared_claim(
+    source: Source,
+    function: &FileFunction,
+    detail: String,
+    span: Option<Span>,
+) -> RoleClaim {
+    RoleClaim {
+        source,
+        role: function.role(),
+        copper_index: function.copper_index(),
+        plating: function.plating(),
+        detail,
+        span,
+        weak: false,
+    }
+}
+
+/// 本文件的 layer_role 覆盖（tier 0）。解析失败的值不产生 claim，改出 layer_file_function_invalid。
+fn override_claims(
+    path: &str,
+    overrides: &[FileOverride],
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<RoleClaim> {
+    let mut claims = Vec::new();
+    for item in overrides
+        .iter()
+        .filter(|o| o.arg == LAYER_ROLE && o.file == path)
+    {
+        match parse_layer_role_override(&item.value) {
+            Ok(function) => claims.push(declared_claim(
+                Source::UserOverride,
+                &function,
+                item.value.clone(),
+                None,
+            )),
+            // 不带 span：本函数是无 span 的 layer_file_function_invalid 的唯一生产者，
+            // 避免与属性位置上的同码诊断撞 id
+            Err(err) => diags.push(Diagnostic::new(
+                LayerCode::FileFunctionInvalid,
+                format!("layer_role override for {path} ignored: {err}"),
+            )),
+        }
+    }
+    claims
+}
+
+/// 文件名规则：Drill 规则只用于 Excellon，其余规则只用于 Gerber。
+fn naming_claims(path: &str, format: FormatKind) -> Vec<RoleClaim> {
+    classify(path)
+        .into_iter()
+        .filter(|found| match format {
+            FormatKind::Excellon => found.role == LayerRole::Drill,
+            FormatKind::Gerber => found.role != LayerRole::Drill,
+            FormatKind::GbrJob => false,
+        })
+        .map(|found| RoleClaim {
+            source: Source::NamingRule,
+            role: found.role,
+            copper_index: found.copper_index,
+            plating: found.plating,
+            detail: format!("{}:{}", found.vendor.as_str(), found.rule),
+            span: None,
+            weak: found.strength == Strength::Weak,
+        })
+        .collect()
+}
+
+/// 层级诊断的位置：文件开头。
+fn file_span(path: &str) -> Span {
+    Span {
+        path: path.to_owned(),
+        byte_start: 0,
+        byte_end: 0,
+        line: 1,
+        col: 1,
+    }
+}
+
+fn role_output(path: &str) -> String {
+    format!("layer:{path}/role")
+}
+
+/// 先排序再分配 id（每个生产者在本地这样做，全局重算得到相同的 id）。
+fn finish(diags: &mut [Diagnostic]) {
+    sort_diagnostics(diags);
+    assign_ids(diags);
+}
+
+/// affected_outputs 登记了 output 的诊断 id。
+fn blocking_ids(diags: &[Diagnostic], output: &str) -> Vec<DiagId> {
+    diags
+        .iter()
+        .filter(|d| d.affected_outputs.iter().any(|o| o == output))
+        .map(|d| d.id.clone())
+        .collect()
+}
+
+fn unknown_diag(path: &str, format: FormatKind) -> Diagnostic {
+    let examples: &[&str] = match format {
+        FormatKind::Gerber => &GERBER_EXAMPLES,
+        FormatKind::Excellon => &EXCELLON_EXAMPLES,
+        FormatKind::GbrJob => &[],
+    };
+    examples.iter().fold(
+        Diagnostic::new(
+            LayerCode::RoleUnknown,
+            "no X2 attribute, gbrjob entry or file name rule identifies the layer role",
+        )
+        .with_span(file_span(path)),
+        |diag, value| diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, value)),
+    )
+}
+
+fn ambiguous_diag(path: &str, claims: &[RoleClaim], decisive_tier: u8) -> Diagnostic {
+    let disagreeing: Vec<&str> = claims
+        .iter()
+        .filter(|c| tier(c) == decisive_tier)
+        .map(|c| c.detail.as_str())
+        .collect();
+    let candidates: Vec<Candidate> = group_exact(claims)
+        .into_iter()
+        .map(|(value, members)| candidate(value, &members, false))
+        .collect();
+    with_resolves(
+        Diagnostic::new(
+            LayerCode::RoleAmbiguous,
+            format!(
+                "sources of the same priority disagree on the layer role: {}",
+                disagreeing.join(" vs ")
+            ),
+        )
+        .with_span(file_span(path))
+        .blocking([role_output(path)]),
+        path,
+        candidates,
+    )
+}
+
+/// 采用值为第 0 个候选（recommended），其余候选是与之不相容的声明（按值去重）。
+fn conflict_diag(path: &str, claims: &[RoleClaim], adopted: RoleValue) -> Diagnostic {
+    let (supporting, opposing): (Vec<&RoleClaim>, Vec<&RoleClaim>) = claims
+        .iter()
+        .partition(|c| adopted.compatible(RoleValue::of(c)));
+    let mut candidates = vec![candidate(adopted, &supporting, true)];
+    candidates.extend(
+        group_exact(opposing)
+            .into_iter()
+            .map(|(value, members)| candidate(value, &members, false)),
+    );
+    let decisive = supporting[0];
+    let diag = with_resolves(
+        Diagnostic::new(
+            LayerCode::RoleConflict,
+            format!(
+                "layer role sources disagree: adopted {} ({}) over lower-priority sources",
+                adopted.role.as_str(),
+                decisive.detail
+            ),
+        )
+        .with_span(file_span(path)),
+        path,
+        candidates,
+    );
+    // D-EXEC-1：chosen 只能来自声明类来源（X2 / XNC / user_override）；决定层是 gbrjob 或
+    // 文件名规则时 chosen 为 null，采用值由 candidates[0].recommended 表示
+    if decisive.source.is_format_declaration() {
+        diag.with_chosen(0, decisive.source)
+            .expect("candidate 0 is the adopted value")
+    } else {
+        diag
+    }
+}
+
+/// 写入候选，并为每个能写成 layer_role 值的候选追加一条 resolve_with（值去重）。
+fn with_resolves(diag: Diagnostic, path: &str, candidates: Vec<Candidate>) -> Diagnostic {
+    let mut values: Vec<String> = Vec::new();
+    for value in candidates
+        .iter()
+        .filter_map(|c| c.interpretation.get(LAYER_ROLE))
+    {
+        if !values.contains(value) {
+            values.push(value.clone());
+        }
+    }
+    values
+        .iter()
+        .fold(diag.with_candidates(candidates), |diag, value| {
+            diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, value))
+        })
+}
+
+/// 按值完全相同分组，组的顺序为首次出现的顺序。
+fn group_exact<'a>(
+    claims: impl IntoIterator<Item = &'a RoleClaim>,
+) -> Vec<(RoleValue, Vec<&'a RoleClaim>)> {
+    let mut groups: Vec<(RoleValue, Vec<&RoleClaim>)> = Vec::new();
+    for claim in claims {
+        let value = RoleValue::of(claim);
+        match groups.iter_mut().find(|(v, _)| *v == value) {
+            Some((_, members)) => members.push(claim),
+            None => groups.push((value, vec![claim])),
+        }
+    }
+    groups
+}
+
+fn candidate(value: RoleValue, members: &[&RoleClaim], recommended: bool) -> Candidate {
+    let mut interpretation = BTreeMap::from([("role".to_owned(), value.role.as_str().to_owned())]);
+    if let Some(n) = value.copper_index {
+        interpretation.insert("copper_index".to_owned(), n.to_string());
+    }
+    if let Some(plating) = value.plating {
+        interpretation.insert("plating".to_owned(), plating.as_str().to_owned());
+    }
+    if let Some(text) = layer_role_value(value, members) {
+        interpretation.insert(LAYER_ROLE.to_owned(), text);
+    }
+    let best_tier = members.iter().map(|c| tier(c)).min().unwrap_or(4);
+    Candidate {
+        interpretation,
+        evidence: members
+            .iter()
+            .map(|c| Evidence {
+                stance: Stance::Supports,
+                provenance: Provenance {
+                    source: c.source,
+                    span: c.span.clone(),
+                    detail: Some(c.detail.clone()),
+                },
+            })
+            .collect(),
+        consequence: BTreeMap::new(),
+        confidence: tier_confidence(best_tier),
+        recommended,
+    }
+}
+
+/// 候选对应的 layer_role 覆盖值：优先用声明原文（X2 / XNC / gbrjob 的 `.FileFunction`
+/// 改为 ":" 分隔，覆盖值原样），否则由角色合成；写不出时为 None。
+fn layer_role_value(value: RoleValue, members: &[&RoleClaim]) -> Option<String> {
+    members
+        .iter()
+        .filter_map(|c| declared_value(c))
+        .find(|text| {
+            parse_layer_role_override(text)
+                .is_ok_and(|function| RoleValue::of_function(&function) == value)
+        })
+        .or_else(|| synthesized_value(value))
+}
+
+fn declared_value(claim: &RoleClaim) -> Option<String> {
+    match claim.source {
+        Source::UserOverride => Some(claim.detail.clone()),
+        Source::X2Attribute | Source::X2Comment | Source::XncAttribute | Source::Gbrjob => {
+            Some(claim.detail.replace(',', ":"))
+        }
+        _ => None,
+    }
+}
+
+/// 由角色写出 layer_role 值；缺少必要信息（底层 / 内层序号、钻孔跨层）时为 None。
+fn synthesized_value(value: RoleValue) -> Option<String> {
+    let text = match (value.role, value.copper_index) {
+        (LayerRole::CopperTop, index) => format!("Copper:L{}:Top", index.unwrap_or(1)),
+        (LayerRole::CopperInner, Some(n)) => format!("Copper:L{n}:Inr"),
+        (LayerRole::CopperBottom, Some(n)) => format!("Copper:L{n}:Bot"),
+        (LayerRole::SoldermaskTop, _) => "Soldermask:Top".to_owned(),
+        (LayerRole::SoldermaskBottom, _) => "Soldermask:Bot".to_owned(),
+        (LayerRole::LegendTop, _) => "Legend:Top".to_owned(),
+        (LayerRole::LegendBottom, _) => "Legend:Bot".to_owned(),
+        (LayerRole::PasteTop, _) => "Paste:Top".to_owned(),
+        (LayerRole::PasteBottom, _) => "Paste:Bot".to_owned(),
+        (LayerRole::Profile, _) => "Profile:NP".to_owned(),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// 一块板上只能有一个的层位置：单侧层（含顶层 / 底层铜）按角色，内层铜按序号；
+/// 钻孔、板框、其他、未知与缺序号的内层没有位置。
+fn position_key(role: LayerRole, copper_index: Option<u32>) -> Option<(LayerRole, Option<u32>)> {
+    match role {
+        LayerRole::CopperInner => copper_index.map(|n| (role, Some(n))),
+        LayerRole::Profile | LayerRole::Drill | LayerRole::Other | LayerRole::Unknown => None,
+        _ => Some((role, None)),
+    }
+}
+
+/// 功能重复（Z3）：role 已知的层按位置分组，组内文件数 ≥ 2 时每组一条诊断。
+fn duplicate_diags(inputs: &[IdentifyInput], identities: &[LayerIdentity]) -> Vec<Diagnostic> {
+    let mut groups: BTreeMap<(LayerRole, Option<u32>), Vec<usize>> = BTreeMap::new();
+    for (i, identity) in identities.iter().enumerate() {
+        let key = identity
+            .role
+            .known()
+            .and_then(|&role| position_key(role, identity.copper_index));
+        if let Some(key) = key {
+            groups.entry(key).or_default().push(i);
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, members)| members.len() >= 2)
+        .map(|((role, index), mut members)| {
+            members.sort_by(|&a, &b| inputs[a].path.cmp(&inputs[b].path));
+            let label = match index {
+                Some(n) => format!("{} L{n}", role.as_str()),
+                None => role.as_str().to_owned(),
+            };
+            let candidates = members.iter().map(|&i| {
+                let identity = &identities[i];
+                Candidate {
+                    interpretation: BTreeMap::from([("path".to_owned(), inputs[i].path.clone())]),
+                    evidence: identity
+                        .claims
+                        .first()
+                        .map(|c| Evidence {
+                            stance: Stance::Supports,
+                            provenance: Provenance {
+                                source: c.source,
+                                span: c.span.clone(),
+                                detail: Some(c.detail.clone()),
+                            },
+                        })
+                        .into_iter()
+                        .collect(),
+                    consequence: BTreeMap::new(),
+                    confidence: identity.confidence,
+                    recommended: false,
+                }
+            });
+            Diagnostic::new(
+                LayerCode::RoleDuplicate,
+                format!(
+                    "{} files have the same layer function {label}",
+                    members.len()
+                ),
+            )
+            .with_span(file_span(&inputs[members[0]].path))
+            .with_candidates(candidates)
+        })
+        .collect()
+}
+
+fn stackup_diag(missing_index: &[&str], duplicated: &[&str]) -> Diagnostic {
+    let mut reasons = Vec::new();
+    if !missing_index.is_empty() {
+        reasons.push(format!(
+            "inner copper layer without index: {}",
+            missing_index.join(", ")
+        ));
+    }
+    if !duplicated.is_empty() {
+        reasons.push(format!(
+            "copper layers at the same position: {}",
+            duplicated.join(", ")
+        ));
+    }
+    let mut offending: Vec<&str> = missing_index.iter().chain(duplicated).copied().collect();
+    offending.sort_unstable();
+    offending.dedup();
+    offending
+        .iter()
+        .fold(
+            Diagnostic::new(
+                LayerCode::StackupOrderUnknown,
+                format!("copper stack order is unknown: {}", reasons.join("; ")),
+            ),
+            |diag, path| diag.with_span(file_span(path)),
+        )
+        .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT])
+}
+
+/// 叠层位置排名；role 被阻断的层与 unknown 同列最后。
+fn stack_rank(role: Option<LayerRole>) -> u8 {
+    match role {
+        Some(LayerRole::LegendTop) => 0,
+        Some(LayerRole::PasteTop) => 1,
+        Some(LayerRole::SoldermaskTop) => 2,
+        Some(LayerRole::CopperTop) => 3,
+        Some(LayerRole::CopperInner) => 4,
+        Some(LayerRole::CopperBottom) => 5,
+        Some(LayerRole::SoldermaskBottom) => 6,
+        Some(LayerRole::PasteBottom) => 7,
+        Some(LayerRole::LegendBottom) => 8,
+        Some(LayerRole::Profile) => 9,
+        Some(LayerRole::Drill) => 10,
+        Some(LayerRole::Other) => 11,
+        Some(LayerRole::Unknown) | None => 12,
+    }
+}

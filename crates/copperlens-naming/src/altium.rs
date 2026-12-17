@@ -1,0 +1,84 @@
+//! Altium 文件名规则：Protel 扩展名（最后一个 "." 之后）。
+//!
+//! GKO 在一些用户的设置中是 keep-out 而不是板框，TXT / DRL 也可能不是钻孔，GP<n> 的平面层
+//! 没有可靠的叠层序号，这些规则都是 Weak。钻孔文件名含 "-Plated" / "-NonPlated" 时附加镀铜状态。
+
+use copperlens_model::drill::Plating;
+use copperlens_model::layer::LayerRole;
+
+use crate::{lookup, numbered, NamingMatch, Rule, Strength, Vendor};
+
+/// 固定扩展名。
+const EXTENSIONS: &[Rule] = &[
+    Rule::exact("GTL", LayerRole::CopperTop).index(1),
+    Rule::exact("GBL", LayerRole::CopperBottom),
+    Rule::exact("GTS", LayerRole::SoldermaskTop),
+    Rule::exact("GBS", LayerRole::SoldermaskBottom),
+    Rule::exact("GTO", LayerRole::LegendTop),
+    Rule::exact("GBO", LayerRole::LegendBottom),
+    Rule::exact("GTP", LayerRole::PasteTop),
+    Rule::exact("GBP", LayerRole::PasteBottom),
+    Rule::exact("GKO", LayerRole::Profile).weak(),
+    Rule::exact("GPT", LayerRole::Other),
+    Rule::exact("GPB", LayerRole::Other),
+    Rule::exact("TXT", LayerRole::Drill).weak(),
+    Rule::exact("DRL", LayerRole::Drill).weak(),
+];
+
+/// 映射到 Other 的带编号扩展名：机械层 GM<n>、钻孔图 GD<n>、钻孔引导 GG<n>（n ≥ 1）。
+const NUMBERED_OTHER: [(&str, &str); 3] = [("GM", "GM<n>"), ("GD", "GD<n>"), ("GG", "GG<n>")];
+
+pub(crate) fn classify(name: &str) -> Option<NamingMatch> {
+    let (_, ext) = name.rsplit_once('.')?;
+    let found = lookup(EXTENSIONS, Vendor::Altium, ext).or_else(|| numbered_extension(ext))?;
+    Some(with_plating(found, name))
+}
+
+/// G<n>（n = 1..=30，X2 序号 n + 1）、GP<n>（平面层，无序号，Weak）与 [`NUMBERED_OTHER`]。
+fn numbered_extension(ext: &str) -> Option<NamingMatch> {
+    let matched = |rule, role, copper_index, strength| NamingMatch {
+        vendor: Vendor::Altium,
+        rule,
+        role,
+        copper_index,
+        plating: None,
+        strength,
+    };
+    if let Some(n) = numbered(ext, "G", "").filter(|n| (1..=30).contains(n)) {
+        return Some(matched(
+            "G<n>",
+            LayerRole::CopperInner,
+            Some(n + 1),
+            Strength::Exact,
+        ));
+    }
+    let positive = |prefix| numbered(ext, prefix, "").is_some_and(|n| n >= 1);
+    if positive("GP") {
+        return Some(matched(
+            "GP<n>",
+            LayerRole::CopperInner,
+            None,
+            Strength::Weak,
+        ));
+    }
+    NUMBERED_OTHER
+        .iter()
+        .find(|&&(prefix, _)| positive(prefix))
+        .map(|&(_, rule)| matched(rule, LayerRole::Other, None, Strength::Exact))
+}
+
+/// 钻孔规则：文件名含 "-NonPlated" → NonPlated，含 "-Plated" → Plated（ASCII 大小写不敏感）。
+fn with_plating(found: NamingMatch, name: &str) -> NamingMatch {
+    if found.role != LayerRole::Drill {
+        return found;
+    }
+    let lower = name.to_ascii_lowercase();
+    let plating = if lower.contains("-nonplated") {
+        Some(Plating::NonPlated)
+    } else if lower.contains("-plated") {
+        Some(Plating::Plated)
+    } else {
+        None
+    };
+    NamingMatch { plating, ..found }
+}
