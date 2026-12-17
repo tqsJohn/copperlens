@@ -1,0 +1,99 @@
+# S-B / S-C spike measurements (TASK-003).
+# - sb: multithreading determinism matrix (i_overlay allow_multithreading, only
+#   inside spikes/) on ubuntu-latest (x86_64), macos-latest (aarch64) and
+#   windows-latest (x86_64); every configuration runs 20 times, each run in a
+#   fresh child process. The speedup ratio is read from ubuntu-latest only.
+# - sc-timing: overflow-checks cost on the reference machine: the S-A corpora
+#   (7 families x 1e4 / 1e5 / 1e6 edges) timed with the release-oc profile;
+#   the release profile runs next to it for comparison only.
+# The S-C classification (cases.jsonl / absolute.jsonl) runs locally.
+name: spike-sbsc
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["spike/s-bc"]
+
+permissions:
+  contents: read
+
+jobs:
+  sb:
+    name: S-B ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      SPIKE_RUNNER: github-${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Environment
+        run: |
+          out="spikes/results/S-B/ci-${{ matrix.os }}"
+          mkdir -p "$out"
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "runner=${SPIKE_RUNNER}"
+            echo "runner_os=${RUNNER_OS}"
+            echo "runner_arch=${RUNNER_ARCH}"
+            echo "rustc=$(rustc -V)"
+            echo "host=$(rustc -vV | sed -n 's/^host: //p')"
+            echo "cargo=$(cargo -V)"
+          } | tee "$out/env.txt"
+      # The runner tests spawn `sh` and send Unix signals; they cannot run on Windows.
+      - name: Unit tests
+        if: runner.os != 'Windows'
+        run: |
+          cargo test --locked --manifest-path spikes/Cargo.toml --workspace
+          cargo test --locked --manifest-path spikes/Cargo.toml -p spike-harness --features mt
+      # Independent of the unit tests: a test failure must not lose the matrix data.
+      - name: S-B matrix
+        if: ${{ !cancelled() }}
+        run: cargo run --locked --release --manifest-path spikes/Cargo.toml -p spike-harness --features mt -- sb --out spikes/results/S-B/ci-${{ matrix.os }} --runs 20
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ci-${{ matrix.os }}
+          path: spikes/results/S-B/ci-${{ matrix.os }}
+          if-no-files-found: error
+
+  sc-timing:
+    name: S-C release-oc timing
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SPIKE_RUNNER: github-ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Environment
+        run: |
+          mkdir -p spikes/results/S-C/ci
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "runner=${SPIKE_RUNNER}"
+            echo "rustc=$(rustc -V)"
+            echo "cargo=$(cargo -V)"
+            echo "nproc=$(nproc)"
+            echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
+            echo "mem_total_kb=$(grep MemTotal /proc/meminfo | tr -s ' ' | cut -d' ' -f2)"
+            echo "kernel=$(uname -sr)"
+          } | tee spikes/results/S-C/ci/env.txt
+      - name: Timing (release-oc, overflow-checks = true)
+        run: cargo run --locked --profile release-oc --manifest-path spikes/Cargo.toml -p spike-harness -- sc --timing-only --out spikes/results/S-C/ci
+      - name: Timing (release, comparison only)
+        if: ${{ !cancelled() }}
+        run: cargo run --locked --release --manifest-path spikes/Cargo.toml -p spike-harness -- sc --timing-only --out spikes/results/S-C/ci
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: sc-timing
+          path: spikes/results/S-C/ci
+          if-no-files-found: error

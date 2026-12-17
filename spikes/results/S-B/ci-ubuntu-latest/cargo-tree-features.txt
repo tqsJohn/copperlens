@@ -1,0 +1,9 @@
+i_overlay v9.3.0 (spikes/vendor/i_overlay-9.3.0-instrumented)
+[2m├──[0m spike-corpus v0.0.0 (spikes/corpus)
+[2m│[0m   [2m[35m└──[0m spike-corpus feature "default"
+[2m│[0m   [2m[35m [0m   [2m└──[0m spike-harness v0.0.0 (spikes/harness)
+[2m│[0m   [2m[35m [0m   [2m [0m   [2m[35m├──[0m spike-harness feature "default" (command-line)
+[2m│[0m   [2m[35m [0m   [2m [0m   [2m[35m└──[0m spike-harness feature "mt" (command-line)
+[2m└──[0m spike-harness v0.0.0 (spikes/harness) [33m[2m(*)[39m[22m
+[2m[35m└──[0m i_overlay feature "allow_multithreading"
+[2m[35m [0m   [2m[35m└──[0m spike-harness feature "mt" (command-line)
