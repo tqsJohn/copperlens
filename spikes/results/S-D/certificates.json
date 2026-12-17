@@ -1,0 +1,139 @@
+{
+  "C1": {
+    "by_class": {
+      "drop_thin_strip": {
+        "captured": 0,
+        "total": 1945
+      },
+      "merge_holes": {
+        "captured": 0,
+        "total": 993
+      },
+      "natural": {
+        "captured": 0,
+        "total": 0
+      },
+      "shift_vertex": {
+        "captured": 1521,
+        "total": 2235
+      }
+    },
+    "capture_rate": 0.294026,
+    "captured": 1521,
+    "clean_cases": 2308,
+    "false_positive_rate": 0.0,
+    "false_positives": 0,
+    "total": 5173,
+    "verified_clean_cases": 2297,
+    "verified_clean_false_positive_rate": 0.0,
+    "verified_clean_false_positives": 0
+  },
+  "C2": {
+    "by_class": {
+      "drop_thin_strip": {
+        "captured": 1945,
+        "total": 1945
+      },
+      "merge_holes": {
+        "captured": 993,
+        "total": 993
+      },
+      "natural": {
+        "captured": 0,
+        "total": 0
+      },
+      "shift_vertex": {
+        "captured": 2235,
+        "total": 2235
+      }
+    },
+    "capture_rate": 1.0,
+    "captured": 5173,
+    "clean_cases": 2308,
+    "false_positive_rate": 0.990901,
+    "false_positives": 2287,
+    "total": 5173,
+    "verified_clean_cases": 2297,
+    "verified_clean_false_positive_rate": 0.990857,
+    "verified_clean_false_positives": 2276
+  },
+  "C3": {
+    "by_class": {
+      "drop_thin_strip": {
+        "captured": 1945,
+        "total": 1945
+      },
+      "merge_holes": {
+        "captured": 993,
+        "total": 993
+      },
+      "natural": {
+        "captured": 0,
+        "total": 0
+      },
+      "shift_vertex": {
+        "captured": 2230,
+        "total": 2235
+      }
+    },
+    "capture_rate": 0.999033,
+    "captured": 5168,
+    "clean_cases": 2308,
+    "false_positive_rate": 0.000866,
+    "false_positives": 2,
+    "total": 5173,
+    "verified_clean_cases": 2297,
+    "verified_clean_false_positive_rate": 0.0,
+    "verified_clean_false_positives": 0
+  },
+  "C4": {
+    "by_class": {
+      "drop_thin_strip": {
+        "captured": 1945,
+        "total": 1945
+      },
+      "merge_holes": {
+        "captured": 993,
+        "total": 993
+      },
+      "natural": {
+        "captured": 0,
+        "total": 0
+      },
+      "shift_vertex": {
+        "captured": 2235,
+        "total": 2235
+      }
+    },
+    "capture_rate": 1.0,
+    "captured": 5173,
+    "clean_cases": 2308,
+    "false_positive_rate": 0.000866,
+    "false_positives": 2,
+    "total": 5173,
+    "verified_clean_cases": 2297,
+    "verified_clean_false_positive_rate": 0.0,
+    "verified_clean_false_positives": 0
+  },
+  "area_bound_kind": "certified",
+  "counterexamples": {
+    "drop_thin_strip": 1945,
+    "merge_holes": 993,
+    "natural": 0,
+    "shift_vertex": 2235,
+    "total": 5173
+  },
+  "meta": {
+    "captured": "certificate returns false on a counterexample",
+    "clean_set": "base cases that are not natural counterexamples",
+    "counterexample_set": "natural (|dA| > sum L_e D_e) + injected (fail the reference oracle)",
+    "d_units": "D_e = ceil(cumulative D_obs) of the test run (spike_counters)",
+    "epsilon_nm": 100,
+    "false_positive": "certificate returns false on a clean case",
+    "reference": "input x 2^20, same engine configuration",
+    "scale_s": 1,
+    "trig": "q62_table",
+    "verified_clean_set": "clean cases whose output passes the reference oracle"
+  },
+  "selected": "C4"
+}
