@@ -14,6 +14,7 @@ use copperlens_model::nm::{Nm, Point};
 use copperlens_model::num::div_round_half_even;
 
 use super::aperture::{apply_transform, ccw_polygon, GeomFail, Lin};
+use super::budget::MACRO_PRIMITIVES_MAX;
 use super::item::{Exposure, Shape};
 use super::rational::{RatError, RatPoint, Rational};
 use super::Issue;
@@ -30,13 +31,29 @@ pub(super) struct MacroEnv<'a> {
 /// 用 AD 实参 params（$1、$2…）求值宏模板，返回 Group 部件。
 ///
 /// 未定义变量按 0 求值并把 geom_macro_undefined_var 追加到 warnings；溢出、除零、表达式过深、
-/// 原语不受支持时返回对应的诊断。
+/// 原语不受支持时返回对应的诊断；原语超过 [`MACRO_PRIMITIVES_MAX`] 条时不求值，返回
+/// geom_macro_too_large。
 pub(super) fn eval_macro(
     template: &MacroTemplate,
     params: &[Decimal],
     env: &MacroEnv,
     warnings: &mut Vec<Issue>,
 ) -> Result<Vec<(Exposure, Shape)>, Issue> {
+    let n = template
+        .statements
+        .iter()
+        .filter(|s| matches!(s, MacroStatement::Primitive { .. }))
+        .count();
+    if n > MACRO_PRIMITIVES_MAX {
+        return Err(Issue::new(
+            GeomCode::MacroTooLarge,
+            format!(
+                "macro {} has {n} primitives, more than {MACRO_PRIMITIVES_MAX}",
+                template.name
+            ),
+            vec![env.ad_pos, template.pos],
+        ));
+    }
     let mut eval = Eval {
         env,
         vars: BTreeMap::new(),

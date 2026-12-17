@@ -13,12 +13,17 @@
 //! - 数值（D2 / D6）：坐标先在精确有理数上完成全部变换，再调用一次 div_round_half_even 换算为 nm；
 //!   90° 的整数倍旋转不进入三角函数，其余角度用 F-TRIG 整数 CORDIC；全程不用浮点。
 //!
-//! 预算：图元数与访问的对象数都以 [`ExpandBudget::max_items`] 为上限（SR 复制前先用 checked 乘法
-//! 核对），超出时输出 geom_expand_budget_exceeded 并立即停止，items 为 Blocked，不会耗尽内存。
-//! 块嵌套用显式栈展开，深度上限为 [`ExpandBudget::max_block_depth`]。
+//! 预算：按展开权重（1 + 顶点 / 线段数，宏 flash 计全部部件，见 `budget`）在每次分配之前计费——
+//! flash 平移前、region 重映射前、draw 构造后入列前、SR 复制前（body 权重 × (副本数 − 1)，checked
+//! 乘法）。两级上限：本层累计不超过 [`ExpandBudget::max_weight`]，否则输出
+//! geom_expand_budget_exceeded；同一 [`WorkMeter`]（一条命令的各层共用）不超过其上限，否则输出
+//! geom_package_budget_exceeded。二者都立即停止，items 为 Blocked，不会耗尽内存。图元数与访问的
+//! 对象数仍以 [`ExpandBudget::max_items`] 为上限。块嵌套用显式栈展开，深度上限为
+//! [`ExpandBudget::max_block_depth`]；宏模板的原语数上限为 [`MACRO_PRIMITIVES_MAX`]。
 
 mod aperture;
 mod block;
+mod budget;
 mod item;
 mod macro_eval;
 mod rational;
@@ -44,8 +49,11 @@ use aperture::{
 };
 use block::{expand_block_flash, Ctx};
 use macro_eval::{eval_macro, MacroEnv};
-use step_repeat::{expand_step_repeat, RepeatError};
+use step_repeat::{expand_step_repeat, repeat_extra_weight, RepeatError};
 
+pub use budget::{
+    item_weight, shape_weight, BudgetExhausted, WorkMeter, MACRO_PRIMITIVES_MAX, PACKAGE_WEIGHT_MAX,
+};
 pub use item::{Exposure, GroupKey, Item, ItemOrigin, Shape};
 
 /// 展开预算。
@@ -53,6 +61,8 @@ pub use item::{Exposure, GroupKey, Item, ItemOrigin, Shape};
 pub struct ExpandBudget {
     /// 图元数上限，同时是访问对象数（含块 flash 与 SR 本身）的上限。
     pub max_items: u64,
+    /// 单层展开权重上限（权重见 [`item_weight`]）。
+    pub max_weight: u64,
     /// 块 aperture 嵌套深度上限（顶层对象的深度为 0）。
     pub max_block_depth: u32,
     /// 宏表达式嵌套深度上限（根节点为 1）。
@@ -62,6 +72,7 @@ pub struct ExpandBudget {
 impl ExpandBudget {
     pub const DEFAULT: ExpandBudget = ExpandBudget {
         max_items: 10_000_000,
+        max_weight: 8_000_000,
         max_block_depth: 32,
         max_macro_expr_depth: 64,
     };
@@ -79,12 +90,29 @@ pub struct Expanded {
 
 /// 把一个 Gerber 层（path 只用于诊断的 span 与 affected_outputs）的 L2 图形展开为有序图元流。
 ///
-/// geometry 为 Blocked 的层由调用方跳过，不调用本函数。
+/// geometry 为 Blocked 的层由调用方跳过，不调用本函数。等价于用一个新的
+/// `WorkMeter::new(budget.max_weight)` 调用 [`expand_layer_metered`]。
 pub fn expand_layer(path: &str, stream: &GraphicsStream, budget: &ExpandBudget) -> Expanded {
+    let mut meter = WorkMeter::new(budget.max_weight);
+    expand_layer_metered(path, stream, budget, &mut meter)
+}
+
+/// 同 [`expand_layer`]，但展开权重同时计入 meter（一条命令的各层共用，跨层累计）。
+///
+/// 本层累计超过 budget.max_weight 时输出 geom_expand_budget_exceeded；meter 耗尽时输出
+/// geom_package_budget_exceeded；二者都使该层 items 为 Blocked。已计费的权重不退还。
+pub fn expand_layer_metered(
+    path: &str,
+    stream: &GraphicsStream,
+    budget: &ExpandBudget,
+    meter: &mut WorkMeter,
+) -> Expanded {
     let mut expander = Expander {
         path,
         stream,
         budget,
+        meter,
+        weight: 0,
         items: Vec::new(),
         issues: Vec::new(),
         seen: HashSet::new(),
@@ -155,24 +183,28 @@ enum Frame<'a> {
     },
 }
 
-struct Expander<'a> {
+struct Expander<'a, 'm> {
     path: &'a str,
     stream: &'a GraphicsStream,
     budget: &'a ExpandBudget,
+    /// 包级计数器（跨层累计）。
+    meter: &'m mut WorkMeter,
+    /// 本层已计费的展开权重。
+    weight: u64,
     items: Vec<Item>,
     issues: Vec<Issue>,
     /// 已输出诊断的 (code, 首个 span, message)，用于去重。
     seen: HashSet<(DiagCode, Option<SrcPos>, String)>,
     visits: u64,
-    /// flash 的局部几何，None 表示计算失败（诊断已输出）。只查找、不迭代。
-    flashes: HashMap<GroupKey, Option<Local>>,
+    /// flash 的局部几何与每次 flash 的权重，None 表示计算失败（诊断已输出）。只查找、不迭代。
+    flashes: HashMap<GroupKey, Option<(Local, u64)>>,
     /// draw 的笔形，None 表示计算失败。
     pens: HashMap<GroupKey, Option<Pen>>,
     /// 超出预算：立即停止。
     stopped: bool,
 }
 
-impl<'a> Expander<'a> {
+impl<'a> Expander<'a, '_> {
     fn run(&mut self) {
         let stream = self.stream;
         let mut stack = vec![Frame::Objects {
@@ -231,12 +263,43 @@ impl<'a> Expander<'a> {
         self.report(Issue::new(
             GeomCode::ExpandBudgetExceeded,
             format!(
-                "expansion exceeds the budget of {} items or visited objects",
-                self.budget.max_items
+                "expansion exceeds the budget of {} items or visited objects, or {} weight units (1 + vertices / segments per item; a macro flash counts all its parts)",
+                self.budget.max_items, self.budget.max_weight
             ),
             vec![pos],
         ));
         self.stopped = true;
+    }
+
+    fn package_exceeded(&mut self, pos: SrcPos, e: BudgetExhausted) {
+        self.report(Issue::new(
+            GeomCode::PackageBudgetExceeded,
+            format!(
+                "expansion needs {} more weight units but only {} of the command budget of {} remain (earlier layers used the rest)",
+                e.requested,
+                e.limit - e.used,
+                e.limit
+            ),
+            vec![pos],
+        ));
+        self.stopped = true;
+    }
+
+    /// 在分配之前计费 w：先查本层上限，再计入包级计数器；任一超出时输出诊断、停止并返回 false。
+    fn charge(&mut self, w: u64, pos: SrcPos) -> bool {
+        let weight = match self.weight.checked_add(w) {
+            Some(n) if n <= self.budget.max_weight => n,
+            _ => {
+                self.exceeded(pos);
+                return false;
+            }
+        };
+        if let Err(e) = self.meter.charge(w) {
+            self.package_exceeded(pos, e);
+            return false;
+        }
+        self.weight = weight;
+        true
     }
 
     fn push(&mut self, item: Item) {
@@ -363,18 +426,25 @@ impl<'a> Expander<'a> {
             let local = self.flash_local(&key, entry, obj.pos);
             self.flashes.insert(key, local);
         }
+        let w = match self.flashes.get(&key) {
+            Some(Some((Local::Shape(_) | Local::Group(_), w))) => *w,
+            // 零尺寸（已输出 info）或计算失败（已输出诊断）：不产生图元，不计费
+            _ => return,
+        };
         let at = match ctx.map_point(at, unit) {
             Ok(at) => at,
             Err(f) => return self.report(fail_issue(f, vec![obj.pos])),
         };
+        if !self.charge(w, obj.pos) {
+            return;
+        }
         let shape = match self.flashes.get(&key) {
-            Some(Some(Local::Shape(local))) => local.translated(at),
-            Some(Some(Local::Group(parts))) => Some(Shape::Group {
+            Some(Some((Local::Shape(local), _))) => local.translated(at),
+            Some(Some((Local::Group(parts), _))) => Some(Shape::Group {
                 key,
                 at,
                 parts: parts.clone(),
             }),
-            // 零尺寸（已输出 info）或计算失败（已输出诊断）
             _ => return,
         };
         match shape {
@@ -387,8 +457,14 @@ impl<'a> Expander<'a> {
         }
     }
 
-    /// 非块光圈在 key.transform 下的局部几何；诊断的 span 为 [AD 位置, 首个用到它的对象]。
-    fn flash_local(&mut self, key: &GroupKey, entry: &ApertureEntry, pos: SrcPos) -> Option<Local> {
+    /// 非块光圈在 key.transform 下的局部几何与每次 flash 的权重；诊断的 span 为
+    /// [AD 位置, 首个用到它的对象]。
+    fn flash_local(
+        &mut self,
+        key: &GroupKey,
+        entry: &ApertureEntry,
+        pos: SrcPos,
+    ) -> Option<(Local, u64)> {
         let unit = self.stream.unit;
         let spans = vec![entry.pos, pos];
         let d = key.aperture.0;
@@ -429,7 +505,15 @@ impl<'a> Expander<'a> {
                 spans,
             ));
         }
-        Some(local)
+        let w = match &local {
+            Local::Empty => 0,
+            Local::Shape(shape) => shape_weight(shape),
+            Local::Group(parts) => parts
+                .iter()
+                .map(|(_, part)| shape_weight(part))
+                .fold(1, u64::saturating_add),
+        };
+        Some((local, w))
     }
 
     fn macro_local(
@@ -529,11 +613,16 @@ impl<'a> Expander<'a> {
             }
         };
         match shape {
-            Ok(shape) => self.push(Item {
-                polarity: ctx.polarity(obj.polarity),
-                shape,
-                origin: Self::origin(obj, top, Some(aperture)),
-            }),
+            Ok(shape) => {
+                if !self.charge(shape_weight(&shape), obj.pos) {
+                    return;
+                }
+                self.push(Item {
+                    polarity: ctx.polarity(obj.polarity),
+                    shape,
+                    origin: Self::origin(obj, top, Some(aperture)),
+                })
+            }
             Err(f) => self.report(fail_issue(f, vec![obj.pos])),
         }
     }
@@ -547,6 +636,14 @@ impl<'a> Expander<'a> {
         ctx: &Ctx,
         top: u32,
     ) {
+        // 重映射之前按输入轮廓计费（与结果 Region 的 shape_weight 相同）
+        let w = contours
+            .iter()
+            .map(|c| 1u64.saturating_add(u64::try_from(c.segments.len()).unwrap_or(u64::MAX)))
+            .fold(1, u64::saturating_add);
+        if !self.charge(w, obj.pos) {
+            return;
+        }
         let unit = self.stream.unit;
         let map_contour = |c: &Contour| -> Result<Contour, GeomFail> {
             let segments = c
@@ -578,6 +675,15 @@ impl<'a> Expander<'a> {
     }
 
     fn repeat(&mut self, sr: &StepRepeat, pos: SrcPos, start: usize, ctx: &Ctx) {
+        // 复制（reserve / translated）之前按 body 权重 × (副本数 − 1) 计费
+        match repeat_extra_weight(&self.items, start, sr) {
+            None => return self.exceeded(pos),
+            Some(w) => {
+                if !self.charge(w, pos) {
+                    return;
+                }
+            }
+        }
         let unit = self.stream.unit;
         let max_items = self.budget.max_items;
         match expand_step_repeat(&mut self.items, start, sr, ctx, unit, max_items) {
