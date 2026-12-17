@@ -7,7 +7,9 @@
 //! - 表达式按 GS §4.5.4.2 递归下降：`+ - x /`、一元正负号与括号；表达式级的一元符号作用于整个
 //!   项（`-$1x2` = −($1 × 2)），因子级也接受一元符号；大写 `X` 归一为乘法（Eagle，PITFALLS G8），
 //!   每条使用了大写 X 的语句记一次，由调用方报 gerber_syntax_variant；
-//! - 不允许空白（GS §3.1）；括号与一元符号的嵌套深度上限为 [`MAX_DEPTH`]。
+//! - 不允许空白（GS §3.1）；括号与一元符号的嵌套深度上限为 [`MAX_DEPTH`]；
+//! - 运算符链按树高度计费，上限 [`MAX_EXPR_HEIGHT`]，与求值器一致：超限时在构造节点前拒绝，
+//!   因此 `1+1+…` 这类超长链不会生成超深的左深树（SEC-001）。
 
 use copperlens_model::aperture::{MacroExpr, MacroStatement, MacroTemplate};
 use copperlens_model::decimal::parse_decimal;
@@ -17,6 +19,10 @@ use super::lexer::Word;
 
 /// 表达式嵌套深度上限。
 const MAX_DEPTH: u32 = 64;
+
+/// 表达式树高度上限（根节点高度为 1），与 copperlens_geom::expand::ExpandBudget::DEFAULT
+/// .max_macro_expr_depth 相同；formats 不依赖 geom，所以这里写字面量。
+const MAX_EXPR_HEIGHT: u32 = 64;
 
 /// 合法的原语码。
 const PRIMITIVES: [&str; 9] = ["1", "2", "4", "5", "6", "7", "20", "21", "22"];
@@ -148,7 +154,7 @@ fn expression(text: &str, uppercase_x: &mut bool) -> Result<MacroExpr, String> {
         at: 0,
         uppercase_x: false,
     };
-    let expr = parser.expr(0)?;
+    let (expr, _) = parser.expr(0)?;
     if parser.at != parser.text.len() {
         return Err(format!("unexpected character in expression {text:?}"));
     }
@@ -158,6 +164,7 @@ fn expression(text: &str, uppercase_x: &mut bool) -> Result<MacroExpr, String> {
 
 /// 递归下降解析器：expr = ['+'|'-'] term {('+'|'-') term}；term = factor {('x'|'X'|'/') factor}；
 /// factor = '(' expr ')' | '$' n | 无符号十进制数 | ('+'|'-') factor。
+/// expr / term / factor 返回 (子树, 子树高度)：Num / Var 为 1，Neg 与二元节点为最高子树 + 1，括号不计高度。
 struct Parser<'t> {
     text: &'t [u8],
     at: usize,
@@ -169,12 +176,13 @@ impl Parser<'_> {
         self.text.get(self.at).copied()
     }
 
-    fn expr(&mut self, depth: u32) -> Result<MacroExpr, String> {
+    fn expr(&mut self, depth: u32) -> Result<(MacroExpr, u32), String> {
         let depth = deeper(depth)?;
-        let mut acc = match self.peek() {
+        let (mut acc, mut height) = match self.peek() {
             Some(b'-') => {
                 self.at += 1;
-                MacroExpr::Neg(Box::new(self.term(depth)?))
+                let (t, h) = self.term(depth)?;
+                (MacroExpr::Neg(Box::new(t)), grow(h)?)
             }
             Some(b'+') => {
                 self.at += 1;
@@ -184,32 +192,36 @@ impl Parser<'_> {
         };
         while let Some(op @ (b'+' | b'-')) = self.peek() {
             self.at += 1;
-            let rhs = Box::new(self.term(depth)?);
+            let (rhs, rhs_height) = self.term(depth)?;
+            height = grow(height.max(rhs_height))?;
+            let (lhs, rhs) = (Box::new(acc), Box::new(rhs));
             acc = if op == b'+' {
-                MacroExpr::Add(Box::new(acc), rhs)
+                MacroExpr::Add(lhs, rhs)
             } else {
-                MacroExpr::Sub(Box::new(acc), rhs)
+                MacroExpr::Sub(lhs, rhs)
             };
         }
-        Ok(acc)
+        Ok((acc, height))
     }
 
-    fn term(&mut self, depth: u32) -> Result<MacroExpr, String> {
-        let mut acc = self.factor(depth)?;
+    fn term(&mut self, depth: u32) -> Result<(MacroExpr, u32), String> {
+        let (mut acc, mut height) = self.factor(depth)?;
         while let Some(op @ (b'x' | b'X' | b'/')) = self.peek() {
             self.at += 1;
             self.uppercase_x |= op == b'X';
-            let rhs = Box::new(self.factor(depth)?);
+            let (rhs, rhs_height) = self.factor(depth)?;
+            height = grow(height.max(rhs_height))?;
+            let (lhs, rhs) = (Box::new(acc), Box::new(rhs));
             acc = if op == b'/' {
-                MacroExpr::Div(Box::new(acc), rhs)
+                MacroExpr::Div(lhs, rhs)
             } else {
-                MacroExpr::Mul(Box::new(acc), rhs)
+                MacroExpr::Mul(lhs, rhs)
             };
         }
-        Ok(acc)
+        Ok((acc, height))
     }
 
-    fn factor(&mut self, depth: u32) -> Result<MacroExpr, String> {
+    fn factor(&mut self, depth: u32) -> Result<(MacroExpr, u32), String> {
         match self.peek() {
             Some(b'(') => {
                 self.at += 1;
@@ -223,11 +235,12 @@ impl Parser<'_> {
             Some(b'$') => {
                 self.at += 1;
                 let digits = self.run(|b| b.is_ascii_digit());
-                Ok(MacroExpr::Var(variable(digits)?))
+                Ok((MacroExpr::Var(variable(digits)?), 1))
             }
             Some(b'-') => {
                 self.at += 1;
-                Ok(MacroExpr::Neg(Box::new(self.factor(deeper(depth)?)?)))
+                let (f, h) = self.factor(deeper(depth)?)?;
+                Ok((MacroExpr::Neg(Box::new(f)), grow(h)?))
             }
             Some(b'+') => {
                 self.at += 1;
@@ -236,7 +249,7 @@ impl Parser<'_> {
             Some(b) if b.is_ascii_digit() || b == b'.' => {
                 let number = self.run(|b| b.is_ascii_digit() || b == b'.');
                 parse_decimal(number)
-                    .map(MacroExpr::Num)
+                    .map(|d| (MacroExpr::Num(d), 1))
                     .map_err(|_| format!("invalid number {number:?} in expression"))
             }
             Some(b) => Err(format!(
@@ -256,6 +269,16 @@ impl Parser<'_> {
         // 只前进过 ASCII 字节，切片位于字符边界
         std::str::from_utf8(&self.text[start..self.at]).unwrap_or_default()
     }
+}
+
+/// 以高度为 height 的最高子树构造一个新节点：返回新节点的高度，超过 [`MAX_EXPR_HEIGHT`] 时拒绝。
+fn grow(height: u32) -> Result<u32, String> {
+    if height >= MAX_EXPR_HEIGHT {
+        return Err(format!(
+            "expression nested deeper than {MAX_EXPR_HEIGHT} levels"
+        ));
+    }
+    Ok(height + 1)
 }
 
 fn deeper(depth: u32) -> Result<u32, String> {
@@ -361,6 +384,9 @@ mod tests {
         }
         let deep = format!("1,1,{}1{},0,0", "(".repeat(80), ")".repeat(80));
         assert!(am(&["AMDeep", &deep]).is_err());
+        let chain = format!("1,1,1{},0,0", "+1".repeat(64));
+        let (reason, _) = am(&["AMChain", &chain]).expect_err("height 65 chain");
+        assert!(reason.contains("deeper than 64"), "{reason}");
         let deprecated = am(&["AMOld", "22,1,6.8,1.2,0,0,0"]).expect("macro");
         assert_eq!(deprecated.deprecated, [(22, pos(1))]);
     }
