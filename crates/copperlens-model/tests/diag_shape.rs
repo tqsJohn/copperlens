@@ -293,6 +293,11 @@ fn common_codes() {
             "arithmetic_overflow",
             Severity::Error,
         ),
+        (
+            CommonCode::DiagnosticsTruncated,
+            "diagnostics_truncated",
+            Severity::Info,
+        ),
     ];
     assert_eq!(CommonCode::ALL.len(), expected.len());
     for ((code, text, severity), listed) in expected.into_iter().zip(CommonCode::ALL) {

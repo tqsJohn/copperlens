@@ -16,8 +16,8 @@ use copperlens_model::aperture::{ApertureDef, ApertureEntry, MacroTemplate};
 use copperlens_model::attrs::{AttrSetId, AttrTable, FileAttribute};
 use copperlens_model::decimal::{decimal_to_nm, parse_decimal, Decimal, DecimalError, LengthUnit};
 use copperlens_model::diag::{
-    Candidate, CommonCode, Confidence, ConsequenceValue, DiagCode, Diagnostic, Evidence,
-    GerberCode, ResolveArg, Stance,
+    Candidate, CommonCode, Confidence, ConsequenceValue, DiagCap, DiagCode, Diagnostic, Evidence,
+    GerberCode, ResolveArg, Stance, DIAG_PER_CODE_MAX,
 };
 use copperlens_model::graphics::{
     ApertureTransform, ArcDir, Contour, CoordFormat, DCode, FilePolarity, GerberStats,
@@ -134,6 +134,7 @@ pub(crate) fn run(
         undefined_reported: BTreeSet::new(),
         tallies: Tallies::default(),
         ended: false,
+        cap: DiagCap::default(),
         diags: Vec::new(),
     };
     it.execute(tokens);
@@ -143,6 +144,7 @@ pub(crate) fn run(
     it.unit_diagnostics(&decls, ov);
     let image_polarity = it.image_polarity_diagnostics(ov);
     it.arc_mode_diagnostics(ov);
+    it.suppressed_diagnostics();
     let stream = it.unit.map(|unit| GraphicsStream {
         unit,
         apertures: it.apertures,
@@ -356,6 +358,16 @@ fn parse_word(text: &str) -> Option<WordCmd<'_>> {
     (stage > 0).then_some(cmd)
 }
 
+/// 被拒绝的 word 是否可能改变当前点或图形状态：含 X / Y / I / J / D / G（不分大小写）。
+fn carries_state(text: &[u8]) -> bool {
+    text.iter().any(|b| {
+        matches!(
+            b.to_ascii_uppercase(),
+            b'X' | b'Y' | b'I' | b'J' | b'D' | b'G'
+        )
+    })
+}
+
 /// G / D / M 之后的数字串。
 fn code(value: &str) -> Option<Code> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -537,6 +549,7 @@ struct Tallies {
     coordinate_invalid: Tally,
     coordinate_range: Tally,
     overflow: Tally,
+    malformed_operation: Tally,
 }
 
 /// %SR 的参数。
@@ -675,13 +688,15 @@ struct Interp<'a> {
     undefined_reported: BTreeSet<Option<DCode>>,
     tallies: Tallies,
     ended: bool,
+    /// report / report_blocking 按 (file, code) 截断，超出部分在文件结束时汇总。
+    cap: DiagCap,
     diags: Vec<Diagnostic>,
 }
 
 impl Interp<'_> {
     fn report(&mut self, code: impl Into<DiagCode>, pos: SrcPos, message: impl Into<String>) {
         let diag = Diagnostic::new(code, message).with_span(pos.to_span(self.path));
-        self.diags.push(diag);
+        self.push_diag(diag);
     }
 
     /// 使几何不可确定的诊断：阻断 `layer:<path>/geometry`。
@@ -694,7 +709,38 @@ impl Interp<'_> {
         let diag = Diagnostic::new(code, message)
             .with_span(pos.to_span(self.path))
             .blocking([self.keys.geometry.clone()]);
-        self.diags.push(diag);
+        self.push_diag(diag);
+    }
+
+    /// 经 [`DiagCap`] 登记：每个 (file, code) 只保留前 DIAG_PER_CODE_MAX 条，其余只计数。
+    fn push_diag(&mut self, diag: Diagnostic) {
+        if self.cap.admit(&diag, DIAG_PER_CODE_MAX) {
+            self.diags.push(diag);
+        }
+    }
+
+    /// 文件结束时为每个被截断的 code 输出一条 gerber_diagnostics_suppressed（不再经截断器）。
+    fn suppressed_diagnostics(&mut self) {
+        for group in std::mem::take(&mut self.cap).suppressed() {
+            let mut diag = Diagnostic::new(
+                GerberCode::DiagnosticsSuppressed,
+                format!(
+                    "{} more {} diagnostic(s) in this file are not listed; only the first {DIAG_PER_CODE_MAX} are kept",
+                    group.count,
+                    group.code.as_str()
+                ),
+            );
+            if let Some(span) = group.first {
+                diag = diag.with_span(span);
+            }
+            self.diags.push(diag);
+        }
+    }
+
+    /// 被跳过的 word 含坐标、D 码或 G 码：可能是一次操作或状态切换，当前点不再可知。
+    fn malformed(&mut self, pos: SrcPos) {
+        self.current = (Axis::Opaque, Axis::Opaque);
+        self.tallies.malformed_operation.hit(pos);
     }
 
     fn variant(&mut self, pos: SrcPos, reason: &str) {
@@ -1141,16 +1187,29 @@ impl Interp<'_> {
     fn word(&mut self, word: &Word<'_>) {
         let pos = word.pos;
         let Ok(text) = std::str::from_utf8(&word.text) else {
-            self.unknown(pos, &String::from_utf8_lossy(&word.text));
+            if carries_state(&word.text) {
+                self.malformed(pos);
+            } else {
+                self.unknown(pos, &String::from_utf8_lossy(&word.text));
+            }
             return;
         };
         let Some(cmd) = parse_word(text) else {
-            self.unknown(pos, text);
+            if carries_state(text.as_bytes()) {
+                self.malformed(pos);
+            } else {
+                self.unknown(pos, text);
+            }
             return;
         };
         let mut variant: Option<&'static str> = None;
         if let Some(g) = cmd.g {
             if !self.g_code(g, pos) {
+                if cmd.has_coords() || cmd.d.is_some() {
+                    self.malformed(pos);
+                } else {
+                    self.unknown(pos, &format!("G{:02}", g.value));
+                }
                 return;
             }
             if g.digits != 2 {
@@ -1191,7 +1250,7 @@ impl Interp<'_> {
                         }
                     }
                     _ => {
-                        self.unknown(pos, text);
+                        self.malformed(pos);
                         return;
                     }
                 }
@@ -1229,7 +1288,7 @@ impl Interp<'_> {
         }
     }
 
-    /// 执行 G 码；未知 G 码报 gerber_unknown_command 并返回 false（整个 word 被跳过）。
+    /// 执行 G 码；未知 G 码返回 false（整个 word 被跳过，由 word() 决定报告方式）。
     fn g_code(&mut self, g: Code, pos: SrcPos) -> bool {
         match g.value {
             1 => self.plot = Some(Plot::Linear),
@@ -1258,10 +1317,7 @@ impl Interp<'_> {
                 pos,
                 "G91 incremental notation is not supported",
             ),
-            other => {
-                self.unknown(pos, &format!("G{other:02}"));
-                return false;
-            }
+            _ => return false,
         }
         true
     }
@@ -1790,6 +1846,15 @@ impl Interp<'_> {
             format!(
                 "{} arc(s) overflow integer arithmetic while computing the center",
                 t.overflow.count
+            ),
+        );
+        self.emit_tally(
+            t.malformed_operation,
+            GerberCode::OperationMalformed,
+            true,
+            format!(
+                "{} malformed word(s) carrying coordinates, an operation code or a G code were skipped; the current point and the layer geometry are undetermined",
+                t.malformed_operation.count
             ),
         );
     }

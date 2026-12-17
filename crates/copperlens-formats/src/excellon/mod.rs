@@ -25,7 +25,9 @@ pub use sidecar::apply_hints;
 
 use std::collections::BTreeMap;
 
-use copperlens_model::diag::{assign_ids, sort_diagnostics, DiagId, Diagnostic};
+use copperlens_model::diag::{
+    assign_ids, cap_per_code, sort_diagnostics, DiagId, Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX,
+};
 use copperlens_model::drill::{DrillDoc, Plating, PlatingInfo, Tool};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, SourceFile};
@@ -54,6 +56,24 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
         .chain(exec.diags)
         .chain(plating_diags)
         .collect();
+    sort_diagnostics(&mut diags);
+    // 每个 (file, code) 只保留前 DIAG_PER_CODE_MAX 条；阻断诊断只在其输出已被保留者覆盖时截断，
+    // 所以下面的 Blocked 字段只引用保留的诊断且不会丢失阻断来源
+    let (mut diags, suppressed) = cap_per_code(diags, DIAG_PER_CODE_MAX);
+    for group in suppressed {
+        let mut diag = Diagnostic::new(
+            ExcellonCode::DiagnosticsSuppressed,
+            format!(
+                "{} more {} diagnostic(s) in this file are not listed; only the first {DIAG_PER_CODE_MAX} are kept",
+                group.count,
+                group.code.as_str()
+            ),
+        );
+        if let Some(span) = group.first {
+            diag = diag.with_span(span);
+        }
+        diags.push(diag);
+    }
     sort_diagnostics(&mut diags);
     assign_ids(&mut diags);
 

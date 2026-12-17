@@ -21,7 +21,8 @@
 //!   −32602；参数校验失败、命令失败与 handler panic（catch_unwind，error_code internal，会话继续）
 //!   都是 isError = true 的工具结果（失败信封）；Blocked 是 isError = false 的正常结果。协商版本
 //!   ≥ 2025-06-18 时附 structuredContent（与 TextContent 同一段信封，RawValue 嵌入）；S1 不声明
-//!   outputSchema（D9）。
+//!   outputSchema（D9）。结果信封超过 [`MAX_RESULT_BYTES`] 时改为 isError = true、error_code
+//!   resource_limit 的失败信封，会话继续。
 //! - 错误码：只用 −32700 / −32600 / −32601 / −32602 / −32603（−32603 只用于协议层内部错误），
 //!   不使用 JSON-RPC 保留给实现自定义的错误码区段。
 //! - 日志只写 stderr。
@@ -51,6 +52,10 @@ pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// 一行（不含换行符）的最大字节数。
 pub const MAX_LINE_BYTES: usize = 33_554_432;
+
+/// 一次 tools/call 结果信封的最大字节数（16 MiB，MAX_LINE_BYTES 的一半：structuredContent 再复制
+/// 一份时单行回复约 32 MiB）。
+pub const MAX_RESULT_BYTES: usize = 16_777_216;
 
 /// 从该协议版本起，tools/call 结果附 structuredContent。
 const STRUCTURED_CONTENT_SINCE: &str = "2025-06-18";
@@ -370,6 +375,17 @@ impl Server<'_> {
                 .and_then(|out| success_json(spec.name, out))
         }));
         let (text, is_error) = match outcome {
+            Ok(Ok(text)) if text.len() > MAX_RESULT_BYTES => {
+                let e = CommandError::new(
+                    ErrorCode::ResourceLimit,
+                    format!(
+                        "the {} result is {} bytes, over the limit of {MAX_RESULT_BYTES} bytes for one MCP reply; narrow the request (layer, limit or bbox arguments) or run the CLI",
+                        call.name,
+                        text.len()
+                    ),
+                );
+                (error_json(&e), true)
+            }
             Ok(Ok(text)) => (text, false),
             Ok(Err(e)) => (error_json(&e), true),
             Err(payload) => {

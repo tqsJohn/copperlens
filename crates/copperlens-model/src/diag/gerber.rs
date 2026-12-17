@@ -75,5 +75,9 @@ crate::diag_codes! {
         EndMissing => ("gerber_end_missing", Warning, []),
         /// 用户覆盖参数已生效（与文件声明不同，或消除了歧义）。
         OverrideApplied => ("gerber_override_applied", Info, []),
+        /// 被跳过的 word 含坐标、D 码或 G 码：当前点与该层几何无法确定。
+        OperationMalformed => ("gerber_operation_malformed", Error, []),
+        /// 同一文件同一 code 的诊断超过上限，其余只计数不列出。
+        DiagnosticsSuppressed => ("gerber_diagnostics_suppressed", Info, []),
     }
 }
