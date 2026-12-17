@@ -175,6 +175,17 @@ fn query_tool_filter_drill_rows() {
         assert_eq!(row["tool"], "T01");
         assert!(row["polarity"].is_null() && row["aperture"].is_null());
         assert!(row["diameter_nm"].as_i64().expect("diameter") > 0);
+        // hole 行的 at 是孔心（也是包围盒中心），slot 行的 at 为 null
+        if row["shape"] == "hole" {
+            let bbox = &row["bbox_nm"];
+            let center = |lo: &str, hi: &str| {
+                (bbox[lo].as_i64().expect("bbox") + bbox[hi].as_i64().expect("bbox")) / 2
+            };
+            assert_eq!(row["at"]["x"].as_i64(), Some(center("x0", "x1")), "{row}");
+            assert_eq!(row["at"]["y"].as_i64(), Some(center("y0", "y1")), "{row}");
+        } else {
+            assert!(row["at"].is_null(), "{row}");
+        }
     }
     for alias in ["T1", "T001"] {
         req.tool = strings(&[alias]);

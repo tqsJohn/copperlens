@@ -4,8 +4,8 @@ use copperlens_geom::expand::{Expanded, Item, Shape};
 use copperlens_model::board::{BoardLayer, BoardModel, LayerContent};
 use copperlens_model::diag::DiagId;
 use copperlens_model::drill::DrillDoc;
-use copperlens_model::graphics::{BBox, Polarity, SrcPos};
-use copperlens_model::nm::Nm;
+use copperlens_model::graphics::{BBox, Polarity};
+use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::Span;
 use serde::Serialize;
@@ -13,8 +13,9 @@ use serde::Serialize;
 use super::{Filter, SkippedLayer};
 use crate::load::{hole_bbox, slot_bbox, tool_label, BBoxJson};
 
-/// 一行（字段顺序即 JSON 顺序）。Gerber 行的 tool / diameter_nm 为 null，钻孔行的 polarity /
-/// aperture 为 null；钻孔行的 object 是在 hits（或 slots）中的下标，instance 为 0。
+/// 一行（字段顺序即 JSON 顺序）。Gerber 行的 tool / diameter_nm / at 为 null，钻孔行的 polarity /
+/// aperture 为 null；at 只在 hole 行给出孔心，slot 行为 null；钻孔行的 object 是在 hits（或
+/// slots）中的下标，instance 为 0。
 #[derive(Debug, Serialize)]
 pub(super) struct QueryRow {
     layer: String,
@@ -23,6 +24,7 @@ pub(super) struct QueryRow {
     aperture: Option<String>,
     tool: Option<String>,
     diameter_nm: Option<Nm>,
+    at: Option<Point>,
     bbox_nm: BBoxJson,
     object: u64,
     instance: u32,
@@ -155,6 +157,7 @@ fn gerber_row(
         aperture: origin.aperture.map(|code| format!("D{}", code.0)),
         tool: None,
         diameter_nm: None,
+        at: None,
         bbox_nm: bbox.into(),
         object: u64::from(origin.object),
         instance: origin.instance,
@@ -183,6 +186,7 @@ fn drill_rows(
         (
             "hole",
             h.tool,
+            Some(h.at),
             hole_bbox(h.at, diameter(h.tool), h.pos),
             h.pos,
         )
@@ -191,41 +195,29 @@ fn drill_rows(
         (
             "slot",
             s.tool,
+            None,
             slot_bbox(&s.path, diameter(s.tool), s.pos),
             s.pos,
         )
     });
     let indexed = hit_rows.enumerate().chain(slot_rows.enumerate());
-    for (index, (shape, tool, bbox, pos)) in indexed {
+    for (index, (shape, tool, at, bbox, pos)) in indexed {
         if !selected(tool) || !in_bbox(filter, bbox) {
             continue;
         }
-        page.push(window, || {
-            drill_row(layer, shape, tool, diameter(tool), bbox, index, pos)
+        page.push(window, || QueryRow {
+            layer: layer.path.clone(),
+            shape,
+            polarity: None,
+            aperture: None,
+            tool: Some(tool_label(tool)),
+            diameter_nm: diameter(tool),
+            at,
+            bbox_nm: bbox.into(),
+            object: index as u64,
+            instance: 0,
+            span: pos.to_span(&layer.path),
         });
-    }
-}
-
-fn drill_row(
-    layer: &BoardLayer,
-    shape: &'static str,
-    tool: u32,
-    diameter_nm: Option<Nm>,
-    bbox: BBox,
-    index: usize,
-    pos: SrcPos,
-) -> QueryRow {
-    QueryRow {
-        layer: layer.path.clone(),
-        shape,
-        polarity: None,
-        aperture: None,
-        tool: Some(tool_label(tool)),
-        diameter_nm,
-        bbox_nm: bbox.into(),
-        object: index as u64,
-        instance: 0,
-        span: pos.to_span(&layer.path),
     }
 }
 
