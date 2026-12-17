@@ -87,6 +87,8 @@ pub const K_LIMIT: i64 = 64;
 /// S-D `## Decision` UNCERTAIN_D_FACTOR: features no wider than this many
 /// D_e may change topology (D5-4 uncertain rule).
 const UNCERTAIN_D_FACTOR: i64 = 2;
+/// Detail note of a topology difference the uncertain rule accepts.
+const WAIVED: &str = " (waived: narrow feature)";
 const REF_SCALE: i64 = 1 << sd::REF_SHIFT;
 /// Smallest bound exponent tried when tightening (the corner templates need
 /// 2^e >= 2 * 2^40).
@@ -689,11 +691,7 @@ pub fn judge(oracle: &Oracle, r: &ChildResult) -> (Outcome, &'static str, String
                     r.holes,
                     reference.shapes,
                     reference.holes,
-                    if waived {
-                        " (waived: narrow feature)"
-                    } else {
-                        ""
-                    }
+                    if waived { WAIVED } else { "" }
                 ));
             }
             let ok = area_ok && (topo_same || waived);
@@ -2029,6 +2027,38 @@ fn measurements(l: &Loaded, d: &Decision, sa: &SaDecision, root: &Path) -> Strin
         out!(s, "");
     }
 
+    // topology differences accepted as uncertain
+    out!(
+        s,
+        "### bound oracle 中按 uncertain 规则接受的拓扑差异\n\n形状数 / 洞数与 2^20 参照不同，但最窄设计特征 ≤ UNCERTAIN_D_FACTOR · max(D_e, 1)（UNCERTAIN_D_FACTOR = {UNCERTAIN_D_FACTOR}），面积在 Σ⌈L_e⌉·D_e 以内，因此记为 correct。\n"
+    );
+    let mut waived: BTreeMap<(usize, &str, &str, usize, &str), usize> = BTreeMap::new();
+    for (i, (file, rows)) in [
+        ("cases.jsonl", &l.cases),
+        ("absolute.jsonl", &l.absolute),
+        ("sd-evidence.jsonl", &l.sd),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for r in rows.iter().filter(|r| r.detail.contains(WAIVED)) {
+            let order = Probe::from_name(&r.probe).map_or(usize::MAX, |p| p as usize);
+            *waived
+                .entry((i, file, r.stage.as_str(), order, r.probe.as_str()))
+                .or_default() += 1;
+        }
+    }
+    if waived.is_empty() {
+        out!(s, "无。\n");
+    } else {
+        out!(s, "| 文件 | 段 | 探针 | 行数 |");
+        out!(s, "|---|---|---|---:|");
+        for ((_, file, stage, _, probe), n) in &waived {
+            out!(s, "| {file} | {stage} | {probe} | {n} |");
+        }
+        out!(s, "");
+    }
+
     // catch_unwind
     let panics: Vec<&Row> = l
         .cases
@@ -2058,6 +2088,32 @@ fn measurements(l: &Loaded, d: &Decision, sa: &SaDecision, root: &Path) -> Strin
         let m = k_distribution(matrix().filter(|r| r.build == b));
         out!(s, "- matrix 段 {b} 构建：{}。", k_text(&m));
     }
+    let d_max = |rows: Vec<&Row>| -> String {
+        rows.into_iter()
+            .filter_map(|r| r.d_micro.map(|d| (d, r)))
+            .max_by_key(|(d, _)| *d)
+            .map_or("无".into(), |(d, r)| {
+                let size = if r.size > 0 {
+                    format!(" 规模 {}", r.size)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}.{:06}（{}{size}，K = {}）",
+                    d / 1_000_000,
+                    d % 1_000_000,
+                    r.probe,
+                    r.repair_rounds
+                )
+            })
+    };
+    out!(
+        s,
+        "- 累积 D_obs 最大值（单位，S=1 时即 nm）：matrix 段 {}；scan 段 {}；obl-0312 {}。",
+        d_max(matrix().collect()),
+        d_max(l.cases.iter().filter(|r| r.stage == "scan").collect()),
+        d_max(l.sd.iter().collect())
+    );
     out!(s, "");
     out!(
         s,

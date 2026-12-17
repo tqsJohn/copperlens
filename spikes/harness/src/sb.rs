@@ -826,7 +826,10 @@ fn write_cargo_tree(out: &Path) -> Result<(), String> {
     }
     // checkout paths become `spikes/...` (no host-specific directories in results)
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
-    let text = match Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize() {
+    let text = match Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+    {
         Ok(dir) => {
             let dir = dir.display().to_string();
             text.replace(dir.strip_prefix(r"\\?\").unwrap_or(&dir), "spikes")
