@@ -3,7 +3,7 @@
 use copperlens_spec::envelope::{CommandError, CommandOutput};
 use copperlens_spec::request::InspectRequest;
 
-/// `copperlens inspect` / `pcb_inspect` 的执行入口。TASK-014 接入引擎前返回 not_implemented。
-pub fn handle(_req: &InspectRequest) -> Result<CommandOutput, CommandError> {
-    Err(CommandError::not_implemented("inspect"))
+/// `copperlens inspect` / `pcb_inspect` 的执行入口，委托 `copperlens_engine::inspect::run`。
+pub fn handle(req: &InspectRequest) -> Result<CommandOutput, CommandError> {
+    copperlens_engine::inspect::run(req)
 }

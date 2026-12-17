@@ -1,0 +1,3 @@
+inspect
+{fixtures}/generated/packages/altium-style
+--json

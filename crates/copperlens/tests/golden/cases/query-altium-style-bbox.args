@@ -1,0 +1,5 @@
+query
+{fixtures}/generated/packages/altium-style
+--bbox
+0,0,10000000,10000000
+--json
