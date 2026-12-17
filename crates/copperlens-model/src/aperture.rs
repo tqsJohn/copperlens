@@ -58,6 +58,8 @@ pub struct ApertureEntry {
 }
 
 /// 宏表达式 AST。
+///
+/// Drop 为迭代实现，任意深度都不会因释放而爆栈。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacroExpr {
     Num(Decimal),
@@ -68,6 +70,36 @@ pub enum MacroExpr {
     Sub(Box<MacroExpr>, Box<MacroExpr>),
     Mul(Box<MacroExpr>, Box<MacroExpr>),
     Div(Box<MacroExpr>, Box<MacroExpr>),
+}
+
+impl Drop for MacroExpr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        take_children(self, &mut stack);
+        while let Some(mut e) = stack.pop() {
+            take_children(&mut e, &mut stack);
+        }
+    }
+}
+
+/// 把 e 的非叶子子节点换成叶子后移入 out；叶子不含 Box，原地释放不会递归。
+fn take_children(e: &mut MacroExpr, out: &mut Vec<MacroExpr>) {
+    let mut take = |child: &mut Box<MacroExpr>| {
+        if !matches!(**child, MacroExpr::Num(_) | MacroExpr::Var(_)) {
+            out.push(std::mem::replace(&mut **child, MacroExpr::Var(0)));
+        }
+    };
+    match e {
+        MacroExpr::Num(_) | MacroExpr::Var(_) => {}
+        MacroExpr::Neg(a) => take(a),
+        MacroExpr::Add(a, b)
+        | MacroExpr::Sub(a, b)
+        | MacroExpr::Mul(a, b)
+        | MacroExpr::Div(a, b) => {
+            take(a);
+            take(b);
+        }
+    }
 }
 
 /// 宏模板中的一条语句。
