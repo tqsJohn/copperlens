@@ -1,0 +1,13 @@
+G04 handwritten negative sample: no unit command*
+%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%LPD*%
+%ADD10C,0.5*%
+%ADD11R,2X1*%
+D10*
+G01*
+X1000000Y1000000D02*
+X25000000Y1000000D01*
+D11*
+X25000000Y15000000D03*
+M02*

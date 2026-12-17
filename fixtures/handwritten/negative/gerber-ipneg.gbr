@@ -1,0 +1,14 @@
+G04 handwritten negative sample: image polarity negative*
+%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%IPNEG*%
+%ADD10C,0.5*%
+%ADD11R,2X1*%
+D10*
+G01*
+X1000000Y1000000D02*
+X9000000Y1000000D01*
+D11*
+X5000000Y5000000D03*
+M02*

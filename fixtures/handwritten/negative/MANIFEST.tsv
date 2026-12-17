@@ -1,0 +1,6 @@
+path	origin	license	sha256	generator	notes
+excellon-headless.drl	handwritten	MIT	3c97f128859156751b19e5f763a9f9675ec323c612d9bb4f018a60afdd3bb7a9	-	AC4 reject sample, PADS-like headless Excellon: first line %, no M48, no unit, zero mode, digits or format comment; inline T01C0.035 and T02C0.040
+gerber-invalid-region.gbr	handwritten	MIT	3029ab5ab6845b067c78848eab1569a466a017f16656d900b11b5666998dd627	-	AC4 reject sample: closed G36/G37 contour with fewer than 3 distinct vertices; copper role declared before the defect
+gerber-ipneg.gbr	handwritten	MIT	7908130b51849d656499e1b27a43eb6d7551e266a9525e22479d0aa8ffe694dc	-	AC4 reject sample: IPNEG image polarity; copper role declared before the defect
+gerber-missing-fs.gbr	handwritten	MIT	00e7256bb5f74cdb2bcbf118a29984f65f0c2f733adcabd0fa66149bc5a33b40	-	AC4 reject sample: no FS command; copper role declared before the defect
+gerber-missing-mo.gbr	handwritten	MIT	c317cacce1edfa73734bcef93e0e8d7b72136c5efc8392e7b7ad99ae35ef3175	-	AC4 reject sample: no MO command and no unit G code; copper role declared before the defect
