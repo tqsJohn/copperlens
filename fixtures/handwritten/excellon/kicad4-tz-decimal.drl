@@ -1,0 +1,13 @@
+M48
+;DRILL file {KiCad 4.0.7}
+;FORMAT={-:-/ absolute / inch / decimal}
+FMAT,2
+INCH,TZ
+T1C0.0320
+%
+G90
+G05
+T1
+X1.5Y0.25
+X2.0Y0.25
+M30

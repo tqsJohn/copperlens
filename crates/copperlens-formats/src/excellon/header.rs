@@ -1,0 +1,576 @@
+//! 全文扫描：区分 M48 头与程序体，提取格式声明、XNC 属性与镀铜线索，统计坐标位数分布，
+//! 并按文件顺序收集交给 body 执行的语句。
+//!
+//! - 头（M48 … `%` / M95）：`METRIC` / `INCH` 及 `,LZ` / `,TZ` / 位数后缀（`000.000` → 3:3，按小数点
+//!   前后 0 的个数计）与 M71 / M72 → Source::StandardHeader；`ICI,ON` / `ICI,OFF`、G90 / G91、
+//!   `FMAT,1|2`、`VER,1|2`；`T<n>C<d>` 只定义 tool；缺少 `%` 时第一条体语句结束头；
+//! - 体：`T<n>C<d>` 定义并选用 tool（无头文件与内联定义）；`%` / M95 为空操作（PADS、Fritzing 的
+//!   首行 `%`）；M48 重新进入头；M30 之后的内容不再扫描；
+//! - 只有整行注释参与结构化提取，`;` 与关键字之间允许空白（KiCad 写 `; FORMAT={`），关键字与取值
+//!   的文法严格：`#@! TF.*`（FileAttribute）/ `#@! TA.AperFunction` / `#@! TD`（Source::XncAttribute）、
+//!   `FILE_FORMAT=<i>:<d>` 与 `FORMAT={…}`（Source::GeneratorComment）、`TYPE=PLATED|NON_PLATED`、
+//!   `T<n> Holesize …`；其他注释（含 Eagle 头部 `;…*%`）只是说明文字，不参与格式，也不产生诊断。
+
+use std::collections::BTreeMap;
+
+use copperlens_model::attrs::FileAttribute;
+use copperlens_model::decimal::LengthUnit;
+use copperlens_model::diag::{Diagnostic, ExcellonCode};
+use copperlens_model::drill::{Plating, ZeroMode};
+use copperlens_model::graphics::SrcPos;
+use copperlens_model::source::Source;
+
+use super::body::{self, Stmt, StmtKind};
+use super::format::{Comp, Decl, DigitStats};
+use super::lexer::Line;
+use super::overrides::parse_digits;
+use super::plating::PlatingClaim;
+
+/// 扫描结果。
+#[derive(Debug)]
+pub(super) struct Scan<'a> {
+    /// 按文件顺序的可执行语句（含头中的 tool 定义、G90 / G91 与 ICI）。
+    pub stmts: Vec<Stmt<'a>>,
+    /// 格式声明。
+    pub decls: Vec<Decl>,
+    /// 镀铜线索。
+    pub claims: Vec<PlatingClaim>,
+    /// `; #@! TF.*` 文件属性。
+    pub file_attrs: Vec<FileAttribute>,
+    /// 不含 `.` 且不全为 0 的坐标数字串的位数分布。
+    pub digits: DigitStats,
+    /// 第一条依赖格式的语句（tool 定义或坐标）。
+    pub first_dependent: Option<SrcPos>,
+    /// 扫描阶段的诊断：incremental_mode、unknown_command、end_missing。
+    pub diags: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Header,
+    Body,
+    /// M30 之后。
+    Ended,
+}
+
+/// 扫描全部行；eof 是文件末尾的位置（end_missing 用）。
+pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> {
+    let mut scanner = Scanner {
+        path,
+        section: Section::Body,
+        out: Scan {
+            stmts: Vec::new(),
+            decls: Vec::new(),
+            claims: Vec::new(),
+            file_attrs: Vec::new(),
+            digits: DigitStats::default(),
+            first_dependent: None,
+            diags: Vec::new(),
+        },
+        aper_plating: None,
+        type_section: None,
+        incremental: None,
+        unknown: BTreeMap::new(),
+    };
+    for line in lines {
+        if scanner.section == Section::Ended {
+            break;
+        }
+        if !line.code.is_empty() {
+            // 行尾注释只是说明文字
+            scanner.code(line.code, line.code_pos);
+        } else if let Some((text, pos)) = line.comment {
+            scanner.comment(text, pos);
+        }
+    }
+    scanner.finish(eof)
+}
+
+struct Scanner<'a, 'p> {
+    path: &'p str,
+    section: Section,
+    out: Scan<'a>,
+    /// `TA.AperFunction` 给出的镀铜状态，作用于随后定义的 tool。
+    aper_plating: Option<(Plating, SrcPos)>,
+    /// Altium `;TYPE=` 段。
+    type_section: Option<(Plating, SrcPos)>,
+    /// 第一次进入增量模式的位置与次数。
+    incremental: Option<(SrcPos, u32)>,
+    /// 未知命令：归并键 → (第一次出现的位置, 次数)。
+    unknown: BTreeMap<String, (SrcPos, u32)>,
+}
+
+impl<'a> Scanner<'a, '_> {
+    fn code(&mut self, code: &'a [u8], pos: SrcPos) {
+        match self.section {
+            Section::Header => self.header(code, pos),
+            Section::Body => self.body(code, pos),
+            Section::Ended => {}
+        }
+    }
+
+    fn header(&mut self, code: &'a [u8], pos: SrcPos) {
+        match code {
+            b"%" | b"M95" => self.section = Section::Body,
+            // 重复的 M48；FMAT / VER 选择命令集版本，不影响坐标
+            b"M48" | b"FMAT,1" | b"FMAT,2" | b"VER,1" | b"VER,2" => {}
+            b"M71" => self.declare(Comp::Unit(LengthUnit::Mm), Source::StandardHeader, pos),
+            b"M72" => self.declare(Comp::Unit(LengthUnit::Inch), Source::StandardHeader, pos),
+            b"ICI" | b"ICI,ON" => self.push(StmtKind::Incremental, pos),
+            b"ICI,OFF" => self.push(StmtKind::Absolute, pos),
+            _ => match unit_line(code) {
+                Some(Some(comps)) => {
+                    for comp in comps {
+                        self.declare(comp, Source::StandardHeader, pos);
+                    }
+                }
+                // 参数不合法：整行不作声明
+                Some(None) => self.unknown(code, pos),
+                None => match body::parse_stmt(code) {
+                    StmtKind::ToolDef {
+                        number, diameter, ..
+                    } => self.tool_def(number, diameter, false, pos),
+                    kind @ (StmtKind::Absolute | StmtKind::Incremental | StmtKind::NoOp) => {
+                        self.push(kind, pos)
+                    }
+                    StmtKind::Unknown => self.unknown(code, pos),
+                    // 缺少 `%` 的头：第一条体语句结束头
+                    _ => {
+                        self.section = Section::Body;
+                        self.body(code, pos);
+                    }
+                },
+            },
+        }
+    }
+
+    fn body(&mut self, code: &'a [u8], pos: SrcPos) {
+        match code {
+            // 文件开头的 `%`（PADS、Fritzing）与体中的倒带停止点
+            b"%" | b"M95" => {}
+            b"M48" => self.section = Section::Header,
+            _ => match body::parse_stmt(code) {
+                StmtKind::ToolDef {
+                    number, diameter, ..
+                } => self.tool_def(number, diameter, true, pos),
+                StmtKind::Unknown => self.unknown(code, pos),
+                kind => {
+                    if let StmtKind::Coord(coord) = &kind {
+                        for text in coord.numbers() {
+                            self.out.digits.add(text, pos);
+                        }
+                        self.out.first_dependent.get_or_insert(pos);
+                    }
+                    if matches!(kind, StmtKind::End) {
+                        self.section = Section::Ended;
+                    }
+                    self.push(kind, pos);
+                }
+            },
+        }
+    }
+
+    fn push(&mut self, kind: StmtKind<'a>, pos: SrcPos) {
+        if matches!(kind, StmtKind::Incremental) {
+            self.incremental.get_or_insert((pos, 0)).1 += 1;
+        }
+        self.out.stmts.push(Stmt { pos, kind });
+    }
+
+    fn declare(&mut self, comp: Comp, source: Source, pos: SrcPos) {
+        self.out.decls.push(Decl { comp, source, pos });
+    }
+
+    /// tool 定义：记录 TA.AperFunction 与 `;TYPE=` 段给出的镀铜线索。
+    fn tool_def(&mut self, number: u32, diameter: &'a [u8], select: bool, pos: SrcPos) {
+        self.out.first_dependent.get_or_insert(pos);
+        for (current, source, detail) in [
+            (
+                self.aper_plating,
+                Source::XncAttribute,
+                "xnc:TA.AperFunction",
+            ),
+            (self.type_section, Source::GeneratorComment, "altium:TYPE"),
+        ] {
+            if let Some((value, at)) = current {
+                self.out.claims.push(PlatingClaim {
+                    tool: Some(number),
+                    value,
+                    source,
+                    detail,
+                    pos: at,
+                });
+            }
+        }
+        self.push(
+            StmtKind::ToolDef {
+                number,
+                diameter,
+                select,
+            },
+            pos,
+        );
+    }
+
+    fn unknown(&mut self, code: &[u8], pos: SrcPos) {
+        self.unknown.entry(command_key(code)).or_insert((pos, 0)).1 += 1;
+    }
+
+    /// 整行注释的结构化提取。
+    fn comment(&mut self, text: &[u8], pos: SrcPos) {
+        let text = text.trim_ascii();
+        if let Some(attribute) = text.strip_prefix(b"#@!") {
+            self.attribute(attribute.trim_ascii(), pos);
+        } else if let Some(digits) = text.strip_prefix(b"FILE_FORMAT=") {
+            // Altium：`;FILE_FORMAT=<i>:<d>`，i、d 为 1–9 的单个数字
+            if let Some((int_digits, dec_digits)) =
+                std::str::from_utf8(digits).ok().and_then(parse_digits)
+            {
+                self.declare(
+                    Comp::Digits(int_digits, dec_digits),
+                    Source::GeneratorComment,
+                    pos,
+                );
+            }
+        } else if let Some(fields) = text
+            .strip_prefix(b"FORMAT={")
+            .and_then(|rest| rest.strip_suffix(b"}"))
+        {
+            if let Some(format) = kicad_format(fields) {
+                self.kicad(format, pos);
+            }
+        } else if text == b"TYPE=PLATED" {
+            self.type_section = Some((Plating::Plated, pos));
+        } else if text == b"TYPE=NON_PLATED" {
+            self.type_section = Some((Plating::NonPlated, pos));
+        } else if let Some((tool, value)) = holesize(text) {
+            self.out.claims.push(PlatingClaim {
+                tool: Some(tool),
+                value,
+                source: Source::GeneratorComment,
+                detail: "allegro:Holesize",
+                pos,
+            });
+        }
+    }
+
+    /// `; #@! TF.<name>,<fields>` → FileAttribute；`TA.AperFunction,Plated|NonPlated,…` 作用于随后定义的
+    /// tool；`TD` / `TD.AperFunction` 清除它。
+    fn attribute(&mut self, text: &[u8], pos: SrcPos) {
+        let Ok(text) = std::str::from_utf8(text) else {
+            return;
+        };
+        let mut parts = text.split(',');
+        let name = parts.next().unwrap_or_default();
+        let fields: Vec<String> = parts.map(str::to_owned).collect();
+        let plating = match fields.first().map(String::as_str) {
+            Some("Plated") => Some(Plating::Plated),
+            Some("NonPlated") => Some(Plating::NonPlated),
+            _ => None,
+        };
+        if let Some(attribute) = name.strip_prefix("TF.").filter(|a| !a.is_empty()) {
+            if attribute == "FileFunction" {
+                if let Some(value) = plating {
+                    self.out.claims.push(PlatingClaim {
+                        tool: None,
+                        value,
+                        source: Source::XncAttribute,
+                        detail: "xnc:TF.FileFunction",
+                        pos,
+                    });
+                }
+            }
+            self.out.file_attrs.push(FileAttribute {
+                name: format!(".{attribute}"),
+                fields,
+                source: Source::XncAttribute,
+                pos,
+            });
+        } else if name == "TA.AperFunction" {
+            self.aper_plating = plating.map(|value| (value, pos));
+        } else if name == "TD" || name == "TD.AperFunction" {
+            self.aper_plating = None;
+        }
+    }
+
+    /// KiCad 的 FORMAT 注释：单位、零省略或 decimal、位数作为声明，incremental 进入增量模式。
+    fn kicad(&mut self, format: KicadFormat, pos: SrcPos) {
+        self.declare(Comp::Unit(format.unit), Source::GeneratorComment, pos);
+        self.declare(format.number, Source::GeneratorComment, pos);
+        if let Some((int_digits, dec_digits)) = format.digits {
+            self.declare(
+                Comp::Digits(int_digits, dec_digits),
+                Source::GeneratorComment,
+                pos,
+            );
+        }
+        if format.incremental {
+            self.push(StmtKind::Incremental, pos);
+        }
+    }
+
+    fn finish(mut self, eof: SrcPos) -> Scan<'a> {
+        let path = self.path;
+        if let Some((pos, count)) = self.incremental {
+            let message = format!(
+                "incremental coordinates (ICI / G91){}: positions are accumulated exactly on the \
+                 file grid and each absolute position is converted once",
+                occurrences(count)
+            );
+            self.out.diags.push(
+                Diagnostic::new(ExcellonCode::IncrementalMode, message)
+                    .with_span(pos.to_span(path)),
+            );
+        }
+        for (key, (pos, count)) in std::mem::take(&mut self.unknown) {
+            let message = format!("unknown command {key} is ignored{}", occurrences(count));
+            self.out.diags.push(
+                Diagnostic::new(ExcellonCode::UnknownCommand, message).with_span(pos.to_span(path)),
+            );
+        }
+        if self.section != Section::Ended {
+            self.out.diags.push(
+                Diagnostic::new(
+                    ExcellonCode::EndMissing,
+                    "file ends without M30; it may be truncated",
+                )
+                .with_span(eof.to_span(path)),
+            );
+        }
+        self.out
+    }
+}
+
+fn occurrences(count: u32) -> String {
+    if count > 1 {
+        format!(" ({count} occurrences, the first is shown)")
+    } else {
+        String::new()
+    }
+}
+
+/// `METRIC` / `INCH` 行：`<单位>[,LZ|,TZ][,<0…0>.<0…0>]`，参数顺序不限、每种至多一次。
+/// 不是单位行时返回 None；是单位行但参数不合法时返回 Some(None)。
+fn unit_line(code: &[u8]) -> Option<Option<Vec<Comp>>> {
+    let mut parts = code.split(|&b| b == b',');
+    let unit = match parts.next()? {
+        b"METRIC" => LengthUnit::Mm,
+        b"INCH" => LengthUnit::Inch,
+        _ => return None,
+    };
+    let mut comps = vec![Comp::Unit(unit)];
+    let (mut zeros, mut digits) = (false, false);
+    for part in parts {
+        match part {
+            b"LZ" | b"TZ" if !zeros => {
+                zeros = true;
+                comps.push(Comp::Zeros(if part == b"LZ" {
+                    ZeroMode::Lz
+                } else {
+                    ZeroMode::Tz
+                }));
+            }
+            _ if !digits => {
+                let Some((int_digits, dec_digits)) = suffix_digits(part) else {
+                    return Some(None);
+                };
+                digits = true;
+                comps.push(Comp::Digits(int_digits, dec_digits));
+            }
+            _ => return Some(None),
+        }
+    }
+    Some(Some(comps))
+}
+
+/// 位数后缀 `000.000` → (3, 3)：小数点前后 0 的个数，各为 1–9。
+fn suffix_digits(part: &[u8]) -> Option<(u8, u8)> {
+    let dot = part.iter().position(|&b| b == b'.')?;
+    let count = |zeros: &[u8]| {
+        let all_zero = !zeros.is_empty() && zeros.iter().all(|&b| b == b'0');
+        u8::try_from(zeros.len())
+            .ok()
+            .filter(|&n| all_zero && n <= 9)
+    };
+    Some((count(&part[..dot])?, count(&part[dot + 1..])?))
+}
+
+/// KiCad 的 `FORMAT={<i>:<d>|-:-/ absolute|incremental / metric|inch / <零省略>}`。
+#[derive(Debug, Clone, Copy)]
+struct KicadFormat {
+    digits: Option<(u8, u8)>,
+    incremental: bool,
+    unit: LengthUnit,
+    /// Comp::Zeros 或 Comp::Decimal。
+    number: Comp,
+}
+
+/// 解析 FORMAT 注释花括号内的部分；不合文法时返回 None（整条注释忽略）。
+fn kicad_format(fields: &[u8]) -> Option<KicadFormat> {
+    let text = std::str::from_utf8(fields).ok()?;
+    let parts: Vec<&str> = text.split('/').map(str::trim).collect();
+    let [precision, mode, unit, zeros] = parts.as_slice() else {
+        return None;
+    };
+    let digits = match *precision {
+        "-:-" => None,
+        precision => Some(parse_digits(precision)?),
+    };
+    let incremental = match *mode {
+        "absolute" => false,
+        "incremental" => true,
+        _ => return None,
+    };
+    let unit = match *unit {
+        "metric" => LengthUnit::Mm,
+        "inch" => LengthUnit::Inch,
+        _ => return None,
+    };
+    let number = match *zeros {
+        "decimal" => Comp::Decimal,
+        // 省略前导零 = Excellon TZ；省略尾随零 = LZ；保留全部零按 TZ 解码（满位时二者相同）
+        "suppress leading zeros" | "keep zeros" => Comp::Zeros(ZeroMode::Tz),
+        "suppress trailing zeros" => Comp::Zeros(ZeroMode::Lz),
+        _ => return None,
+    };
+    Some(KicadFormat {
+        digits,
+        incremental,
+        unit,
+        number,
+    })
+}
+
+/// Allegro `T<n> Holesize … PLATED|NON_PLATED|OPTIONAL …`：返回 tool 与镀铜状态（OPTIONAL 为 Unknown）；
+/// 没有或有多个不一致的镀铜词时返回 None。
+fn holesize(text: &[u8]) -> Option<(u32, Plating)> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut words = text.split_ascii_whitespace();
+    let tool = words.next()?.strip_prefix('T')?;
+    if tool.is_empty() || tool.len() > 9 || !tool.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if words.next()? != "Holesize" {
+        return None;
+    }
+    let mut found = None;
+    for word in words {
+        let value = match word {
+            "PLATED" => Plating::Plated,
+            "NON_PLATED" => Plating::NonPlated,
+            "OPTIONAL" => Plating::Unknown,
+            _ => continue,
+        };
+        if found.is_some_and(|f| f != value) {
+            return None;
+        }
+        found = Some(value);
+    }
+    let tool: u32 = tool.parse().ok().filter(|&n| n != 0)?;
+    Some((tool, found?))
+}
+
+/// 未知命令的归并键：逗号之前的部分；以字母 + 数字开头时只取到数字结束（`G04X1` → `G04`）。
+fn command_key(code: &[u8]) -> String {
+    let head = code.split(|&b| b == b',').next().unwrap_or_default();
+    let len = match head {
+        [letter, rest @ ..]
+            if letter.is_ascii_uppercase() && rest.first().is_some_and(u8::is_ascii_digit) =>
+        {
+            1 + rest.iter().take_while(|b| b.is_ascii_digit()).count()
+        }
+        _ => head.len(),
+    };
+    String::from_utf8_lossy(&head[..len.min(32)]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::excellon::lexer;
+
+    fn scan_text(text: &[u8]) -> Scan<'_> {
+        scan(&lexer::lex(text), "t.drl", lexer::eof_pos(text))
+    }
+
+    #[test]
+    fn eagle_header_comment_and_fritzing_percent_are_harmless() {
+        let eagle = scan_text(
+            b"M48\n;GenerationSoftware,Autodesk,EAGLE,9.6.2*%\nFMAT,2\nMETRIC,TZ,000.000\n\
+              T1C1.000\n%\nG90\nT1\nX10000Y10000\nM30\n",
+        );
+        assert!(eagle.diags.is_empty(), "{:?}", eagle.diags);
+        assert_eq!(
+            eagle.decls.iter().map(|d| d.comp).collect::<Vec<_>>(),
+            [
+                Comp::Unit(LengthUnit::Mm),
+                Comp::Zeros(ZeroMode::Tz),
+                Comp::Digits(3, 3)
+            ]
+        );
+        assert!(eagle
+            .decls
+            .iter()
+            .all(|d| d.source == Source::StandardHeader));
+        assert_eq!(eagle.digits.count, 2);
+
+        let fritzing = scan_text(b"%\nM48\nINCH\nT1C0.0320\n%\nT1\nX0.5Y0.5\nM30\n");
+        assert!(fritzing.diags.is_empty(), "{:?}", fritzing.diags);
+        assert_eq!(fritzing.decls.len(), 1);
+        assert!(matches!(
+            fritzing.stmts[0].kind,
+            StmtKind::ToolDef {
+                number: 1,
+                select: false,
+                ..
+            }
+        ));
+        assert_eq!(fritzing.digits.count, 0);
+    }
+
+    #[test]
+    fn unit_line_suffix_and_invalid_parameters() {
+        assert_eq!(
+            unit_line(b"INCH,LZ,00.0000"),
+            Some(Some(vec![
+                Comp::Unit(LengthUnit::Inch),
+                Comp::Zeros(ZeroMode::Lz),
+                Comp::Digits(2, 4)
+            ]))
+        );
+        assert_eq!(
+            unit_line(b"METRIC,0000.00"),
+            Some(Some(vec![Comp::Unit(LengthUnit::Mm), Comp::Digits(4, 2)]))
+        );
+        assert_eq!(unit_line(b"METRIC,TZ,TZ"), Some(None));
+        assert_eq!(unit_line(b"METRIC,000.0x"), Some(None));
+        assert_eq!(unit_line(b"METRICS"), None);
+        assert_eq!(command_key(b"G04X1"), "G04");
+        assert_eq!(command_key(b"DETECT,ON"), "DETECT");
+    }
+
+    #[test]
+    fn whitelisted_comments_tolerate_space_after_semicolon() {
+        let kicad = scan_text(
+            b"M48\n; FORMAT={3:3/ absolute / metric / suppress trailing zeros}\n%\nM30\n",
+        );
+        assert_eq!(
+            kicad.decls.iter().map(|d| d.comp).collect::<Vec<_>>(),
+            [
+                Comp::Unit(LengthUnit::Mm),
+                Comp::Zeros(ZeroMode::Lz),
+                Comp::Digits(3, 3)
+            ]
+        );
+        assert!(kicad
+            .decls
+            .iter()
+            .all(|d| d.source == Source::GeneratorComment));
+        // 文法不符（多一个字段、位数不是单个数字）的注释被忽略
+        let loose = scan_text(
+            b"M48\n;FORMAT={-:-/ absolute / metric / decimal / x}\n;FILE_FORMAT=10:3\n%\nM30\n",
+        );
+        assert!(loose.decls.is_empty());
+        assert!(loose.diags.is_empty());
+    }
+}
