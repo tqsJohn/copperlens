@@ -1,0 +1,9 @@
+G04 handwritten sample: X2 attributes written as standard comments*
+G04 #@! TF.FileFunction,Copper,L2,Inr*
+G04 #@! %TF.Part,Single*
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.5*%
+D10*
+X1000000Y1000000D03*
+M02*

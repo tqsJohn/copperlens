@@ -1,0 +1,12 @@
+G04 handwritten sample: revoked command code spellings*
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.5*%
+D10*
+G1*
+X0Y0D02*
+X1000000Y0D01*
+G001*
+X2000000Y0D3*
+G01X3000000Y0D01*
+D02M02*

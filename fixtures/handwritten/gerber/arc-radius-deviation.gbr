@@ -1,0 +1,10 @@
+G04 handwritten sample: arc whose end radius exceeds its start radius by 5 um*
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.2*%
+D10*
+G75*
+X5000000Y0D02*
+G03*
+X0Y5005000I-5000000J0D01*
+M02*

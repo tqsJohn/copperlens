@@ -1,0 +1,10 @@
+G04 handwritten sample: multi quadrant arc whose endpoints are 500 nm apart*
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.2*%
+D10*
+G75*
+X5000000Y0D02*
+G03*
+X5000000Y500I-5000000J0D01*
+M02*

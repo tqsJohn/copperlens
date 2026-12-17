@@ -1,0 +1,9 @@
+G04 handwritten sample: incremental notation selected by G91*
+%FSLAX46Y46*%
+%MOMM*%
+G91*
+%ADD10C,0.5*%
+D10*
+X1000000Y1000000D03*
+X1000000Y0D03*
+M02*
