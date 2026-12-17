@@ -7,7 +7,7 @@
 //! - 输出 m 倍距离的 floor 与 ceil（[`DistBound`]）：m = 2 即 2 倍单位，直径为奇数时半径仍是整数，
 //!   线距 = (2·中心距 − 直径和) / 2 只在最后除一次 2；开方只做一次，比较用 256 位乘积；
 //! - 坐标差与叉积用 i128 checked，溢出返回 None；坐标差不超过 2^62 时不会溢出（线距“图元对”路径
-//!   把层外包框限制在 2^29 nm 内）。
+//!   的层外包框边长上限见 S-D Decision 的 ANALYTIC_COORD_BOUND_NM，engine measure/config.rs）。
 
 use crate::flatten::mul_wide;
 use crate::polygon::ScaledPoint;

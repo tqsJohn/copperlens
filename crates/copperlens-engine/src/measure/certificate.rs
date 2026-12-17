@@ -14,6 +14,16 @@
 //! [`certify`] 直接求出满足以上全部条件的最小 d（逐项取所需距离的最大值，坐标加倍后中点为整数，
 //! 距离比较为精确整数运算）；超过 [`CERT_D_MAX_NM`]、坐标超出 2^60 或输入无法还原时返回 None，
 //! 调用方把该层降级为 empirical。
+//!
+//! 以下三项只删去不可能成为最小值的候选，或把超过 CAP2 的距离统一饱和，结论与 d 不变：
+//!
+//! - 线段索引（`SegIndex`）把长斜线段切成包围盒较短边 ≤ SEG_CHUNK2 的块，每块用保守整数包围盒
+//!   外扩 CAP2 登记：距线段 ≤ CAP2 的点必在某一块的外扩盒内，所以不漏检；长斜线的包围盒不再覆盖
+//!   大片无关区域；
+//! - 距离饱和（`dist_cap`）：ceil 距离与 CAP2 + 1 取小。d > CERT_D_MAX_NM ⇔ 所需距离 > CAP2，
+//!   饱和与 min / max 归约可交换，所以通过与否及 d 不变；包围盒外 CAP2 以远的点不做开方；
+//! - C4 只保留距离 ≤ CAP2 且小于当前最优的候选线段，按 (距离, 编号) 排序后两两检测：一对的值为
+//!   二者距离的较大者，排序后为内层距离，≥ 当前最优即可 break；所需距离一旦超过 CAP2 立即返回 None。
 
 use std::cmp::Ordering;
 
@@ -24,17 +34,27 @@ use copperlens_geom::index::{inflate, ItemIndex};
 use copperlens_geom::polygon::{polygonize, ScaledPoint, ScaledShape, SCALE_S};
 use copperlens_model::graphics::{BBox, Polarity};
 use copperlens_model::nm::{Nm, Point};
+use copperlens_model::num::{div_ceil, div_floor};
 
 use super::spacing::region_needs_fill;
 
-/// 证书接受的最大取整位移（nm）。
-pub const CERT_D_MAX_NM: i64 = 4;
+pub use super::config::CERT_D_MAX_NM;
 
 /// 加倍坐标的绝对值上限：差值与叉积都留在 i128 内。
 const COORD_LIMIT: i64 = 1 << 61;
 
 /// 加倍后的搜索半径。
 const CAP2: i64 = 2 * CERT_D_MAX_NM * SCALE_S;
+
+/// 饱和距离：所需距离 > CAP2 时统一记为它（`dist_cap`）。
+const SATURATED: u128 = CAP2 as u128 + 1;
+
+/// 线段索引的分块长度（加倍坐标单位，按 min(|dx|, |dy|) 计；SCALE_S = 1 时约 32.8 µm）。
+const SEG_CHUNK2: i64 = 1 << 16;
+
+/// 一个线段索引因分块多出的条目数上限：坐标极大的长线段（对抗输入）按 SEG_CHUNK2 切块会无界
+/// 增长，超出时把块长加倍（块长不影响结论，只影响误命中数）。
+const CHUNKS_EXTRA_MAX: u64 = 1 << 20;
 
 type Pt = (i64, i64);
 type Seg = (Pt, Pt);
@@ -58,12 +78,43 @@ struct Program {
     index: ItemIndex,
 }
 
+/// 证书 C4 段的确定性计数器（性能回归断言用，不依赖计时）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CertStats {
+    /// C4 检查过的输出顶点数。
+    pub output_vertices: u64,
+    /// C4 中各输出顶点的候选输入线段数（按线段去重）之和。
+    pub seg_hits: u64,
+    /// C4 中 crosses 的调用次数。
+    pub cross_tests: u64,
+}
+
 /// 求 C4 成立的最小 d（nm）。items 为 compose 的输入（按文件顺序），region_fill 为该层的
 /// region_fill 覆盖，shapes 为 compose 的输出。
 pub fn certify(
     items: &[Item],
     region_fill: Option<RegionFill>,
     shapes: &[ScaledShape],
+) -> Option<i64> {
+    certify_stats(items, region_fill, shapes).0
+}
+
+/// 与 [`certify`] 相同，另返回 C4 段的计数器。
+pub fn certify_stats(
+    items: &[Item],
+    region_fill: Option<RegionFill>,
+    shapes: &[ScaledShape],
+) -> (Option<i64>, CertStats) {
+    let mut stats = CertStats::default();
+    let d = certify_counted(items, region_fill, shapes, &mut stats);
+    (d, stats)
+}
+
+fn certify_counted(
+    items: &[Item],
+    region_fill: Option<RegionFill>,
+    shapes: &[ScaledShape],
+    stats: &mut CertStats,
 ) -> Option<i64> {
     let program = Program::new(items, region_fill)?;
     let output = output_segments(shapes)?;
@@ -73,7 +124,7 @@ pub fn certify(
         .flat_map(|l| l.edges.iter().copied())
         .collect();
 
-    let out_index = SegIndex::new(output.clone());
+    let out_index = SegIndex::new(output.clone())?;
     let mut need: u128 = 0;
     let mut corners: Vec<Pt> = Vec::new();
 
@@ -91,50 +142,70 @@ pub fn certify(
                 if vertex {
                     corners.push(q);
                 }
+                // nearest 只返回 ≤ CAP2 的距离
                 need = need.max(out_index.nearest(q)?);
             }
         }
     }
 
     // C3 第一部分：输出边贴近同一条共线输入段
-    let runs = SegIndex::new(collinear_runs(&input));
+    let runs = SegIndex::new(collinear_runs(&input))?;
     for &(a, b) in &output {
         let mut best: Option<u128> = None;
         for i in runs.near(a) {
             let s = runs.segs[i];
-            let d = dist_ceil(a, s)?.max(dist_ceil(b, s)?);
+            let d = dist_cap(a, s)?.max(dist_cap(b, s)?);
             best = Some(best.map_or(d, |x| x.min(d)));
         }
         need = need.max(best?);
+        if need > CAP2 as u128 {
+            return None;
+        }
     }
 
     // C4：输出顶点贴近角点候选或两条真正相交的输入边
     corners.sort_unstable();
     corners.dedup();
-    let corner_index = SegIndex::new(corners.iter().map(|&c| (c, c)).collect());
-    let seg_index = SegIndex::new(input);
+    let corner_index = SegIndex::new(corners.iter().map(|&c| (c, c)).collect())?;
+    let seg_index = SegIndex::new(input)?;
+    let mut near: Vec<(u128, usize)> = Vec::new();
     for &(v, _) in &output {
+        stats.output_vertices += 1;
         let mut best: Option<u128> = None;
         for i in corner_index.near(v) {
-            let d = dist_ceil(v, corner_index.segs[i])?;
+            let d = dist_cap(v, corner_index.segs[i])?;
             best = Some(best.map_or(d, |x| x.min(d)));
         }
-        let near: Vec<(Seg, u128)> = seg_index
-            .near(v)
-            .map(|i| {
-                let s = seg_index.segs[i];
-                dist_ceil(v, s).map(|d| (s, d))
-            })
-            .collect::<Option<_>>()?;
-        for (i, &(e, de)) in near.iter().enumerate() {
-            for &(f, df) in &near[i + 1..] {
-                if crosses(e, f) {
-                    let d = de.max(df);
-                    best = Some(best.map_or(d, |x| x.min(d)));
+        // 只有距离 ≤ CAP2 且小于当前最优的线段可能改进 best
+        near.clear();
+        for i in seg_index.near(v) {
+            stats.seg_hits += 1;
+            let d = dist_cap(v, seg_index.segs[i])?;
+            if d <= CAP2 as u128 && best.is_none_or(|b| d < b) {
+                near.push((d, i));
+            }
+        }
+        near.sort_unstable();
+        // 一对的值为 max(de, df) = df（升序）；≥ best 的对不会改进
+        for (k, &(de, i)) in near.iter().enumerate() {
+            if best.is_some_and(|b| de >= b) {
+                break;
+            }
+            for &(df, j) in &near[k + 1..] {
+                if best.is_some_and(|b| df >= b) {
+                    break;
+                }
+                stats.cross_tests += 1;
+                if crosses(seg_index.segs[i], seg_index.segs[j]) {
+                    best = Some(df);
+                    break;
                 }
             }
         }
         need = need.max(best?);
+        if need > CAP2 as u128 {
+            return None;
+        }
     }
 
     // 加倍坐标下的距离 ≤ 2d ⇔ d ≥ ⌈need / 2⌉
@@ -371,40 +442,105 @@ fn dist_ceil(p: Pt, (a, b): Seg) -> Option<u128> {
     d2.bound(1).map(|b: DistBound| b.ceil)
 }
 
-/// 按包围盒（扩大 CAP2）索引的线段，查询 CAP2 内的候选。
+/// ceil 距离饱和到 CAP2 + 1：p 到 s 包围盒的 Chebyshev 距离 > CAP2 时，距离必然 > CAP2，不做开方。
+fn dist_cap(p: Pt, s: Seg) -> Option<u128> {
+    let gap = |v: i64, a: i64, b: i64| (a.min(b) - v).max(v - a.max(b)).max(0);
+    if gap(p.0, s.0 .0, s.1 .0).max(gap(p.1, s.0 .1, s.1 .1)) > CAP2 {
+        return Some(SATURATED);
+    }
+    Some(dist_ceil(p, s)?.min(SATURATED))
+}
+
+/// 线段按块长 len 切成的块数：⌈min(|dx|, |dy|) / len⌉，至少 1。每块包围盒的较短边约为 len（向外
+/// 取整再多 1），盒内的点沿该方向到线段的距离不超过它，所以误命中只在线段两侧约 len + CAP2 的带内；
+/// 轴向线段的包围盒本来就很薄，不切块。
+fn chunk_count((a, b): Seg, len: i64) -> u64 {
+    let span = (b.0 - a.0).unsigned_abs().min((b.1 - a.1).unsigned_abs());
+    span.div_ceil(len.unsigned_abs()).max(1)
+}
+
+/// 块长：SEG_CHUNK2，分块多出的条目超过 CHUNKS_EXTRA_MAX 时逐次加倍（块长 ≥ 2^62 时每条线段只有
+/// 一块，循环必然结束）。
+fn chunk_len(segs: &[Seg]) -> i64 {
+    let extra = |len: i64| {
+        segs.iter()
+            .fold(0u64, |n, &s| n.saturating_add(chunk_count(s, len) - 1))
+    };
+    let mut len = SEG_CHUNK2;
+    while extra(len) > CHUNKS_EXTRA_MAX {
+        len *= 2;
+    }
+    len
+}
+
+/// 按分块包围盒（扩大 CAP2）索引的线段，查询 CAP2 内的候选。owner[k] 为第 k 块所属线段的编号。
 struct SegIndex {
     segs: Vec<Seg>,
+    owner: Vec<u32>,
     index: ItemIndex,
 }
 
 impl SegIndex {
-    fn new(segs: Vec<Seg>) -> SegIndex {
-        let boxes: Vec<BBox> = segs.iter().map(|&s| inflate(seg_box(s), CAP2)).collect();
-        SegIndex {
-            index: ItemIndex::new(&boxes),
-            segs,
+    /// 第 j 块（共 m 块）的端点为 a + (b − a)·j/m 与 a + (b − a)·(j + 1)/m，包围盒向外取整；
+    /// 坐标超出 i64 时 None。
+    fn new(segs: Vec<Seg>) -> Option<SegIndex> {
+        let len = chunk_len(&segs);
+        let mut boxes = Vec::with_capacity(segs.len());
+        let mut owner = Vec::with_capacity(segs.len());
+        for (i, &(a, b)) in (0u32..).zip(&segs) {
+            let m = i128::from(chunk_count((a, b), len));
+            if m == 1 {
+                boxes.push(inflate(seg_box((a, b)), CAP2));
+                owner.push(i);
+                continue;
+            }
+            // 第 j 个分点的坐标 × m
+            let at =
+                |j: i128, a: i64, b: i64| i128::from(a) * m + (i128::from(b) - i128::from(a)) * j;
+            let lo = |u: i128, v: i128| i64::try_from(div_floor(u.min(v), m)?).ok();
+            let hi = |u: i128, v: i128| i64::try_from(div_ceil(u.max(v), m)?).ok();
+            for j in 0..m {
+                let (x0, x1) = (at(j, a.0, b.0), at(j + 1, a.0, b.0));
+                let (y0, y1) = (at(j, a.1, b.1), at(j + 1, a.1, b.1));
+                let chunk = point_box((lo(x0, x1)?, lo(y0, y1)?))
+                    .union(point_box((hi(x0, x1)?, hi(y0, y1)?)));
+                boxes.push(inflate(chunk, CAP2));
+                owner.push(i);
+            }
         }
+        Some(SegIndex {
+            index: ItemIndex::new(&boxes),
+            owner,
+            segs,
+        })
     }
 
-    fn near(&self, p: Pt) -> impl Iterator<Item = usize> + '_ {
-        self.index
-            .intersecting(point_box(p))
-            .into_iter()
-            .map(|i| i as usize)
+    /// 某一块的外扩包围盒含 p 的线段编号（去重、升序：块按线段顺序连续登记）。
+    fn near(&self, p: Pt) -> impl Iterator<Item = usize> {
+        let mut hits = self.index.intersecting(point_box(p));
+        for k in &mut hits {
+            *k = self.owner[*k as usize];
+        }
+        hits.dedup();
+        hits.into_iter().map(|i| i as usize)
     }
 
     /// p 到 CAP2 内最近线段的距离（ceil）；没有时为 None。
     fn nearest(&self, p: Pt) -> Option<u128> {
         let mut best: Option<u128> = None;
         for i in self.near(p) {
-            let d = dist_ceil(p, self.segs[i])?;
+            let d = dist_cap(p, self.segs[i])?;
             best = Some(best.map_or(d, |x| x.min(d)));
         }
         best.filter(|&d| d <= CAP2 as u128)
     }
 }
 
-/// 单轴均匀分桶：每一项登记在其区间覆盖的全部桶中（桶数 ≤ 4096）。
+/// 叶子边数 > 32 时按 y 均匀分桶，桶数 = clamp(边数, 1, BUCKETS_MAX)。这是上一版计划
+/// （run-283fedbb3949）TASK-016 的实现取值，用于限制内存与单桶长度，不是 spike 结论。
+const BUCKETS_MAX: usize = 4096;
+
+/// 单轴均匀分桶：每一项登记在其区间覆盖的全部桶中（桶数 ≤ BUCKETS_MAX）。
 struct Buckets {
     lo: i128,
     width: i128,
@@ -415,7 +551,7 @@ impl Buckets {
     fn new(ranges: &[(i128, i128)]) -> Buckets {
         let lo = ranges.iter().map(|r| r.0).min().unwrap_or(0);
         let hi = ranges.iter().map(|r| r.1).max().unwrap_or(0);
-        let n = ranges.len().clamp(1, 4096) as i128;
+        let n = ranges.len().clamp(1, BUCKETS_MAX) as i128;
         let width = (hi - lo + n).div_euclid(n).max(1);
         let mut lists = vec![Vec::new(); n as usize];
         for (i, r) in (0u32..).zip(ranges) {
@@ -544,5 +680,95 @@ mod tests {
             runs,
             vec![((0, 0), (9, 0)), ((10, 0), (12, 0)), ((0, 1), (3, 1))]
         );
+    }
+
+    #[test]
+    fn dist_cap_matches_ceil_up_to_cap() {
+        let diag: Seg = ((0, 0), (1_000, 1_000));
+        let flat: Seg = ((-100, 0), (100, 0));
+        let cases: [(Pt, Seg); 10] = [
+            // 垂足在内部、距离无理：3/√2
+            ((3, 0), diag),
+            ((500, 500 + CAP2), diag),
+            // 端点距离
+            ((-3, -4), diag),
+            ((1_006, 1_008), diag),
+            // 恰为 CAP2 与 CAP2 + 1
+            ((0, CAP2), flat),
+            ((0, -(CAP2 + 1)), flat),
+            ((100 + CAP2, 0), flat),
+            // 包围盒 Chebyshev 距离 ≤ CAP2，欧氏距离 > CAP2
+            ((-100 - CAP2 + 1, CAP2 - 1), flat),
+            // 远处点与退化线段
+            ((1 << 40, -(1 << 40)), diag),
+            ((CAP2 / 2, CAP2 / 2), ((0, 0), (0, 0))),
+        ];
+        for (p, s) in cases {
+            let expected = dist_ceil(p, s).map(|d| d.min(CAP2 as u128 + 1));
+            assert_eq!(dist_cap(p, s), expected, "{p:?} {s:?}");
+        }
+        assert_eq!(dist_cap((0, CAP2), flat), Some(CAP2 as u128));
+        assert_eq!(dist_cap((0, CAP2 + 1), flat), Some(SATURATED));
+    }
+
+    #[test]
+    fn chunked_seg_index_no_false_negatives() {
+        let n = 10 * SEG_CHUNK2;
+        let segs: Vec<Seg> = vec![
+            ((0, 0), (n + 3, n + 3)),
+            ((-n / 2, -7 * SEG_CHUNK2), (2 * n + 11, -7 * SEG_CHUNK2)),
+            ((3 * n, 0), (3 * n + 30, 40)),
+        ];
+        assert_eq!(chunk_len(&segs), SEG_CHUNK2);
+        let index = SegIndex::new(segs.clone()).expect("in range");
+        // 只有长斜线切块（⌈(10·SEG_CHUNK2 + 3) / SEG_CHUNK2⌉ = 11 块），水平线段与短线段各 1 块
+        assert_eq!(index.index.len(), 11 + 1 + 1);
+        let step = SEG_CHUNK2 / 7;
+        for (i, &(a, b)) in segs.iter().enumerate() {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = dx.abs().max(dy.abs());
+            // 整数近似法向：(−dy, dx) 按较长分量归一
+            let normal = |k: i64| (-dy * k / len, dx * k / len);
+            for t in (0..=len).step_by(step as usize).chain([len]) {
+                let base = (a.0 + dx * t / len, a.1 + dy * t / len);
+                for ox in -CAP2..=CAP2 {
+                    for oy in -CAP2..=CAP2 {
+                        let p = (base.0 + ox, base.1 + oy);
+                        if dist_ceil(p, (a, b)).is_some_and(|d| d <= CAP2 as u128) {
+                            assert!(index.near(p).any(|j| j == i), "seg {i} missed at {p:?}");
+                        }
+                    }
+                }
+                for side in [-1, 1] {
+                    let (nx, ny) = normal(side * (2 * SEG_CHUNK2 + 1));
+                    let p = (base.0 + nx, base.1 + ny);
+                    assert!(
+                        dist_ceil(p, (a, b)).is_some_and(|d| d > 2 * SEG_CHUNK2 as u128),
+                        "{p:?}"
+                    );
+                    assert!(
+                        !index.near(p).any(|j| j == i),
+                        "seg {i} hit far away at {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunking_is_bounded_for_huge_segments() {
+        let far = 1i64 << 60;
+        let segs: Vec<Seg> = vec![((-far, -far), (far, far)), ((0, 0), (SEG_CHUNK2, 0))];
+        let len = chunk_len(&segs);
+        assert!(len > SEG_CHUNK2);
+        let extra: u64 = segs.iter().map(|&s| chunk_count(s, len) - 1).sum();
+        assert!(extra <= CHUNKS_EXTRA_MAX, "{extra}");
+    }
+
+    #[test]
+    fn buckets_max_caps_bucket_count() {
+        let ranges: Vec<(i128, i128)> = (0..10_000).map(|i| (i, i + 1)).collect();
+        assert_eq!(Buckets::new(&ranges).lists.len(), BUCKETS_MAX);
+        assert_eq!(Buckets::new(&ranges[..100]).lists.len(), 100);
     }
 }

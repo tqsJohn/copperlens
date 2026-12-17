@@ -334,7 +334,26 @@ T_max = 1.000000 单位；max ⌈w/D_e⌉ = 1；UNCERTAIN_D_FACTOR = max(2, …)
     - 用例之间并行执行。
     - 同心圆弧只取有相互作用的组合，共 308 例。
 
+## 证书阈值与解析坐标范围（plan 登记）
+
+1. **来源。** 本节两个值由 S1 gap-fix 计划（run-plan-gaps-2，用户决策 4）登记，不是 sd-decide 的输出；sd-decide 只输出 AREA_BOUND_KIND 与 UNCERTAIN_D_FACTOR 两行。登记到 ## Decision 段，是为了让影响 bound_kind 与线距路径选择的阈值都能按 spike 消费规则追溯（代码中的 `// spike:` 记录行在 `crates/copperlens-engine/src/measure/config.rs`，由 `tests/measure_spike_constants.rs` 校验）。数值沿用 TASK-016 的实现取值，没有改动。
+2. **CERT_D_MAX_NM=4 的依据。**
+   - 证书（C4）逐层求出满足条件的最小取整位移 d_cert（nm）；d_cert ≤ CERT_D_MAX_NM 时该层 bound_kind = certified，B2 用 d_cert；超过时该层降级为 empirical，B2 用 D_EMP_NM，并输出 measure_area_certificate_failed。
+   - 上界取 4 nm 的理由见本文 Concerns 6–8 与 S-A Concerns 3：Precision::HIGH 修复轮的吸附半径在 K ≤ 2 时不超过 2 单位，S = 1 时为 2 nm；S-A 在 S = 1 的 E6 stroke 语料上观测到 1.441345 nm 的单次端点吸附。4 nm 在 2 nm 之上留出 2 倍余量，覆盖已观测到的吸附与修复轮；位移更大的层（例如 K ≥ 3 或未知的引擎行为）证书不成立，降级为 empirical，不会给出 certified。
+3. **certified 与 empirical 的区间宽度。**
+   - 面积区间的取整项 B2 = 2·P·d·S（P 为结果周长上界）。certified 用 d = d_cert，empirical 用 d = D_EMP_NM = 1 nm。
+   - 因此 d_cert ∈ (1, 4] nm 的层被标为 certified 时，区间比同一层降级为 empirical 时更宽；d_cert ≤ 1 nm 时不比 empirical 宽。
+   - bound_kind 表示证据强度，不表示区间宽度：certified = 逐层证书确认了该层的取整位移 ≤ d_cert；empirical = 只依据语料统计的 D（S-A 的 D_OBS_PER_S_NM_CEIL）。判断紧度应看区间本身（lower / upper），不看 bound_kind。
+4. **ANALYTIC_COORD_BOUND_NM=536870912 的推导。** 该值 = 2^29 nm ≈ 536.9 mm，与 config.rs 的 `1 << 29` 等值。线距的“图元对”路径只在层外包框较长边 ≤ 该值时使用，否则改走布尔路径并输出 measure_analytic_range_fallback（info）。逐一核对该路径依赖坐标范围的整数运算（S = 1，缩放单位即 nm；设层内坐标差上界为 L）：
+   - `measure/spacing.rs` 的搜索半径：从 START_RADIUS = 2^16 起 `checked_mul(2)` 加倍，直到半径 ≥ 外包框边长，所以半径 < 2L（另加图元半径与偏差，量级为毫米），i64 要求 L < 2^62；`reach + radius` 为 i64 checked，`2·radius` 在 i128 中计算。包围盒外扩用 `inflate`，饱和到 i64，不溢出。
+   - `copperlens-geom/src/distance.rs`：坐标差在 i128 中计算（两个 i64 之差不溢出）；`point_seg_dist2` 的叉积与 `norm2` 为 i128 / u128 checked，坐标差 ≤ 2^62 时 |叉积| ≤ 2^125；`Dist2::bound(2)` 先算 2·叉积（checked），`floor_div_sqrt` 要求 2 倍距离 < 2^64，即距离 < 2^63；比较用 `mul_wide` 的 256 位乘积，不溢出。
+   - 与外包框边长无关、只看坐标绝对值的运算：region 的 `area2` 是绝对坐标的 i128 checked 叉积和；判断 region 填充规则的 `fill_area2` 经 `CheckedEngineInput`，坐标绝对值受 S-C 的 PRECHECK_BOUND = 2^62 − 1 约束。这两条布尔路径同样适用，不由本值限制。
+   - 结论：实际最紧的约束是坐标差（与搜索半径）< 2^62 量级，2^29 距它还有 2^33 倍余量。所有运算都是 checked，即使超出也只会得到阻断的 arithmetic_overflow 诊断，不会静默给出错误结果。所以 2^29 是保守的产品范围取值，不是溢出界。它的实际作用是把半径加倍限制在约 13–14 轮（2^16 → 2^29）以内，并让解析路径只处理单板尺度的层。
+   - 覆盖范围：536.9 mm 覆盖常见单板外形；但长边 609.6 mm 的 18 × 24 英寸生产拼板超过它，这类层的线距改走布尔路径（bound_kind = empirical），属于设计内的降级，不是错误。
+
 ## Decision
 
 AREA_BOUND_KIND=certified
 UNCERTAIN_D_FACTOR=2
+CERT_D_MAX_NM=4
+ANALYTIC_COORD_BOUND_NM=536870912

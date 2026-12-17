@@ -1,9 +1,12 @@
 //! measure 的 spike 常量与 docs/spikes 的结论逐字对照（PC-002 / PC-013）。所有者：TASK-016
 //!
-//! - S-D.md 的 ## Decision 段：AREA_BOUND_KIND、UNCERTAIN_D_FACTOR；
+//! - S-D.md 的 ## Decision 段：AREA_BOUND_KIND、UNCERTAIN_D_FACTOR、CERT_D_MAX_NM、
+//!   ANALYTIC_COORD_BOUND_NM（后两个由 S1 gap-fix 计划登记，见 S-D.md）；
 //! - S-A.md 的 ## Measurements 段：D_OBS_PER_S_NM_CEIL，D_EMP_NM = max(1, D_OBS_PER_S_NM_CEIL)。
 
-use copperlens_engine::measure::config::{AREA_BOUND_KIND, D_EMP_NM, UNCERTAIN_D_FACTOR};
+use copperlens_engine::measure::config::{
+    ANALYTIC_COORD_BOUND_NM, AREA_BOUND_KIND, CERT_D_MAX_NM, D_EMP_NM, UNCERTAIN_D_FACTOR,
+};
 use copperlens_model::decimal::parse_decimal;
 use copperlens_model::interval::BoundKind;
 
@@ -56,6 +59,25 @@ fn uncertain_d_factor_matches_s_d_decision() {
         UNCERTAIN_D_FACTOR, parsed,
         "decimal text {text} kept exactly"
     );
+}
+
+#[test]
+fn cert_d_max_nm_matches_s_d_decision() {
+    let decision = section(S_D, "Decision", false);
+    let value: i64 = value_of(&decision, "CERT_D_MAX_NM")
+        .parse()
+        .expect("CERT_D_MAX_NM is an integer");
+    assert_eq!(CERT_D_MAX_NM, value);
+}
+
+#[test]
+fn analytic_coord_bound_nm_matches_s_d_decision() {
+    let decision = section(S_D, "Decision", false);
+    let value: i64 = value_of(&decision, "ANALYTIC_COORD_BOUND_NM")
+        .parse()
+        .expect("ANALYTIC_COORD_BOUND_NM is an integer");
+    assert_eq!(ANALYTIC_COORD_BOUND_NM, value);
+    assert_eq!(value, 1i64 << 29);
 }
 
 #[test]
