@@ -1,0 +1,16 @@
+path	origin	license	sha256	generator	notes
+allegro-m00-no-toolchange.drl	handwritten	MIT	fd9a153e781c95dc53476392821d3b450d66d92634cfe49d2a2ab2f8bb13f729	-	PITFALLS E5/E10/E12: Allegro-style ;LEADER and Holesize comments, M00 sections without tool changes
+altium-lz-file-format.drl	handwritten	MIT	9ab5d8829e3518a442202d7ea230e5ac9d7c36b83bb4398330ed6ad62fac98cc	-	PITFALLS E2/E8: Altium-style METRIC,LZ with ;FILE_FORMAT=4:4; X0185225 decodes to 185.225 mm
+altium-type-sections.drl	handwritten	MIT	0f8f8e13c301ccd027dea6873a536e513190e89a9cebe284936a07f97a038211	-	PITFALLS E10: Altium-style ;TYPE=PLATED and ;TYPE=NON_PLATED sections in one file
+eagle-tz-suffix.drl	handwritten	MIT	91ae33d3bfe0d446e5c0f508235c10b5bd9eb181229677285e41b7ff2cce112a	-	PITFALLS E8/E12: Eagle-style METRIC,TZ,000.000 suffix and ;GenerationSoftware...*% header comment
+ici-incremental.drl	handwritten	MIT	7a0e6542baba96693a9ef5cfc3ce523886c8b3fa057f83aed72f6b819b439525	-	PITFALLS E11: ICI,ON incremental X1 steps on a 2:6 inch grid, accumulated before conversion
+inch-only-header.drl	handwritten	MIT	2cc3a9d4d0006f7dd5f33f1019808f829409288293e7b5874d5376e2e815af32	-	PITFALLS E3: bare INCH without zeros or digits; no implicit 2.4, expected excellon_format_undeclared
+kicad4-tz-decimal.drl	handwritten	MIT	c08463b21dcac92ccfb4aab1b27994eca5ba257010935e1c76f12bc4a64b6cbe	-	PITFALLS E7: KiCad 4 style INCH,TZ with decimal-point coordinates and FORMAT decimal comment
+plating-conflict.drl	handwritten	MIT	c5c0a59ae2333e2df95b8be9dd3a2efb722ac45c226afad9b7076ced128a71e6	-	PITFALLS E10: XNC Plated file attribute against ;TYPE=NON_PLATED for T2, expected excellon_plating_conflict
+repeat-code.drl	handwritten	MIT	9a4714c16d5435450911e4cfafefa2563fec2ae2eddc07d81fc33232c6c4004e	-	PITFALLS E11: R repeat code, hole counts not trusted
+route-slot.drl	handwritten	MIT	90ce50a80c8b381df4ea6406233614809b92b553cc5d75da6f34fd405b5622c5	-	PITFALLS E9: G85 canned slot plus G00/M15/G01/G02 A-radius/M16 routed slot
+suffix-file-format-conflict.drl	handwritten	MIT	83c024ef6dc52407c5e1f7d2fc3502bb09fda36fee46d1910dff09a0f8c9bba5	-	PITFALLS E8: 000.000 suffix (3:3) contradicts ;FILE_FORMAT=4:4, expected excellon_format_conflict
+target3001-zeros.drl	handwritten	MIT	7a81e2393038e0c9bb64a714b3e63767c2892c9a2ceff5b89a4e5a5c053a52af	-	PITFALLS E7: Target3001 style decimal coordinates with 00 zero values
+tool-numbering.drl	handwritten	MIT	c1519ebc5ecc405ffeb112f4d9314af67f74dcbbeed27e28f43abb214c11ac2c	-	PITFALLS E5/E6: T1/T01/T001 normalization, redefinition, undefined T07, METRIC T04C139.7
+unit-switch.drl	handwritten	MIT	2c40ba2913fa1a4a588b49ef02d806a3b4a91444c0ee9b7a593da8b610714e72	-	PITFALLS E5: M72/M71 unit switches inside the program body
+xnc-npth.drl	handwritten	MIT	41f85221f9cf57317e461848a79faf407dfef4771cbe4beec179c6af860b2631	-	PITFALLS E10/E12: XNC ; #@! TF.FileFunction,NonPlated attribute

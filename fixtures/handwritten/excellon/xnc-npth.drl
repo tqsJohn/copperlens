@@ -1,0 +1,15 @@
+M48
+; #@! TF.GenerationSoftware,Synthetic,DrillWriter,1.0
+; #@! TF.FileFunction,NonPlated,1,2,NPTH
+FMAT,2
+METRIC
+T1C3.200
+T2C2.000
+%
+G90
+G05
+T1
+X5.0Y5.0
+T2
+X45.0Y5.0
+M30

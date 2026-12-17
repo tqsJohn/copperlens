@@ -1,0 +1,244 @@
+//! PTH / NPTH 三值（PITFALLS E10）：按 tool 合并 XNC 属性与生成器注释给出的镀铜线索。
+//!
+//! - `TF.FileFunction` 的 Plated / NonPlated → 全部 tool，`TA.AperFunction` → 随后定义的 tool
+//!   （Source::XncAttribute）；Altium `;TYPE=PLATED|NON_PLATED` 段 → 段内定义的 tool（GeneratorComment，
+//!   detail "altium:TYPE"）；Allegro `;T<n> Holesize … PLATED|NON_PLATED|OPTIONAL …` → 该 tool
+//!   （GeneratorComment，OPTIONAL 为 Unknown）；
+//! - 同一 tool 的线索不一致 → excellon_plating_conflict（Warning），取 XncAttribute 的值，candidates
+//!   列出全部来源；
+//! - drill_plating 覆盖作用于全部 tool（UserOverride），与文件线索不同时出 excellon_override_applied；
+//! - 没有任何线索 → Plating::Unknown，source 为 None。解析器本身不出 excellon_plating_unknown：TASK-014
+//!   合并文件名规则后对仍为 Unknown 的 tool 调用 [`unknown_plating_diagnostic`]。
+
+use std::collections::BTreeMap;
+
+use copperlens_model::diag::{
+    assign_ids, Candidate, Confidence, Diagnostic, Evidence, ExcellonCode, ResolveArg, Stance,
+};
+use copperlens_model::drill::{Plating, PlatingInfo};
+use copperlens_model::graphics::SrcPos;
+use copperlens_model::source::{Provenance, Source, Span};
+
+/// 一条镀铜线索。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlatingClaim {
+    /// None 表示整个文件（TF.FileFunction）。
+    pub tool: Option<u32>,
+    pub value: Plating,
+    pub source: Source,
+    pub detail: &'static str,
+    /// 线索所在的注释行。
+    pub pos: SrcPos,
+}
+
+/// 每个 tool 的镀铜状态，以及冲突 / 覆盖诊断。
+pub(super) fn resolve(
+    claims: &[PlatingClaim],
+    tools: &[(u32, SrcPos)],
+    ovr: Option<Plating>,
+    path: &str,
+) -> (BTreeMap<u32, PlatingInfo>, Vec<Diagnostic>) {
+    let mut infos = BTreeMap::new();
+    let mut diags = Vec::new();
+    // 与覆盖值不同的第一条文件线索
+    let mut replaced: Option<SrcPos> = None;
+    for &(number, pos) in tools {
+        let own: Vec<&PlatingClaim> = claims
+            .iter()
+            .filter(|c| c.tool.is_none_or(|t| t == number))
+            .collect();
+        let definite: Vec<&PlatingClaim> = own
+            .iter()
+            .copied()
+            .filter(|c| c.value != Plating::Unknown)
+            .collect();
+        let conflict = definite.iter().any(|c| c.value != definite[0].value);
+        let adopted: Option<(Plating, Source, String)> = match ovr {
+            Some(value) => {
+                for claim in definite.iter().filter(|c| c.value != value) {
+                    if replaced.is_none_or(|p| claim.pos.byte_start < p.byte_start) {
+                        replaced = Some(claim.pos);
+                    }
+                }
+                Some((
+                    value,
+                    Source::UserOverride,
+                    format!("drill_plating={}", value.as_str()),
+                ))
+            }
+            None => {
+                let xnc: Vec<&&PlatingClaim> = definite
+                    .iter()
+                    .filter(|c| c.source == Source::XncAttribute)
+                    .collect();
+                let decisive = if !conflict {
+                    // 一致：优先 XncAttribute，同级取文件中靠前的
+                    xnc.first().copied().or(definite.first())
+                } else if xnc.iter().all(|c| c.value == xnc[0].value) {
+                    // 不一致：取 XncAttribute 的值（XNC 线索之间也不一致时不采用任何值）
+                    xnc.first().copied()
+                } else {
+                    None
+                };
+                decisive.map(|c| (c.value, c.source, c.detail.to_owned()))
+            }
+        };
+        if conflict {
+            let chosen = adopted.as_ref().map(|(value, source, _)| (*value, *source));
+            diags.push(conflict_diag(number, pos, &definite, chosen, path));
+        }
+        let info = match (adopted, own.first()) {
+            (Some((value, source, detail)), _) => PlatingInfo {
+                value,
+                source: Some(source),
+                detail: Some(detail),
+            },
+            // 只有 OPTIONAL：仍为 Unknown，但记录来源
+            (None, Some(claim)) if !conflict => PlatingInfo {
+                value: Plating::Unknown,
+                source: Some(claim.source),
+                detail: Some(claim.detail.to_owned()),
+            },
+            (None, _) => PlatingInfo {
+                value: Plating::Unknown,
+                source: None,
+                detail: None,
+            },
+        };
+        infos.insert(number, info);
+    }
+    if let (Some(value), Some(pos)) = (ovr, replaced) {
+        let message = format!(
+            "drill_plating override {} replaces the plating declared in the file",
+            value.as_str()
+        );
+        diags.push(
+            Diagnostic::new(ExcellonCode::OverrideApplied, message).with_span(pos.to_span(path)),
+        );
+    }
+    (infos, diags)
+}
+
+/// 一个 tool 的 excellon_plating_conflict：每个取值一个候选，证据为全部线索。
+fn conflict_diag(
+    number: u32,
+    pos: SrcPos,
+    definite: &[&PlatingClaim],
+    chosen: Option<(Plating, Source)>,
+    path: &str,
+) -> Diagnostic {
+    let values: Vec<Plating> = [Plating::Plated, Plating::NonPlated]
+        .into_iter()
+        .filter(|&value| definite.iter().any(|c| c.value == value))
+        .collect();
+    let mut candidates: Vec<Candidate> = values
+        .iter()
+        .map(|&value| {
+            let evidence = definite
+                .iter()
+                .map(|c| Evidence {
+                    stance: if c.value == value {
+                        Stance::Supports
+                    } else {
+                        Stance::Contradicts
+                    },
+                    provenance: Provenance {
+                        source: c.source,
+                        span: Some(c.pos.to_span(path)),
+                        detail: Some(c.detail.to_owned()),
+                    },
+                })
+                .collect();
+            let xnc = definite
+                .iter()
+                .any(|c| c.value == value && c.source == Source::XncAttribute);
+            Candidate {
+                interpretation: BTreeMap::from([(
+                    "drill_plating".to_owned(),
+                    value.as_str().to_owned(),
+                )]),
+                evidence,
+                consequence: BTreeMap::new(),
+                confidence: if xnc {
+                    Confidence::High
+                } else {
+                    Confidence::Medium
+                },
+                recommended: false,
+            }
+        })
+        .collect();
+    let best = candidates.iter().map(|c| c.confidence).min();
+    let ties = candidates
+        .iter()
+        .filter(|c| Some(c.confidence) == best)
+        .count();
+    for candidate in &mut candidates {
+        candidate.recommended = ties == 1 && Some(candidate.confidence) == best;
+    }
+    let sources: Vec<String> = definite
+        .iter()
+        .map(|c| format!("{} {}", c.detail, c.value.as_str()))
+        .collect();
+    let outcome = match chosen {
+        Some((value, _)) => format!("{} is used", value.as_str()),
+        None => "plating stays unknown".to_owned(),
+    };
+    let message = format!(
+        "T{number} plating sources disagree ({}); {outcome}",
+        sources.join(", ")
+    );
+    let diag = definite.iter().fold(
+        Diagnostic::new(ExcellonCode::PlatingConflict, message).with_span(pos.to_span(path)),
+        |diag, c| diag.with_span(c.pos.to_span(path)),
+    );
+    let diag = values
+        .iter()
+        .fold(diag.with_candidates(candidates), |diag, value| {
+            diag.with_resolve(ResolveArg::file_override(
+                "drill_plating",
+                path,
+                value.as_str(),
+            ))
+        });
+    match chosen
+        .and_then(|(value, source)| Some((values.iter().position(|v| *v == value)?, source)))
+    {
+        // source 只会是 XncAttribute 或 UserOverride（均为格式声明），index 来自 values
+        Some((index, source)) => diag
+            .with_chosen(index, source)
+            .expect("plating chosen comes from a declaration source and an existing candidate"),
+        None => diag,
+    }
+}
+
+/// excellon_plating_unknown（Info）：TASK-014 合并文件名规则后，对仍为 Unknown 的 tool 输出一条诊断，
+/// resolve_with 给出 drill_plating 的 plated 与 non_plated 两个值。
+pub fn unknown_plating_diagnostic(path: &str, tools: &[u32]) -> Diagnostic {
+    let list: Vec<String> = tools.iter().map(|t| format!("T{t}")).collect();
+    let message = format!(
+        "plating of {} is unknown (no X2 / XNC attribute, generator comment or file name rule); \
+         set drill_plating if it matters",
+        list.join(", ")
+    );
+    let span = Span {
+        path: path.to_owned(),
+        byte_start: 0,
+        byte_end: 0,
+        line: 1,
+        col: 1,
+    };
+    let mut diags = [[Plating::Plated, Plating::NonPlated].iter().fold(
+        Diagnostic::new(ExcellonCode::PlatingUnknown, message).with_span(span),
+        |diag, value| {
+            diag.with_resolve(ResolveArg::file_override(
+                "drill_plating",
+                path,
+                value.as_str(),
+            ))
+        },
+    )];
+    assign_ids(&mut diags);
+    let [diag] = diags;
+    diag
+}
