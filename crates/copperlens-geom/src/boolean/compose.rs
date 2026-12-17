@@ -1,8 +1,11 @@
 //! 按极性 run 合成一层（G11）。所有者：TASK-013
 //!
-//! 文件对象顺序决定结果：连续同极性的图元组成一个 run，Dark run → Union（subject = 累积结果，
-//! clip = 本 run 的多边形，NonZero），Clear run → Difference（累积为空时跳过），所以 clear 只作用于
-//! 排在它之前的对象。
+//! 文件对象顺序决定结果：连续同极性的图元组成一个 run，Clear run 只挖去排在它之前的 Dark，
+//! 所以 final = ∪ₖ (Dₖ ∖ ∪_{j>k} Cⱼ)（Dₖ / Cⱼ 为第 k / j 个 Dark / Clear run，NonZero）。逐单元处理
+//! 按文件顺序完成，布尔阶段推迟到层末：每个 Dark run 只与其后、包围盒与它相交的 Clear 轮廓
+//! （静态 [`ItemIndex`]，下标升序）求一次 Difference 得到 pieceₖ，最后对全部 piece 做一次 NonZero
+//! Union；只有一个 Dark run 且其后没有相交的 Clear 时只调用一次 Union(空, Dₖ)。总成本
+//! Σ|Dₖ| + Σ|相关 Clear| + N，不随 run 数 R 成倍放大。
 //!
 //! - 同一 run 内首尾相接、同宽且同向共线的 stroke 先合并成一段（整数叉积为 0、点积为正，不引入
 //!   取整，并集不变）再多边形化：E6 的性能前提（docs/spikes/S-A.md Concerns）；
@@ -14,9 +17,11 @@
 //! - 每个图元的多边形在送入布尔引擎前先预检（S-C），越界的图元给出 geom_precheck_out_of_range
 //!   并阻断，之后不再调用布尔引擎。
 //!
-//! 误差区间（D5-2）：每个深色部件的多边形 D' ⊆ D、清除部件 C' ⊆ C，合成只有 Union 与 Difference，
-//! 按归纳 真实结果 ∖ 计算结果 ⊆ ∪(D ∖ D')、计算结果 ∖ 真实结果 ⊆ ∪(C ∖ C')，所以真实面积
-//! ∈ [A − sliver_minus, A + sliver_plus]（A 为 shapes 的面积，布尔引擎的取整另计）。
+//! 误差区间（D5-2）：每个深色部件的多边形 D' ⊆ D、清除部件 C' ⊆ C，合成只有 Union 与 Difference。
+//! 推迟求值下每个点的结果仍只由覆盖它的最后一个 run 决定（略去的 Clear 与 Dₖ 的包围盒不相交，
+//! 不改变 pieceₖ），所以 真实结果 ∖ 计算结果 ⊆ ∪(D ∖ D')、计算结果 ∖ 真实结果 ⊆ ∪(C ∖ C') 照样
+//! 成立；sliver 在逐单元阶段记账，与求值顺序无关。真实面积 ∈ [A − sliver_minus, A + sliver_plus]
+//! （A 为 shapes 的面积，布尔引擎的取整另计）。
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,7 +29,7 @@ use copperlens_model::diag::{
     assign_ids, sort_diagnostics, Candidate, CommonCode, Confidence, ConsequenceValue, DiagCode,
     DiagId, Diagnostic, GeomCode, ResolveArg,
 };
-use copperlens_model::graphics::{Polarity, RegionValidity, SrcPos};
+use copperlens_model::graphics::{BBox, Polarity, RegionValidity, SrcPos};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::num::div_round_half_even;
 use copperlens_model::result::ResultValue;
@@ -33,6 +38,7 @@ use super::{overlay_contours, shape_contours, BoolOp, Fill};
 use crate::area::{area2_checked, contour_area2};
 use crate::expand::{Exposure, GroupKey, Item, Shape};
 use crate::flatten::{FLATTEN_TOLERANCE_NM, GRID_N_MAX};
+use crate::index::ItemIndex;
 use crate::polygon::{
     compose_local, scale_point, shape_piece, stroke_piece, GeomError, Piece, ScaledPoint,
     ScaledShape, Tally, SCALE_S,
@@ -82,6 +88,8 @@ pub struct ComposeStats {
     pub zero_width_strokes: u64,
     /// N = 1024 仍超过弦高容差的圆弧离散次数。
     pub flatten_capped: u64,
+    /// 推迟布尔阶段（各 Dark run 的 piece 与最终并集）送入布尔引擎的 subject + clip 顶点总数。
+    pub overlay_input_edges: u64,
 }
 
 /// 一层的合成结果。
@@ -102,6 +110,8 @@ pub struct Composed {
 pub fn compose_layer(items: &[Item], opts: &ComposeOptions) -> Composed {
     let mut composer = Composer {
         opts,
+        runs: Vec::new(),
+        overlay_input_edges: 0,
         acc: Vec::new(),
         sliver_plus: 0,
         sliver_minus: 0,
@@ -119,6 +129,9 @@ pub fn compose_layer(items: &[Item], opts: &ComposeOptions) -> Composed {
         }
         composer.run(run);
     }
+    if composer.state == State::Composing {
+        composer.evaluate();
+    }
     composer.finish()
 }
 
@@ -131,8 +144,19 @@ enum State {
     Failed,
 }
 
+/// 逐单元处理完、等待推迟布尔阶段的一个 run。
+struct PendingRun {
+    dark: bool,
+    contours: Vec<Vec<ScaledPoint>>,
+    /// run 第一个对象的位置（布尔引擎失败时诊断的 span）。
+    pos: SrcPos,
+}
+
 struct Composer<'a> {
     opts: &'a ComposeOptions,
+    /// 按文件顺序收集的 run，层末由 [`Composer::evaluate`] 求值到 acc。
+    runs: Vec<PendingRun>,
+    overlay_input_edges: u64,
     acc: Vec<ScaledShape>,
     sliver_plus: u128,
     sliver_minus: u128,
@@ -156,19 +180,87 @@ impl Composer<'_> {
                 return;
             }
         }
-        if self.state != State::Composing || clip.is_empty() || (!dark && self.acc.is_empty()) {
+        if self.state != State::Composing || clip.is_empty() {
             return;
         }
-        let subject = shape_contours(std::mem::take(&mut self.acc));
-        let op = if dark {
-            BoolOp::Union
-        } else {
-            BoolOp::Difference
-        };
-        match overlay_contours(subject, clip, op, Fill::NonZero, &mut self.tally) {
-            Ok(shapes) => self.acc = shapes,
-            Err(e) => self.fail(run[0].origin.pos, e),
+        self.runs.push(PendingRun {
+            dark,
+            contours: clip,
+            pos: run[0].origin.pos,
+        });
+    }
+
+    /// 推迟的布尔阶段：final = ∪ₖ (Dₖ ∖ ∪_{j>k，包围盒相交} Cⱼ)。
+    fn evaluate(&mut self) {
+        let mut runs = std::mem::take(&mut self.runs);
+        let mut clear_boxes = Vec::new();
+        let mut clear_of = Vec::new();
+        for (k, run) in runs.iter().enumerate().filter(|(_, run)| !run.dark) {
+            for (c, contour) in run.contours.iter().enumerate() {
+                if let Some(b) = contour_box(contour) {
+                    clear_boxes.push(b);
+                    clear_of.push((k, c));
+                }
+            }
         }
+        let index = ItemIndex::new(&clear_boxes);
+        let mut pieces = Vec::new();
+        for k in 0..runs.len() {
+            if !runs[k].dark {
+                continue;
+            }
+            let mut ids: Vec<usize> = runs[k]
+                .contours
+                .iter()
+                .filter_map(|c| contour_box(c))
+                .flat_map(|b| index.intersecting(b))
+                .map(|i| i as usize)
+                .filter(|&i| clear_of[i].0 > k)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let clip: Vec<Vec<ScaledPoint>> = ids
+                .iter()
+                .map(|&i| runs[clear_of[i].0].contours[clear_of[i].1].clone())
+                .collect();
+            let dark = std::mem::take(&mut runs[k].contours);
+            let result = if clip.is_empty() {
+                self.overlay(Vec::new(), dark, BoolOp::Union)
+            } else {
+                self.overlay(dark, clip, BoolOp::Difference)
+            };
+            match result {
+                Ok(piece) => pieces.push(piece),
+                Err(e) => return self.fail(runs[k].pos, e),
+            }
+        }
+        // 没有 Dark run 时为空；只有一个 piece 时它就是结果
+        let Some(first_dark) = runs.iter().find(|run| run.dark).map(|run| run.pos) else {
+            return;
+        };
+        if pieces.len() == 1 {
+            self.acc = pieces.pop().unwrap_or_default();
+            return;
+        }
+        let all = shape_contours(pieces.into_iter().flatten().collect());
+        match self.overlay(Vec::new(), all, BoolOp::Union) {
+            Ok(shapes) => self.acc = shapes,
+            Err(e) => self.fail(first_dark, e),
+        }
+    }
+
+    /// NonZero overlay，subject + clip 的顶点数计入 overlay_input_edges。
+    fn overlay(
+        &mut self,
+        subject: Vec<Vec<ScaledPoint>>,
+        clip: Vec<Vec<ScaledPoint>>,
+        op: BoolOp,
+    ) -> Result<Vec<ScaledShape>, GeomError> {
+        let edges: usize = subject.iter().chain(&clip).map(Vec::len).sum();
+        self.overlay_input_edges = self
+            .overlay_input_edges
+            .saturating_add(u64::try_from(edges).unwrap_or(u64::MAX));
+        overlay_contours(subject, clip, op, Fill::NonZero, &mut self.tally)
     }
 
     /// 多边形化一个单元，预检后把轮廓加入本 run 的 clip，sliver 按极性记号累加。
@@ -397,6 +489,7 @@ impl Composer<'_> {
                 group_cache_hits: self.group_cache_hits,
                 zero_width_strokes: self.tally.zero_width_strokes,
                 flatten_capped: self.tally.flatten_capped,
+                overlay_input_edges: self.overlay_input_edges,
             },
             diagnostics: self.diagnostics,
         }
@@ -431,6 +524,19 @@ fn um2_text(area2: i128) -> String {
         ConsequenceValue::Text(text) => text,
         ConsequenceValue::Bool(b) => b.to_string(),
     }
+}
+
+/// 轮廓的包围盒（缩放坐标的数值放进 BBox 的 Nm 字段，闭区间）；空轮廓为 None。
+fn contour_box(contour: &[ScaledPoint]) -> Option<BBox> {
+    contour
+        .iter()
+        .map(|p| {
+            BBox::from_point(Point {
+                x: Nm(p.x),
+                y: Nm(p.y),
+            })
+        })
+        .reduce(BBox::union)
 }
 
 /// 合成单元：原图元，或同一 run 内首尾相接、同宽且同向共线的 stroke 合并成的一段。
