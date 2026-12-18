@@ -77,7 +77,8 @@ use super::certificate::{template_winding_visits, CertStats, RowProfile};
 use super::config::{
     CERT_WORK_MAX, MEASURE_BYTES_PER_CERT_EDGE, MEASURE_BYTES_PER_OVERLAY_UNIT,
     MEASURE_LAYER_BYTES_MAX, MEASURE_LAYER_TICKS_MAX, MEASURE_PACKAGE_TICKS_MAX,
-    MEASURE_TICKS_PER_CERT_EDGE, MEASURE_TICKS_PER_OVERLAY_UNIT, MEASURE_TICKS_PER_WINDING_VISIT,
+    MEASURE_PACKAGE_TICKS_PER_LAYER, MEASURE_TICKS_PER_CERT_EDGE, MEASURE_TICKS_PER_OVERLAY_UNIT,
+    MEASURE_TICKS_PER_WINDING_VISIT,
 };
 
 /// i_overlay =9.3.0 `Solver::MIN_FRAGMENT_COUNT`：段数超过它时按 x 分列（fragment solver）。
@@ -161,12 +162,14 @@ impl LayerCost {
     }
 }
 
-/// measure 工作量上限：单层 tick / 字节、一条命令的累计 tick、证书实际工作量（闸门）。
+/// measure 工作量上限：单层 tick / 字节、一条命令的累计 tick（下限 + 每层配额，见
+/// [`Limits::package_ticks_for`]）、证书实际工作量（闸门）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub layer_ticks: u64,
     pub layer_bytes: u64,
     pub package_ticks: u64,
+    pub package_ticks_per_layer: u64,
     pub cert_work_max: u64,
 }
 
@@ -176,6 +179,7 @@ impl Limits {
         layer_ticks: MEASURE_LAYER_TICKS_MAX,
         layer_bytes: MEASURE_LAYER_BYTES_MAX,
         package_ticks: MEASURE_PACKAGE_TICKS_MAX,
+        package_ticks_per_layer: MEASURE_PACKAGE_TICKS_PER_LAYER,
         cert_work_max: CERT_WORK_MAX,
     };
 
@@ -184,8 +188,17 @@ impl Limits {
         layer_ticks: u64::MAX,
         layer_bytes: u64::MAX,
         package_ticks: u64::MAX,
+        package_ticks_per_layer: u64::MAX,
         cert_work_max: u64::MAX,
     };
+
+    /// 测量 `layers` 个铜层的命令的包级 tick 上限 P(n) = max(package_ticks, n × package_ticks_per_layer)
+    /// （ISS-20261218-017）。
+    pub fn package_ticks_for(&self, layers: usize) -> u64 {
+        let n = u64::try_from(layers).unwrap_or(u64::MAX);
+        n.saturating_mul(self.package_ticks_per_layer)
+            .max(self.package_ticks)
+    }
 }
 
 /// 一个形状多边形化后顶点数的解析上界（不分配）。n(r) = [`flatten_order`]`(r).n`：
@@ -1385,6 +1398,18 @@ mod tests {
     }
 
     #[test]
+    fn package_ticks_scale_with_copper_layers() {
+        // P(n) = max(69e9, n × 14e9)：1–4 层不变，5 层起按层数线性
+        let p = |n| Limits::DEFAULT.package_ticks_for(n);
+        for n in 0..=4 {
+            assert_eq!(p(n), 69_000_000_000, "n={n}");
+        }
+        assert_eq!(p(5), 70_000_000_000);
+        assert_eq!(p(8), 112_000_000_000);
+        assert_eq!(Limits::UNBOUNDED.package_ticks_for(8), u64::MAX);
+    }
+
+    #[test]
     fn package_admits_while_settled_work_remains() {
         let cost = unit_cost();
         let t = cost.compose_ticks();
@@ -1393,9 +1418,10 @@ mod tests {
             layer_ticks: 5 * t / 4,
             layer_bytes: u64::MAX,
             package_ticks: 5 * t / 2,
+            package_ticks_per_layer: 0,
             cert_work_max: u64::MAX,
         };
-        let mut meter = WorkMeter::new(limits.package_ticks);
+        let mut meter = WorkMeter::new(limits.package_ticks_for(3));
         for _ in 0..3 {
             assert_eq!(
                 admit(&cost, false, true, &meter, &limits).spacing,

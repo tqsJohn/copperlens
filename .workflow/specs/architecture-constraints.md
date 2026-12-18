@@ -240,10 +240,22 @@ measure 包级预算按实际工作量结算（EC-1 = A）：单层准入只看�
 
 </spec-entry>
 
-<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-18" sid="S-20261218-3e8ef5ce9fb12bea" title="MEASURE_PACKAGE_TICKS_MAX 按规则 max(60e9, ⌈5 × pkg6 单层结算 / 0.95⌉) 取 69e9；规则值 &gt; 90e9 时必须停下交用户裁定，不得直接上调。" sourceRef="session:20261216-core-parse-measure:KDC-3e8ef5ce9fb12bea">
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-18" sid="S-20261218-3e8ef5ce9fb12bea" title="MEASURE_PACKAGE_TICKS_MAX 按规则 max(60e9, ⌈5 × pkg6 单层结算 / 0.95⌉) 取 69e9；规则值 &gt; 90e9 时必须停下交用户裁定，不得直接上调。" sourceRef="session:20261216-core-parse-measure:KDC-3e8ef5ce9fb12bea" status="deprecated" superseded-by="S-20261218-31576662a3f9e400">
 
 ### MEASURE_PACKAGE_TICKS_MAX 按规则 max(60e9, ⌈5 × pkg6 单层结算 / 0.95⌉) 取 69e9；规则值 > 90e9 时必须停下交用户裁定，不得直接上调。
 
 MEASURE_PACKAGE_TICKS_MAX 按规则 max(60e9, ⌈5 × pkg6 单层结算 / 0.95⌉) 取 69e9；规则值 > 90e9 时必须停下交用户裁定，不得直接上调。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,manual" date="2026-12-18" sid="S-20261218-31576662a3f9e400" title="measure 包级 tick 上限 P(n) = max(69e9, n × 14e9) 按参与测量的铜层数缩放；下限 &gt; 90e9 或每层配额 &gt; 单层时长目标时必须交用户裁定" sourceRef="session:20261218-companion-pkg-budget-scale:KDC-31576662a3f9e400" supersedes="S-20261218-3e8ef5ce9fb12bea">
+
+### measure 包级 tick 上限 P(n) = max(69e9, n × 14e9) 按参与测量的铜层数缩放；下限 > 90e9 或每层配额 > 单层时长目标时必须交用户裁定
+
+measure 包级 tick 上限按参与测量的铜层数缩放：P(n) = max(MEASURE_PACKAGE_TICKS_MAX = 69e9, n × MEASURE_PACKAGE_TICKS_PER_LAYER = 14e9)，n 为本命令参与测量的铜层数（selected_layers 个数）。69e9 = max(60e9, ⌈5S / 0.95⌉)、14e9 = ⌈S / 0.95⌉，均向上取 2 位有效数字，S 为 pkg6（6 × zig 28000 3000）单层结算 12,954,939,520；同密度 n 层包 (n − 1)·S < n × 14e9 恒成立，任意层数放行（ISS-20261218-017，用户裁定）。
+
+重新标定时按同一规则重算两个常量：下限超过登记区间上端 90e9，或每层配额超过单层时长目标 MEASURE_LAYER_TICKS_MAX 时，必须停下交用户裁定，不得直接上调。scripts/ci/measure-package.sh 的 pkg6 / pkgp / pkg8 必须每层 certified。
+
+放宽 measure 预算常量或修改成本模型时，现有对抗守护（scripts/ci/measure-adversarial.sh 各项与 measure_budget.rs 的对抗阻断测试）必须按原判据继续阻断；出现冲突时停在 checkpoint 交用户裁定，不得改守护判据来凑。
 
 </spec-entry>
