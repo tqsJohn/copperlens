@@ -809,7 +809,8 @@ fn gap1() -> String {
 }
 
 /// 真实形态语料（只估计、不合成）的预测在 0.95 × 上限内（用户裁定：TASK-009 余量判据由 0.85 放宽为
-/// 0.95）：z28k、rrm8000、arcreg 40 100、GAP-1 与 z50k（R3，UDP-1 = (a′) 且 UDP-2 = 4 GiB，不在 (b) 分支）。
+/// 0.95）：z28k、rrm8000、arcreg 40 100、GAP-1 与 z50k（R3，UDP-1 = (a′) 且 UDP-2 = 4 GiB，不在 (b) 分支），
+/// 以及第四轮 gap-fix 的整数形态语料 pour 18 10、pour 18 5（KiCad fractured 铺铜）与 diag45 3200 5（45° 走线）。
 #[test]
 fn realistic_estimates_fit_under_095_cap() {
     let dir = scratch();
@@ -819,6 +820,9 @@ fn realistic_estimates_fit_under_095_cap() {
         ("z50k.gbr", "zig", &[50_000, 3_000][..]),
         ("rrm8000.gbr", "rrm", &[8_000][..]),
         ("arcreg.gbr", "arcreg", &[40, 100][..]),
+        ("pour18x10.gbr", "pour", &[18, 10][..]),
+        ("pour18x5.gbr", "pour", &[18, 5][..]),
+        ("diag45.gbr", "diag45", &[3200, 5][..]),
     ] {
         paths.push(write(dir.path(), name, &gen_cost(kind, args)));
     }

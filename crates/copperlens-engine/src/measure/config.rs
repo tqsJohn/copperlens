@@ -81,9 +81,12 @@ pub const MEASURE_LAYER_TICKS_MAX: u64 = 25_000_000_000;
 /// 0.81 × 上限。
 pub const MEASURE_LAYER_BYTES_MAX: u64 = 4_294_967_296;
 
-/// 一条 measure 命令的累计时长目标（tick）：60 s；初值区间 45–90 s。只约束 CPU：各层图元测完即释放，
-/// 内存由单层字节上限约束。标定结果：R8（3 层 zig 28000）预测 35.6e9，放行。
-pub const MEASURE_PACKAGE_TICKS_MAX: u64 = 60_000_000_000;
+/// 一条 measure 命令的累计时长目标（tick）：69 s；初值区间 45–90 s。只约束 CPU：各层图元测完即释放，
+/// 内存由单层字节上限约束。标定结果：按实际结算（TASK-003，[`super::budget::settle`]），pkg6（6 × zig
+/// 28000 3000）单层结算 S = 合成 2,097,051,600 + 800 × 4,190,880 + 26 × 288,660,920 = 12,954,939,520，
+/// 前 5 层 5S，P_min = ⌈5S / 0.95⌉ = 68,183,892,211 向上取 2 位有效数字 = 69e9，P = max(60e9, P_min)
+/// （EC-2）；pkgp（6 × pour 18 5）单层结算 4,408,104,616，R8（3 层 zig 28000）同 pkg6 单层，均放行。
+pub const MEASURE_PACKAGE_TICKS_MAX: u64 = 69_000_000_000;
 
 // spike: CERT_WORK_MAX=1200000000
 /// 面积证书实际访问型工作量上限（单位：一次环绕访问 / 叶检查 / C4 候选命中，即 CertStats::work）：
