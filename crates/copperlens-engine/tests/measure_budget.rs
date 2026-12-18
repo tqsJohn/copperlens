@@ -10,7 +10,8 @@ use copperlens_engine::measure::budget::Limits;
 use copperlens_engine::measure::config::{
     CERT_WORK_MAX, MEASURE_BYTES_PER_CERT_EDGE, MEASURE_BYTES_PER_OVERLAY_UNIT,
     MEASURE_LAYER_BYTES_MAX, MEASURE_LAYER_TICKS_MAX, MEASURE_PACKAGE_TICKS_MAX,
-    MEASURE_TICKS_PER_CERT_EDGE, MEASURE_TICKS_PER_OVERLAY_UNIT, MEASURE_TICKS_PER_WINDING_VISIT,
+    MEASURE_PACKAGE_TICKS_PER_LAYER, MEASURE_TICKS_PER_CERT_EDGE, MEASURE_TICKS_PER_OVERLAY_UNIT,
+    MEASURE_TICKS_PER_WINDING_VISIT,
 };
 use copperlens_engine::measure::{estimate_layers, run, run_with_limits};
 use copperlens_model::source::FileOverride;
@@ -572,9 +573,8 @@ fn limits_propagate_to_certificate_net() {
 
 /// 包级准入只看已结算余量（PERF3-003，EC-1 = A）：包级上限 1 tick 远小于单层预测，第一层照常出数
 /// （余量 1 > 0），结算后余量截到 0，第二层按包级拒绝——与预测和实际工作量的大小无关。
-#[test]
-fn package_admission_ignores_prediction() {
-    let dir = scratch();
+/// 两个同样的小铜层 l1.gbr / l2.gbr。
+fn two_small_layers(dir: &TempDir) -> [PathBuf; 2] {
     let body = "%ADD10C,0.6*%\nD10*\nX0Y0D03*\nX2000000Y0D03*\n";
     let l1 = write(dir.path(), "l1.gbr", &copper(body));
     let l2 = write(
@@ -582,10 +582,17 @@ fn package_admission_ignores_prediction() {
         "l2.gbr",
         &copper(body).replace("Copper,L1,Top", "Copper,L2,Bot"),
     );
+    [l1, l2]
+}
+
+#[test]
+fn package_admission_ignores_prediction() {
+    let dir = scratch();
     let out = measure_limited(
-        &[l1, l2],
+        &two_small_layers(&dir),
         &Limits {
             package_ticks: 1,
+            package_ticks_per_layer: 0,
             ..Limits::DEFAULT
         },
     );
@@ -614,6 +621,31 @@ fn package_admission_ignores_prediction() {
         found
             .iter()
             .all(|d| affected(d).iter().all(|o| !o.starts_with("layer:l1.gbr/"))),
+        "{out}"
+    );
+}
+
+/// 包级上限按参与测量的铜层数取 max(下限, n × 每层配额)（ISS-20261218-017）：下限为 1 时，每层配额
+/// 让两层都准入。
+#[test]
+fn package_budget_scales_with_copper_layers() {
+    let dir = scratch();
+    let out = measure_limited(
+        &two_small_layers(&dir),
+        &Limits {
+            package_ticks: 1,
+            package_ticks_per_layer: MEASURE_LAYER_TICKS_MAX,
+            ..Limits::DEFAULT
+        },
+    );
+    let layers = out["data"]["layers"].as_array().expect("layers");
+    assert_eq!(layers.len(), 2, "{out}");
+    for l in layers {
+        assert!(!l["copper_area"].is_null(), "{out}");
+        assert!(!l["min_spacing"].is_null(), "{out}");
+    }
+    assert!(
+        diags(&out, "measure_work_budget_exceeded").is_empty(),
         "{out}"
     );
 }
@@ -720,6 +752,7 @@ fn limits_1_100() -> Limits {
         layer_ticks: MEASURE_LAYER_TICKS_MAX / 100,
         layer_bytes: MEASURE_LAYER_BYTES_MAX / 100,
         package_ticks: MEASURE_PACKAGE_TICKS_MAX / 100,
+        package_ticks_per_layer: MEASURE_PACKAGE_TICKS_PER_LAYER / 100,
         cert_work_max: CERT_WORK_MAX / 100,
     }
 }
@@ -898,6 +931,12 @@ fn constants_within_registered_ranges() {
             MEASURE_PACKAGE_TICKS_MAX,
             45_000_000_000,
             90_000_000_000,
+        ),
+        (
+            "MEASURE_PACKAGE_TICKS_PER_LAYER",
+            MEASURE_PACKAGE_TICKS_PER_LAYER,
+            10_000_000_000,
+            MEASURE_LAYER_TICKS_MAX,
         ),
         ("CERT_WORK_MAX", CERT_WORK_MAX, 200_000_000, 2_400_000_000),
     ] {

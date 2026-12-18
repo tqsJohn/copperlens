@@ -320,15 +320,17 @@ struct Tally {
     excluded: Excluded,
     /// 展开权重（单位：expand::shape_weight，上限 PACKAGE_WEIGHT_MAX，SEC-006）。
     expand_weight: WorkMeter,
-    /// 合成 + 面积证书按实际结算的工作量（单位：tick，参考机预测 ns；上限 limits.package_ticks）。
+    /// 合成 + 面积证书按实际结算的工作量（单位：tick，参考机预测 ns；上限
+    /// limits.package_ticks_for(铜层数)）。
     work_ticks: WorkMeter,
     limits: Limits,
 }
 
 impl Tally {
-    fn new(limits: &Limits) -> Tally {
+    /// `layers`：本命令参与测量的铜层数（[`selected_layers`] 的个数）。
+    fn new(limits: &Limits, layers: usize) -> Tally {
         let expand_weight = WorkMeter::new(PACKAGE_WEIGHT_MAX);
-        let work_ticks = WorkMeter::new(limits.package_ticks);
+        let work_ticks = WorkMeter::new(limits.package_ticks_for(layers));
         Tally {
             produced: Vec::new(),
             excluded: Excluded::default(),
@@ -354,8 +356,9 @@ pub fn run_with_limits(req: &MeasureRequest, limits: &budget::Limits) -> Measure
         mut diagnostics,
     } = load_board(&req.inputs, &req.overrides)?;
     let wants = Wants::new(&req.only);
-    let mut tally = Tally::new(limits);
-    let (layers, expanded) = measure_layers(&board, req, wants, &diagnostics, &mut tally);
+    let selected = selected_layers(&board, req);
+    let mut tally = Tally::new(limits, selected.len());
+    let (layers, expanded) = measure_layers(selected, req, wants, &diagnostics, &mut tally);
     debug_assert!(wants.annular || retained_geometry_layers(&expanded) == 0);
     let Tally {
         mut produced,
@@ -446,13 +449,12 @@ fn selected_layers<'b>(
 /// 逐个测量所选铜层（[`selected_layers`]）；只在请求了 annular_ring 时保留各层的几何（否则该层的
 /// 图元在测完后立即释放，SEC-006）。
 fn measure_layers<'b>(
-    board: &'b BoardModel,
+    selected: Vec<(&'b BoardLayer, LayerRole)>,
     req: &MeasureRequest,
     wants: Wants,
     upstream: &[Diagnostic],
     tally: &mut Tally,
 ) -> (Vec<LayerMeasure>, Vec<(&'b str, Geometry<'b>)>) {
-    let selected = selected_layers(board, req);
     let mut layers = Vec::with_capacity(selected.len());
     let mut expanded = Vec::with_capacity(selected.len());
     for (layer, role) in selected {
@@ -771,7 +773,8 @@ mod tests {
 
     use super::budget::Limits;
     use super::{
-        measure_layers, retained_geometry_layers, MeasureValue, NotApplicable, Tally, Wants,
+        measure_layers, retained_geometry_layers, selected_layers, MeasureValue, NotApplicable,
+        Tally, Wants,
     };
     use crate::load::load_board;
 
@@ -809,10 +812,11 @@ mod tests {
             layer: Vec::new(),
         };
         let loaded = load_board(&req.inputs, &req.overrides).expect("loads");
-        let mut tally = Tally::new(&Limits::UNBOUNDED);
+        let selected = selected_layers(&loaded.board, &req);
+        let mut tally = Tally::new(&Limits::UNBOUNDED, selected.len());
         let wants = Wants::new(&req.only);
         let (layers, expanded) =
-            measure_layers(&loaded.board, &req, wants, &loaded.diagnostics, &mut tally);
+            measure_layers(selected, &req, wants, &loaded.diagnostics, &mut tally);
         assert_eq!(layers.len(), 2);
         retained_geometry_layers(&expanded)
     }
