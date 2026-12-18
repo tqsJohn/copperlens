@@ -243,7 +243,7 @@ pub enum ArcSpan<'a> {
 pub struct ArcVertices {
     /// 按扫掠顺序的顶点；`ArcSpan::Arc` 时首尾为 from / to。
     pub vertices: Vec<ScaledPoint>,
-    /// 顶点链与半径 r_scaled 的圆之间的径向间隙上界：内接为 r_scaled 减去圆心到各边所在直线距离
+    /// 顶点链与半径 r_scaled 的圆之间的径向间隙上界：内接为 r_scaled 减去圆心到各边（线段）距离
     /// 的下界（含顶点取整），外切为顶点最大半径的上界减去 r_scaled。
     pub sagitta_upper: u128,
     /// 条带长度上界：扫角上界 × 半径（内接取 r_scaled，外切取顶点最大半径），π 取 355/113。
@@ -266,8 +266,8 @@ impl ArcVertices {
 
 /// 内接（凸）离散：N 由 [`flatten_order`] 决定，网格方向上的顶点 = center + 朝圆心截断的
 /// r_scaled·dir / 2^62，再用 i128 精确校验 |v − c|² ≤ r_scaled²（CORDIC 方向向量的模可能略大于 1，
-/// 超出时把偏移按 r_scaled / ⌈|v − c|⌉ 收缩并再次朝圆心截断）。整个顶点链（含两端点）中各边所在
-/// 直线到圆心的距离下界决定 sagitta_upper。坐标溢出 i64 时返回 None。
+/// 超出时把偏移按 r_scaled / ⌈|v − c|⌉ 收缩并再次朝圆心截断）。整个顶点链（含两端点）中各边（线段）
+/// 到圆心的距离下界决定 sagitta_upper。坐标溢出 i64 时返回 None。
 pub fn convex_arc_vertices(
     center: ScaledPoint,
     r_scaled: i64,
@@ -287,12 +287,9 @@ pub fn convex_arc_vertices(
     if let ArcSpan::Arc { to, .. } = span {
         vertices.push(to);
     }
-    let (closed, ccw) = match span {
-        ArcSpan::FullCircle => (true, true),
-        ArcSpan::Arc { arc, .. } => (false, arc.dir == ArcDir::Ccw),
-    };
+    let closed = matches!(span, ArcSpan::FullCircle);
     let radius = r.unsigned_abs().into();
-    let d_min = min_line_distance(center, &vertices, closed, ccw);
+    let d_min = min_segment_distance(center, &vertices, closed);
     Some(ArcVertices {
         sagitta_upper: u128::saturating_sub(radius, d_min),
         arc_len_upper: arc_len(sweep_steps(&span, steps.len(), order.n), order.n, radius)?,
@@ -512,14 +509,9 @@ fn floor_div_sqrt(a: u128, l2: u128) -> u128 {
     lo
 }
 
-/// 顶点链各边所在直线到圆心距离的下界（精确取 floor）。零长度边跳过；有边的走向与 ccw 不符
-/// （圆心不在其内侧）、运算溢出或没有非零边时返回 0。
-fn min_line_distance(
-    center: ScaledPoint,
-    vertices: &[ScaledPoint],
-    closed: bool,
-    ccw: bool,
-) -> u128 {
+/// 顶点链各边（线段）到圆心距离的下界（精确取 floor）：垂足落在线段外时取较近端点的距离。
+/// 零长度边跳过；运算溢出或没有非零边时返回 0。
+fn min_segment_distance(center: ScaledPoint, vertices: &[ScaledPoint], closed: bool) -> u128 {
     let n = vertices.len();
     let edges = if closed { n } else { n.saturating_sub(1) };
     let mut best: Option<u128> = None;
@@ -530,27 +522,32 @@ fn min_line_distance(
         ) else {
             return 0;
         };
-        let Some(l2) =
-            q.0.checked_sub(p.0)
-                .zip(q.1.checked_sub(p.1))
-                .and_then(norm2)
-        else {
+        let Some(d) = q.0.checked_sub(p.0).zip(q.1.checked_sub(p.1)) else {
+            return 0;
+        };
+        let Some(l2) = norm2(d) else {
             return 0;
         };
         if l2 == 0 {
             continue;
         }
-        let Some(cross) = cross(p, q) else {
+        let Some(dist) = segment_distance(p, q, d, l2) else {
             return 0;
         };
-        let cross = if ccw { cross } else { -cross };
-        if cross <= 0 {
-            return 0;
-        }
-        let d = floor_div_sqrt(cross.unsigned_abs(), l2);
-        best = Some(best.map_or(d, |b| b.min(d)));
+        best = Some(best.map_or(dist, |b| b.min(dist)));
     }
     best.unwrap_or(0)
+}
+
+/// 非零线段 pq（相对圆心，d = q − p，l2 = |d|²）到圆心距离的 floor；溢出时返回 None。
+fn segment_distance(p: (i128, i128), q: (i128, i128), d: (i128, i128), l2: u128) -> Option<u128> {
+    if dot(p, d)? >= 0 {
+        return Some(norm2(p)?.isqrt());
+    }
+    if dot(q, d)? <= 0 {
+        return Some(norm2(q)?.isqrt());
+    }
+    Some(floor_div_sqrt(cross(p, q)?.unsigned_abs(), l2))
 }
 
 /// p × q。
@@ -610,4 +607,184 @@ fn segment_outside(p: (i128, i128), q: (i128, i128), r: u128) -> bool {
         return false;
     };
     mul_wide(c.unsigned_abs(), c.unsigned_abs()) >= mul_wide(r2, l2)
+}
+
+#[cfg(test)]
+mod tests {
+    use copperlens_model::graphics::{Arc, ArcDir};
+    use copperlens_model::nm::{Nm, Point};
+    use copperlens_model::num::{div_ceil, div_round_half_even};
+
+    use super::{
+        convex_arc_vertices, cross, inscribed_offset, norm2, ArcSpan, ScaledPoint, ONE_Q62,
+        SAGITTA_FACTOR_Q62,
+    };
+    use crate::trig::cos_sin_deg;
+
+    const ORIGIN: ScaledPoint = ScaledPoint { x: 0, y: 0 };
+
+    fn sp(x: i64, y: i64) -> ScaledPoint {
+        ScaledPoint { x, y }
+    }
+
+    /// 圆心在原点的圆弧。只用来确定扫过的方向，方向与缩放无关，所以直接用缩放坐标的数值。
+    fn arc(from: ScaledPoint, to: ScaledPoint, dir: ArcDir) -> Arc {
+        let pt = |p: ScaledPoint| Point {
+            x: Nm(p.x),
+            y: Nm(p.y),
+        };
+        Arc {
+            start: pt(from),
+            end: pt(to),
+            center: pt(ORIGIN),
+            dir,
+            full_circle: false,
+        }
+    }
+
+    fn arc_sagitta(r: i64, from: ScaledPoint, to: ScaledPoint, dir: ArcDir) -> u128 {
+        let a = arc(from, to, dir);
+        let span = ArcSpan::Arc { arc: &a, from, to };
+        convex_arc_vertices(ORIGIN, r, span)
+            .expect("in range")
+            .sagitta_upper
+    }
+
+    /// 半径 r 的圆上 num/den 度处的点（四舍五入到整数）。
+    fn on_circle(r: i64, num: i128, den: i128) -> ScaledPoint {
+        let (c, s) = cos_sin_deg(num, den).expect("small angle");
+        let f = |v: i128| {
+            let q = div_round_half_even(i128::from(r) * v, ONE_Q62).expect("den > 0");
+            i64::try_from(q).expect("fits i64")
+        };
+        sp(f(c), f(s))
+    }
+
+    /// ⌈r·(1 − cos(π/N))⌉：与网格方向精确对齐的内接链的理论弦高。
+    fn grid_sagitta(r: i64, n: u32) -> u128 {
+        let k = n.trailing_zeros() as usize;
+        let s = div_ceil(i128::from(r) * SAGITTA_FACTOR_Q62[k], ONE_Q62).expect("den > 0");
+        u128::try_from(s).expect("non-negative")
+    }
+
+    #[test]
+    fn segment_distance_ignores_radial_micro_edge() {
+        let r = 1_000_000 * super::SCALE_S;
+        let n = super::flatten_order(r).n;
+        let bound = grid_sagitta(r, n) + 4;
+        let from = sp(r, 0);
+        // 45°（1024 网格下标 128）上的内接顶点；终点恰好落在它上面时链中没有微小边
+        let (gx, gy) = inscribed_offset(r, 128).expect("in range");
+        let aligned = arc_sagitta(r, from, sp(gx, gy), ArcDir::Ccw);
+        assert!(aligned <= bound, "aligned {aligned} > {bound}");
+        // 终点与网格方向相差 1 个缩放单位：径向、切向与 KiCad 的四舍五入端点
+        for to in [sp(gx + 1, gy + 1), sp(gx, gy + 1), on_circle(r, 45, 1)] {
+            for (a, b, dir) in [(from, to, ArcDir::Ccw), (to, from, ArcDir::Cw)] {
+                let sag = arc_sagitta(r, a, b, dir);
+                assert!(sag <= bound, "to {to:?} {dir:?}: {sag} > {bound}");
+                assert!(
+                    sag.abs_diff(aligned) <= 4,
+                    "to {to:?} {dir:?}: {sag} vs {aligned}"
+                );
+            }
+        }
+    }
+
+    /// 射线 u（Q62 方向）与线段 pq（相对圆心）的交点到圆心的距离（向下取整）；不相交时为 None。
+    fn ray_hit(u: (i128, i128), p: (i128, i128), q: (i128, i128)) -> Option<i128> {
+        let d = (q.0 - p.0, q.1 - p.1);
+        // u·t = p + λ·d：t = (p × d) / (u × d)，λ = (p × u) / (u × d)
+        let den = cross(u, d)?;
+        let (mut lam, mut t) = (cross(p, u)?, cross(p, d)?);
+        if den == 0 {
+            return None;
+        }
+        let den = if den < 0 {
+            lam = -lam;
+            t = -t;
+            -den
+        } else {
+            den
+        };
+        if lam < 0 || lam > den || t < 0 {
+            return None;
+        }
+        // |u| = 2^62（CORDIC 单位向量的模误差远小于 1 个缩放单位）
+        Some(t.checked_mul(ONE_Q62)? / den)
+    }
+
+    #[test]
+    fn sagitta_bounds_true_radius_along_rays() {
+        let radii = [
+            50_000, 99_999, 1_000_000, 1_000_001, 3_333_333, 5_000_000, 10_000_000, 50_000_000,
+        ];
+        let spans = [
+            (0, 45),
+            (0, 90),
+            (45, 135),
+            (10, 55),
+            (30, 300),
+            (350, 20),
+            (100, 101),
+            (225, 315),
+        ];
+        let mut rays = 0u32;
+        for r in radii {
+            let r = r * super::SCALE_S;
+            for (a0, a1) in spans {
+                for dir in [ArcDir::Ccw, ArcDir::Cw] {
+                    let (from, to) = (on_circle(r, a0, 1), on_circle(r, a1, 1));
+                    let rel = |p: ScaledPoint| (i128::from(p.x), i128::from(p.y));
+                    let r2 = norm2(rel(from)).min(norm2(rel(to))).expect("small");
+                    let r_lo = i64::try_from(r2.isqrt()).expect("fits");
+                    let a = arc(from, to, dir);
+                    let span = ArcSpan::Arc { arc: &a, from, to };
+                    let v = convex_arc_vertices(ORIGIN, r_lo, span).expect("in range");
+                    let sag = i128::try_from(v.sagitta_upper).expect("fits");
+                    for k in 0..1024i128 {
+                        // 网格方向之间的中点方向
+                        let u = cos_sin_deg((2 * k + 1) * 180, 1024).expect("small angle");
+                        let rho = v
+                            .vertices
+                            .windows(2)
+                            .filter_map(|w| ray_hit(u, rel(w[0]), rel(w[1])))
+                            .min();
+                        let Some(rho) = rho else {
+                            continue;
+                        };
+                        rays += 1;
+                        assert!(
+                            i128::from(r_lo) - rho <= sag + 1,
+                            "r {r_lo} span {a0}..{a1} {dir:?} ray {k}: ρ {rho}, sagitta {sag}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(rays > 10_000, "{rays} rays hit");
+    }
+
+    #[test]
+    fn full_circle_sagitta_unchanged() {
+        // 改动前（min_line_distance）的值
+        const EXPECTED: [(i64, u128, u128, u128); 6] = [
+            (50_000, 61, 61, 61),
+            (125_000, 39, 39, 39),
+            (1_000_000, 77, 77, 77),
+            (1_234_567, 95, 95, 95),
+            (10_000_000, 49, 49, 49),
+            (22_000_000, 105, 105, 105),
+        ];
+        let mut got = Vec::new();
+        for (r, ..) in EXPECTED {
+            let full = convex_arc_vertices(ORIGIN, r, ArcSpan::FullCircle)
+                .expect("in range")
+                .sagitta_upper;
+            // 与网格对齐的 90° 弧（0° → 90°）
+            let ccw = arc_sagitta(r, sp(r, 0), sp(0, r), ArcDir::Ccw);
+            let cw = arc_sagitta(r, sp(0, r), sp(r, 0), ArcDir::Cw);
+            got.push((r, full, ccw, cw));
+        }
+        assert_eq!(got, EXPECTED);
+    }
 }

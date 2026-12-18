@@ -8,8 +8,9 @@
 //!   填充多边形（region 的圆弧同样内接离散，涉及它们的对 method = "polygon_e6"）。近似核心与真实核心
 //!   在同一方向上的径向差 ≤ e（离散偏差，圆、胶囊与多边形为 0），所以真实间隙 ∈
 //!   [近似 − e_a − e_b, 近似 + e_a + e_b]，近似间隙 = max(0, 核心距离 − 两侧半径)，bound_kind = proven。
-//!   岛用两套 union-find（按基元）夹逼真实分岛：certain 只合并确定相接 / 重叠的对（两侧精确边——
-//!   region 的 Line 边与 Polygon 的边——闭线段相交，间隙上界 ≤ 0，或核心相交且有顶点深入对方足够深）；
+//!   岛用两套 union-find（按基元）夹逼真实分岛：certain 只合并确定相接 / 重叠的对（精确锚点——圆心、
+//!   直线与圆弧 stroke 的端点——相距不超过两侧半径之和，两侧精确边——region 的 Line 边与 Polygon 的
+//!   边——闭线段相交，间隙上界 ≤ 0，或核心相交且有顶点深入对方足够深）；
 //!   possible 另外合并间隙下界为 0 的对。候选只取 certain 中不同岛的对（下界）；其中 possible 同岛的对
 //!   上界取 UNBOUNDED2，不参与上界，所以区间包含真实最小值。全部候选都是这种对时为 Blocked
 //!   （measure_spacing_contact_undecided）；
@@ -621,6 +622,9 @@ struct Prim {
     analytic: bool,
     /// 同时包含近似与真实形状的包围盒。
     bbox: BBox,
+    /// 真实核心上的精确点（Gerber 坐标本身）：圆的圆心、直线的两端、圆弧 stroke 的起止点；
+    /// 多边形与 region 没有。
+    anchors: Vec<P>,
 }
 
 enum Core {
@@ -710,17 +714,21 @@ fn shape_prims(
     out: &mut Vec<Prim>,
 ) -> Result<(), Overflow> {
     let point = |p: Point| ovf(scaled(p).and_then(|p| shift(p, at)));
+    let mut anchors = Vec::new();
     let (core, diameter, dev, analytic) = match shape {
         Shape::Circle { center, diameter } if diameter.0 > 0 => {
             let c = point(*center)?;
+            anchors.push(c);
             (Core::Segs(vec![(c, c)]), ovf(scale(diameter.0))?, 0, true)
         }
         Shape::Stroke { from, to, width } if width.0 > 0 => {
-            let segs = vec![(point(*from)?, point(*to)?)];
-            (Core::Segs(segs), ovf(scale(width.0))?, 0, true)
+            let (f, t) = (point(*from)?, point(*to)?);
+            anchors.extend([f, t]);
+            (Core::Segs(vec![(f, t)]), ovf(scale(width.0))?, 0, true)
         }
         Shape::ArcStroke { arc, width } if width.0 > 0 => {
             let (chain, dev) = ovf(arc_chain(arc, at))?;
+            anchors.extend([point(arc.start)?, point(arc.end)?]);
             let segs = chain.windows(2).map(|w| (w[0], w[1])).collect();
             (Core::Segs(segs), ovf(scale(width.0))?, dev, false)
         }
@@ -777,6 +785,7 @@ fn shape_prims(
         dev,
         analytic,
         bbox: inflate(core_box, grow),
+        anchors,
     });
     Ok(())
 }
@@ -1040,6 +1049,11 @@ fn pair_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Overflo
                 return Ok(Spacing::BudgetExceeded);
             }
             let b = &prims[j];
+            if anchors_touch(a, b)? {
+                islands.union(i, j);
+                possible.union(i, j);
+                continue;
+            }
             let (reach, need2) = pair_terms(a, b)?;
             if let Some(cd) = core_distance(&a.core, &b.core, reach, need2)? {
                 if certain_contact(&cd, need2)? {
@@ -1126,6 +1140,36 @@ fn pair_terms(a: &Prim, b: &Prim) -> Result<(i64, i128), Overflow> {
         .and_then(|r| r.checked_add(b.dev)))?;
     let e2 = 2 * (i128::from(a.dev) + i128::from(b.dev));
     Ok((reach, e2 - i128::from(a.diameter) - i128::from(b.diameter)))
+}
+
+/// 精确锚点证明真实形状相接或重叠（与近似核心的偏差无关）：两侧各有一个锚点相距
+/// ≤ (d_a + d_b) / 2，或一侧的锚点到另一侧精确核心（圆 / 胶囊）的距离 ≤ (d_a + d_b) / 2。
+/// 锚点在真实核心上，以它为圆心、半径为半线宽的圆盘属于真实形状。
+fn anchors_touch(a: &Prim, b: &Prim) -> Result<bool, Overflow> {
+    let reach = i128::from(a.diameter) + i128::from(b.diameter);
+    let reach2 = ovf(reach.checked_mul(reach))?;
+    for &u in &a.anchors {
+        for &v in &b.anchors {
+            let d2 = ovf(norm2(rel(u, v)).and_then(|d| i128::try_from(d).ok()))?;
+            if ovf(d2.checked_mul(4))? <= reach2 {
+                return Ok(true);
+            }
+        }
+    }
+    for (x, y) in [(a, b), (b, a)] {
+        if !y.analytic {
+            continue;
+        }
+        for &u in &x.anchors {
+            for &(s0, s1) in y.core.segments() {
+                let d = ovf(point_seg_dist(u, s0, s1, 2))?;
+                if ovf(i128::try_from(d.ceil).ok())? <= reach {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// 真实形状确定相接或重叠：间隙上界 ≤ 0（核心 2 倍距离 + need2 ≤ 0），或核心相交且有顶点深入。
@@ -1480,9 +1524,9 @@ mod tests {
     use copperlens_model::nm::{Nm, Point};
 
     use super::{
-        arc_chain, closest_pair, core_distance, edge_distance, exact_contact, ovf, pair_path,
-        poly_poly, project, search_limit, seg_box, Core, CoreDist, Overflow, Poly, Seg, Spacing,
-        SpacingInput, P,
+        anchors_touch, arc_chain, closest_pair, core_distance, edge_distance, exact_contact, ovf,
+        pair_path, poly_poly, project, search_limit, seg_box, shape_prims, Core, CoreDist,
+        Overflow, Poly, Prim, Seg, Spacing, SpacingInput, P,
     };
 
     type Contours = Vec<Vec<P>>;
@@ -1804,6 +1848,62 @@ mod tests {
             }
             _ => panic!("expected a spacing"),
         }
+    }
+
+    fn prim(shape: &Shape) -> Prim {
+        let mut out = Vec::new();
+        assert!(shape_prims(0, shape, p(0, 0), false, &mut out).is_ok());
+        assert_eq!(out.len(), 1);
+        out.remove(0)
+    }
+
+    #[test]
+    fn anchors_touch_joined_line_and_arc() {
+        let pt = |x: i64, y: i64| Point { x: Nm(x), y: Nm(y) };
+        let w = Nm(250_000);
+        // 直线终点 = 圆弧起点 x0；圆弧（r = 1 mm，45° 逆时针）从 x0 处沿 +x 方向离开
+        let line = |x1: i64| Shape::Stroke {
+            from: pt(-5_000_000, 0),
+            to: pt(x1, 0),
+            width: w,
+        };
+        let arc = |x0: i64| Shape::ArcStroke {
+            arc: Arc {
+                start: pt(x0, 0),
+                end: pt(x0 + 707_107, 292_893),
+                center: pt(x0, 1_000_000),
+                dir: ArcDir::Ccw,
+                full_circle: false,
+            },
+            width: w,
+        };
+        let touch = |a: &Shape, b: &Shape| {
+            let (pa, pb) = (prim(a), prim(b));
+            let ab = anchors_touch(&pa, &pb).ok().expect("no overflow");
+            let ba = anchors_touch(&pb, &pa).ok().expect("no overflow");
+            assert_eq!(ab, ba);
+            ab
+        };
+        // 首尾相接
+        assert!(touch(&line(0), &arc(0)));
+        // 锚点相距 (d_a + d_b) / 2：两个端帽恰好相切
+        assert!(touch(&line(0), &arc(250_000)));
+        // 2·距离 = d_a + d_b + 2：间隙 1 nm
+        assert!(!touch(&line(0), &arc(250_001)));
+        // 圆弧起点落在直线（精确核心）中段的半宽内
+        assert!(touch(&line(1_000_000), &arc(0)));
+        // 两段圆弧首尾相接（只有锚点对锚点）
+        let tail = Shape::ArcStroke {
+            arc: Arc {
+                start: pt(707_107, 292_893),
+                end: pt(1_000_000, 1_000_000),
+                center: pt(0, 1_000_000),
+                dir: ArcDir::Ccw,
+                full_circle: false,
+            },
+            width: w,
+        };
+        assert!(touch(&arc(0), &tail));
     }
 
     #[test]
