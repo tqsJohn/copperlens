@@ -21,6 +21,7 @@ defaults:
 jobs:
   fmt-clippy:
     name: fmt-clippy
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +33,7 @@ jobs:
 
   test:
     name: test
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +49,7 @@ jobs:
   # AC2：三平台 measure / inspect golden，每例 3 次运行逐字节一致并与已提交的 expected 相同
   golden-core:
     name: golden-core
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +65,7 @@ jobs:
   # render：ubuntu-latest 严格比较 expected；macOS / Windows 只断言 3 次运行一致并输出 GOLDEN-XPLAT 行
   golden-render:
     name: golden-render
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +83,7 @@ jobs:
 
   msrv:
     name: msrv
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,6 +93,7 @@ jobs:
 
   gates:
     name: gates
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -128,6 +134,7 @@ jobs:
 
   clippy-ban-probe:
     name: clippy-ban-probe
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -152,6 +159,7 @@ jobs:
 
   mcp-smoke:
     name: mcp-smoke
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -164,6 +172,7 @@ jobs:
   # GAP-1（决策 2）：证书端到端延迟守护，参考机 ubuntu-latest，不做降级与并行
   perf-c4:
     name: perf-c4
+    timeout-minutes: 40
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -173,3 +182,6 @@ jobs:
           bash scripts/ci/gen-c4-scale.sh > "$RUNNER_TEMP/c4-scale.gbr"
           echo "af1b2928a6541a8e1f4b056bc8b86e62896f4fb75adab673e4e5a7b197380314  $RUNNER_TEMP/c4-scale.gbr" | sha256sum -c -
       - run: bash scripts/ci/perf-c4.sh target/release/copperlens "$RUNNER_TEMP/c4-scale.gbr" 5000
+      # SEC2-R1 / SEC2-007：measure 对抗守护（预检阻断、时间与峰值 RSS 上限）
+      - run: test -x /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)
+      - run: bash scripts/ci/measure-adversarial.sh target/release/copperlens

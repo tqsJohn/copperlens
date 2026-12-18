@@ -6,12 +6,14 @@
 //!   因此输入应传绝对路径；
 //! - [`run_cli`] 原样传入 argv（需要 JSON 时由调用方带 `--json`），返回 stdout 与退出码；
 //! - [`run_mcp_tool`] 在一个会话中依次发送 initialize（2025-06-18）→ notifications/initialized →
-//!   tools/call（按换行分帧），返回 content[0].text 与 isError。
+//!   tools/call（按换行分帧），返回 content[0].text 与 isError；
+//! - 子进程都经 [`wait_with_deadline`] 等待（BP2-007）：超时即 kill 并 panic，DoS 回归不会挂住测试。
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -32,9 +34,13 @@ fn hermetic(cmd: &mut Command, cwd: &Path) {
 pub fn run_cli(args: &[&str]) -> (String, i32) {
     let cwd = tempfile::tempdir().expect("create temp dir");
     let mut cmd = Command::new(BIN);
-    cmd.args(args).stdin(Stdio::null());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     hermetic(&mut cmd, cwd.path());
-    let output = cmd.output().expect("spawn copperlens");
+    let child = cmd.spawn().expect("spawn copperlens");
+    let output = wait_with_deadline(child, Duration::from_secs(120), "copperlens cli");
     let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     let code = output.status.code().expect("copperlens exits with a code");
     (stdout, code)
@@ -73,7 +79,7 @@ pub fn run_mcp_tool(tool: &str, arguments: Value) -> (String, bool) {
     let mut child = cmd.spawn().expect("spawn copperlens mcp");
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let output = child.wait_with_output().expect("wait for copperlens mcp");
+    let output = wait_with_deadline(child, Duration::from_secs(120), "copperlens mcp");
     writer.join().expect("stdin writer").expect("write stdin");
     assert_eq!(output.status.code(), Some(0), "copperlens mcp exit code");
 
@@ -100,4 +106,36 @@ pub fn run_mcp_tool(tool: &str, arguments: Value) -> (String, bool) {
         .as_bool()
         .unwrap_or_else(|| panic!("tools/call result has isError: {stdout}"));
     (text, is_error)
+}
+
+/// 等待子进程退出并收集 stdout / stderr（各由一个线程读到 Vec）；超过 limit 时 kill、回收后 panic。
+pub fn wait_with_deadline(mut child: Child, limit: Duration, what: &str) -> Output {
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut buf).expect("read child pipe");
+            }
+            buf
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("kill child");
+            child.wait().expect("reap child");
+            panic!("{what} did not exit within {limit:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    Output {
+        status,
+        stdout: stdout.join().expect("stdout reader"),
+        stderr: stderr.join().expect("stderr reader"),
+    }
 }
