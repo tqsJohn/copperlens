@@ -1,24 +1,6 @@
 # S-D spike：2^20 放大参照下的面积误差界 |ΔA| ≤ ΣL_e·D_e、拓扑变化阈值与事后证书（G13）
 
-TASK-002。判定规则原文取自 findings.json#spike_scope.S-D.decision_rules（逐字见“判定”段）。全部数据在本地生成：S-D 只做整数运算，不计时，结果与机器无关（同一命令两次运行写出的 5 个结果文件逐字节相同）。原始数据和 `## measure 工作量计量（plan 登记）
-
-1. **来源。** 本节由 S1 第三轮 gap-fix 计划（run-plan-gaps-3）的 TASK-007 / TASK-009 登记，不是 sd-decide 的输出。证书两项权重与 CERT_WORK_MAX 由用户在 RT-B1 (a′) 续跑时裁定，按 spike 消费规则登记到 ## Decision 段（`crates/copperlens-engine/src/measure/config.rs` 中有对应的 `// spike:` 记录行，由 `tests/measure_spike_constants.rs` 校验）；其余常量为计划决策值，只在本节登记。原始数据在 execute Run 的 evidence（t007-r2、t009）。
-2. **单位。** tick = 参考机（本机 release，lto = fat，热点包 opt-level 3）上的预测 ns；overlay 单位 = E + F + 2X（输入边、i_overlay 扫描分段、合成交点）；证书 = CE·(E + X_cert) + WV·(W_self + W_cross)；证书闸门计数 = winding_visits + leaf_checks + seg_hits（CertStats::work）。
-3. **证书两项权重（TASK-007，用户裁定 800 / 26）。** 按模型计价口径 cert_ns = CE·(E + X_cert) + WV·work 拟合 6 个语料（`scripts/perf/gen-measure-cost.sh`，证书耗时为空闲机 3 次中位数）：
-
-   | 语料 | E + X_cert | work | 证书 ms（实测） | 800 / 26 预测 ms | 残差 |
-   |---|---|---|---|---|---|
-   | zig 12000 3000 | 2,015,520 | 130,870,680 | 5171 | 5015 | −3% |
-   | zig 24000 3000 | 3,647,040 | 249,213,360 | 8904 | 9397 | +6% |
-   | zig 50000 3000 | 7,182,000 | 505,622,500 | 15909 | 18892 | +19% |
-   | stripes 10000 | 660,000 | 138,640,000 | 3888 | 4133 | +6% |
-   | stripes 20000 | 1,320,000 | 277,280,000 | 9227 | 8265 | −10% |
-   | stripes 60000 | 3,960,000 | 831,840,000 | 32876 | 24796 | −25% |
-
-   无约束最小二乘得 CE ≈ −611、WV ≈ 41.5（CE 为负，不可用）；在 CE ∈ [800, 4000]、WV ∈ [5, 35] 内按相对误差约束拟合得 CE = 800、WV = 26。早先按计划口径（V = 输出顶点）拟合的 3218 / 23 被套到 4–5 倍大的 E + X_cert 上，使真实语料 z50k 在预检被阻断，已弃用。
-4. **CERT_WORK_MAX（TASK-007 步骤 2 (h)，path=b）。** `CERT_FEASIBILITY a4_work=831840000 real_max_work=505622500 ratio=1.65 conv_cap=1442307692 verdict=ok lo=1011245000 hi=1442307692 pick=1200000000 cert_work_max=1200000000 in_range=1`。RT-B1 按 (a′)：stripes 类对抗输入由标定后的合成预检单独阻断，证书闸门只作安全网，超限时 copper_area 为 Blocked，不降级为 empirical。
-
-## Decision` 段可以用下面两条命令复算：
+TASK-002。判定规则原文取自 findings.json#spike_scope.S-D.decision_rules（逐字见“判定”段）。全部数据在本地生成：S-D 只做整数运算，不计时，结果与机器无关（同一命令两次运行写出的 5 个结果文件逐字节相同）。原始数据和 `## Decision` 段可以用下面两条命令复算：
 
 ```
 cargo run --release --manifest-path spikes/Cargo.toml -p spike-harness --features instrument -- sd --out spikes/results/S-D
@@ -368,6 +350,78 @@ T_max = 1.000000 单位；max ⌈w/D_e⌉ = 1；UNCERTAIN_D_FACTOR = max(2, …)
    - 与外包框边长无关、只看坐标绝对值的运算：region 的 `area2` 是绝对坐标的 i128 checked 叉积和；判断 region 填充规则的 `fill_area2` 经 `CheckedEngineInput`，坐标绝对值受 S-C 的 PRECHECK_BOUND = 2^62 − 1 约束。这两条布尔路径同样适用，不由本值限制。
    - 结论：实际最紧的约束是坐标差（与搜索半径）< 2^62 量级，2^29 距它还有 2^33 倍余量。所有运算都是 checked，即使超出也只会得到阻断的 arithmetic_overflow 诊断，不会静默给出错误结果。所以 2^29 是保守的产品范围取值，不是溢出界。它的实际作用是把半径加倍限制在约 13–14 轮（2^16 → 2^29）以内，并让解析路径只处理单板尺度的层。
    - 覆盖范围：536.9 mm 覆盖常见单板外形；但长边 609.6 mm 的 18 × 24 英寸生产拼板超过它，这类层的线距改走布尔路径（bound_kind = empirical），属于设计内的降级，不是错误。
+
+## measure 工作量计量（plan 登记）
+
+1. **来源。** 本节由 S1 第三轮 gap-fix 计划（run-plan-gaps-3）的 TASK-007 / TASK-009 登记，不是 sd-decide 的输出。证书两项权重与 CERT_WORK_MAX 由用户在 RT-B1 (a′) 续跑时裁定，按 spike 消费规则登记到 ## Decision 段（`crates/copperlens-engine/src/measure/config.rs` 中有对应的 `// spike:` 记录行，由 `tests/measure_spike_constants.rs` 校验）；其余常量为计划决策值，只在本节登记。原始数据在 execute Run 的 evidence（t007-r2、t007-r3、t009）。
+2. **单位。** tick = 参考机（本机 release，lto = fat，热点包 opt-level 3）上的预测 ns；overlay 单位 = E + F + 2X（输入边、i_overlay 扫描分段、合成交点）；证书 = CE·(E + X_cert) + WV·(W_self + W_cross)；证书闸门计数 = winding_visits + leaf_checks + seg_hits（CertStats::work）。
+3. **证书两项权重（TASK-007，用户裁定 800 / 26）。** 按模型计价口径 cert_ns = CE·(E + X_cert) + WV·work 拟合 6 个语料（`scripts/perf/gen-measure-cost.sh`，证书耗时为空闲机 3 次中位数）：
+
+   | 语料 | E + X_cert | work | 证书 ms（实测） | 800 / 26 预测 ms | 残差 |
+   |---|---|---|---|---|---|
+   | zig 12000 3000 | 2,015,520 | 130,870,680 | 5171 | 5015 | −3% |
+   | zig 24000 3000 | 3,647,040 | 249,213,360 | 8904 | 9397 | +6% |
+   | zig 50000 3000 | 7,182,000 | 505,622,500 | 15909 | 18892 | +19% |
+   | stripes 10000 | 660,000 | 138,640,000 | 3888 | 4133 | +6% |
+   | stripes 20000 | 1,320,000 | 277,280,000 | 9227 | 8265 | −10% |
+   | stripes 60000 | 3,960,000 | 831,840,000 | 32876 | 24796 | −25% |
+
+   无约束最小二乘得 CE ≈ −611、WV ≈ 41.5（CE 为负，不可用）；在 CE ∈ [800, 4000]、WV ∈ [5, 35] 内按相对误差约束拟合得 CE = 800、WV = 26。早先按计划口径（V = 输出顶点）拟合的 3218 / 23 被套到 4–5 倍大的 E + X_cert 上，使真实语料 z50k 在预检被阻断，已弃用。
+4. **CERT_WORK_MAX（TASK-007 步骤 2 (h)，path=b）。** `CERT_FEASIBILITY a4_work=831840000 real_max_work=505622500 ratio=1.65 conv_cap=1442307692 verdict=ok lo=1011245000 hi=1442307692 pick=1200000000 cert_work_max=1200000000 in_range=1`。RT-B1 按 (a′)：stripes 类对抗输入由标定后的合成预检单独阻断，证书闸门只作安全网，超限时 copper_area 为 Blocked，不降级为 empirical。
+
+5. **参考机与构建配置（TASK-009）。** 本机 x86_64 Linux（WSL2，22 线程，31 GB），工具链 1.98.0，release（lto = fat，热点包 opt-level 3）；实测在空闲机（load < 3）上顺序执行，计时用 `examples/measure_cost_probe`（`run_with_limits(…, &Limits::UNBOUNDED)`），RSS 用 `/usr/bin/time -f %M`，证书工作量用 `examples/measure_cert_stats` 的 work 列。
+6. **真实语料（拟合与放行，R1–R8 及中间规模）。** U = E + F + 2X（合成），C = E + X_cert，W = W_self + W_cross（预测），work = 证书实测工作量；ms 与 MiB 为 `--only min_spacing` / `--only copper_area` 的实测；预测比为按下表最终常量算出的 tick / MEASURE_LAYER_TICKS_MAX 与字节 / MEASURE_LAYER_BYTES_MAX（多层包取单层最大值）：
+
+   | 语料 | U | C | W | work | ms（线距 / 面积） | MiB（线距 / 面积） | tick 预测比 | 字节预测比 | 判定 |
+   |---|---|---|---|---|---|---|---|---|---|
+   | rrm 2000 | 1,316,160 | 1,224,000 | 85,616,000 | 86,176,000 | 162 / 2232 | 53 / 476 | 0.150 | 0.125 | 放行、certified |
+   | rrm 4000 | 2,632,160 | 2,448,000 | 171,232,000 | 172,352,000 | 342 / 5045 | 103 / 1051 | 0.300 | 0.251 | 放行、certified |
+   | R1 rrm 8000 | 5,264,160 | 4,896,000 | 342,464,000 | 344,704,000 | 797 / 10726 | 202 / 1893 | 0.599 | 0.501 | 放行、certified |
+   | zig 10000 3000 | 2,110,200 | 1,743,600 | 95,877,900 | 111,146,900 | 857 / 4777 | 283 / 797 | 0.190 | 0.186 | 放行、certified |
+   | zig 20000 3000 | 3,779,400 | 3,103,200 | 179,995,800 | 209,765,800 | 1531 / 8494 | 496 / 1432 | 0.348 | 0.331 | 放行、certified |
+   | R2 zig 28000 3000 | 5,114,760 | 4,190,880 | 247,290,120 | 288,660,920 | 2138 / 11522 | 667 / 1871 | 0.475 | 0.448 | 放行、certified |
+   | R3 zig 50000 3000 | 10,066,000 | 7,182,000 | 432,349,500 | 505,622,500 | 3828 / 19439 | 1219 / 2900 | 0.845 | 0.806 | 放行、certified |
+   | arcreg 10 100 | 6,170 | 6,170 | 207,120 | 219,440 | 11 / 17 | 5 / 8 | 0.001 | 0.001 | 放行、certified |
+   | R4 arcreg 40 100 | 24,680 | 24,680 | 828,480 | 877,760 | 45 / 71 | 8 / 21 | 0.002 | 0.002 | 放行、certified |
+   | R5 GAP-1 | 1,924,992 | 1,364,620 | 227,552,344 | 62,460,360 | 978 / 5071 | 266 / 726 | 0.312 | 0.154 | 放行、certified |
+   | R6 arc-tracks 2000 | 14,944,752 | 4,313,376 | 378,302,680 | 160,573,848 | 2101 / 4825 | 421 / 666 | 0.777 | 0.754 | 放行、certified |
+   | R7 golden altium-style | 2,542 | 2,502 | 267,172 | 165,484 | 1 / 5 | 4 / 5 | 0.000 | 0.000 | 放行、certified |
+   | R7 golden kicad-style | 5,419 | 5,103 | 529,008 | 460,321 | 2 / 11 | 4 / 6 | 0.001 | 0.000 | 放行、certified |
+   | R8 zig 28000 3000 × 3 层 | 15,344,280 | 12,572,640 | 741,870,360 | 288,660,920（单层） | 6283 / 33818 | 680 / 2182 | 0.475 | 0.448 | 放行、certified |
+
+7. **对抗语料（只验证阻断，不参与拟合）。** 预测比为合成 / 合成 + 证书相对单层上限（tick、字节）；实测为不设上限运行（timeout 120 s、prlimit 8 GB）：
+
+   | 语料 | 合成（tick / 字节） | 面积（tick / 字节） | 不设上限实测 | 阻断路径 |
+   |---|---|---|---|---|
+   | A1 circles 60 | 1.09 / 2.02 | 2.17 / 3.98 | 78 s，5.8 GB 后 abort（134） | 预检（两字段） |
+   | A2 circles 20（copper_area） | 0.03 / 0.05 | 13.3 / 0.10 | 78.6 s，280 MB | 预检（面积） |
+   | A3 grid 2000 | 0.58 / 1.07 | 1.82 / 2.21 | 线距 12.4 s / 4.63 GB，面积 33.9 s | 预检（两字段；线距由字节挡住） |
+   | A4 stripes 60000 | 0.07 / 0.12 | 1.05 / 0.40 | 面积 33.4 s / 3.0 GB，线距 5.8 s / 0.73 GB | 预检（面积）；线距照常给出 |
+   | A5 hstripes 60000 | 3.07 / 5.6 | 3.32 / 5.9 | 29 s，400 MB 后 abort（134） | 预检（两字段） |
+   | A6 stripes 60000 × 3 层（copper_area） | 每层同 A4 | 每层同 A4 | 97.3 s / 3.07 GB | 预检（每层面积） |
+
+   阻断点单调：stripes 10000 / 20000 / 40000 的面积预测比 0.17 / 0.35 / 0.70（放行，实测 3.9 / 9.3 / 20.5 s），60000 为 1.05；hstripes 10000 放行（0.30），20000 起被挡（1.02，实测 4.57 GB）；circles 6 / 10 放行，14 起面积被挡（3.19，实测 17 s）；grid 300 / 600 放行。
+8. **拟合方法与最终值。** 权重只用真实语料拟合，每个权重取使真实语料满足“预测 ≥ 0.8 × 实测”的最小值并向上取 2 位有效数字；R4 arcreg 与 R7 golden 的实测（≤ 71 ms、≤ 21 MiB）以进程固定开销为主，模型无截距，这几项不参与保真度约束（其预测 ≤ 0.002 × 上限）。
+
+   | 常量 | 值 | 登记区间 | 依据 |
+   |---|---|---|---|
+   | MEASURE_TICKS_PER_OVERLAY_UNIT | 410 | 300–1500 | 线距实测：GAP-1 需 406，zig 304–334 |
+   | MEASURE_TICKS_PER_CERT_EDGE | 800 | 800–4000 | 用户裁定（第 3 项）；真实语料证书段（面积 − 线距）预测 / 实测 0.99–1.71 |
+   | MEASURE_TICKS_PER_WINDING_VISIT | 26 | 5–40 | 用户裁定（第 3 项） |
+   | MEASURE_BYTES_PER_OVERLAY_UNIT | 130 | 100–250 | 线距 RSS 需 116；另须 > 122，使 A3 的合成字节超过 4 GiB 而在预检被挡 |
+   | MEASURE_BYTES_PER_CERT_EDGE | 300 | 300–700 | 面积 RSS 需 263（GAP-1），取区间下端 |
+   | MEASURE_LAYER_TICKS_MAX | 25e9 | 15e9–30e9 | 用户裁定保持；≥ 真实最大预测 21.1e9 / 0.95 |
+   | MEASURE_LAYER_BYTES_MAX | 4 GiB | 2–4 GiB | UDP-2 |
+   | MEASURE_PACKAGE_TICKS_MAX | 60e9 | 45e9–90e9 | R8 预测 35.6e9，放行 |
+   | CERT_WORK_MAX | 1.2e9 | 2e8–2.4e9 | 用户裁定（第 4 项）；lo = 2 × 505,622,500（z50k），hi = ⌊1.5 × 25e9 / 26⌋ = 1,442,307,692；A4 已被预检挡住，hi 不含 A4 work |
+
+9. **余量与保真度。** 余量判据按用户裁定由 ≤ 0.85 × 上限放宽为 ≤ 0.95 × 上限；标定后真实语料最大预测为 R3 z50k 的 0.845（tick）与 0.806（字节），实际也在 0.85 以内。保真度（预测 / 实测）：线距 tick 0.81–2.9、证书段 tick 0.99–1.71、线距字节 0.89–4.4、面积字节 0.87–4.6（R1–R8 中有意义的语料）。证书工作量：真实语料最大 505,622,500 ≤ 0.5 × CERT_WORK_MAX。
+10. **UDP-1 与 stripes 类输入。** 用户在 RT-B1 选 (a′)：stripes 类对抗输入由标定后的合成预检（E + F + 2X 与证书项合计）单独阻断；A4 的面积预测为 1.05 × 上限，在预检被挡（release 0.05 s / 30 MB），A6 三层各自被挡；证书闸门 CERT_WORK_MAX 只作安全网，超限时 copper_area 为 Blocked，不降级为 empirical。
+11. **已知局限。**
+    - 竖直 stripes 的证书预测偏低约 25%（stripes 60000 预测 24.8 s、实测 32.9 s），所以阻断点 1.05 × 上限附近的 stripes 类输入（约 48k–60k 条）可能放行并运行到约 1.2–1.3 × 单层时长目标（仍在 1.5 × 内）；更大规模在预检被挡。
+    - 面积比例启发式（W_cross）与模板缓存只覆盖本节语料的形态；i_overlay =9.3.0 没有中止回调，合成只能预检；ISS-20261217-003 保持现状。
+    - 多层包峰值 RSS 不严格为单层：R8 三层 2182 MiB，单层 1871 MiB（1.17 倍，在 1.2 倍判据内）。
+    - 本节语料都是合成的形态等价语料（EC-B13：未加外部开源板）。
 
 ## Decision
 

@@ -1,12 +1,18 @@
 //! measure 工作量预算与线距性能回归：分阶段成本预检阻断对抗输入（SEC-003、SEC2-R1、SEC2-007）、
 //! 面积与线距分开准入（PERF2-003）、limits 一路传入（PC3-4），以及线距在索引剪枝后的结果
-//! （PERF-004 / PERF-005）。辅助函数与 tests/measure.rs 同名同实现。所有者：TASK-008、TASK-007
+//! （PERF-004 / PERF-005）、语料生成器与脚本逐字节对拍（MAINT2-017）及标定后断言。辅助函数与
+//! tests/measure.rs 同名同实现。所有者：TASK-008、TASK-007、TASK-009
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use copperlens_engine::measure::budget::Limits;
-use copperlens_engine::measure::{run, run_with_limits};
+use copperlens_engine::measure::config::{
+    CERT_WORK_MAX, MEASURE_BYTES_PER_CERT_EDGE, MEASURE_BYTES_PER_OVERLAY_UNIT,
+    MEASURE_LAYER_BYTES_MAX, MEASURE_LAYER_TICKS_MAX, MEASURE_PACKAGE_TICKS_MAX,
+    MEASURE_TICKS_PER_CERT_EDGE, MEASURE_TICKS_PER_OVERLAY_UNIT, MEASURE_TICKS_PER_WINDING_VISIT,
+};
+use copperlens_engine::measure::{estimate_layers, run, run_with_limits};
 use copperlens_model::source::FileOverride;
 use copperlens_spec::envelope::success_json;
 use copperlens_spec::request::{MeasureKind, MeasureRequest};
@@ -44,7 +50,12 @@ fn measure_text(inputs: &[PathBuf], overrides: &[FileOverride], only: &[MeasureK
 
 /// run_with_limits 的 measure 结果。
 fn measure_limited(inputs: &[PathBuf], limits: &Limits) -> Value {
-    let out = run_with_limits(&request(inputs, &[], &[]), limits).expect("measure succeeds");
+    measure_limited_only(inputs, &[], limits)
+}
+
+/// run_with_limits 的 measure 结果，只请求 only（为空时全部）。
+fn measure_limited_only(inputs: &[PathBuf], only: &[MeasureKind], limits: &Limits) -> Value {
+    let out = run_with_limits(&request(inputs, &[], only), limits).expect("measure succeeds");
     serde_json::from_str(&success_json("measure", out).expect("envelope serializes"))
         .expect("envelope is JSON")
 }
@@ -88,11 +99,26 @@ fn sr_flash(d: &str, nx: u32, ny: u32) -> String {
     ))
 }
 
-/// 与 scripts/perf/gen-measure-cost.sh 相同的语料（kind 为 circles / grid / stripes / hstripes）。
-fn gen_cost(kind: &str, n: u32) -> String {
+/// 与 scripts/perf/gen-measure-cost.sh 逐字节相同的语料（kind 与参数同脚本：circles <side>、grid <n>、
+/// stripes / hstripes <n> [<k>]、zig <segs> <pads> [<k>]、rrm <n> [<k>]、arcreg <n> <segs> [<k>]）。
+fn gen_cost(kind: &str, args: &[i64]) -> String {
+    let (n, m, k) = match (kind, args) {
+        ("circles" | "grid", &[n]) => (n, 0, 1),
+        ("stripes" | "hstripes" | "rrm", &[n]) => (n, 0, 1),
+        ("stripes" | "hstripes" | "rrm", &[n, k]) => (n, 0, k),
+        ("zig" | "arcreg", &[n, m]) => (n, m, 1),
+        ("zig" | "arcreg", &[n, m, k]) => (n, m, k),
+        _ => panic!("unknown corpus {kind} {args:?}"),
+    };
+    let side = match k {
+        1 => "Top",
+        3 => "Bot",
+        _ => "Inr",
+    };
     let mut t =
-        String::from("%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
-    let span = u64::from(n) * 100_000;
+        format!("%TF.FileFunction,Copper,L{k},{side}*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
+    let cols = |count: i64| (0..).find(|c| c * c >= count).expect("finite");
+    let span = n * 100_000;
     match kind {
         "circles" => t.push_str(&format!(
             "%ADD10C,50*%\nD10*\n%SRX{n}Y{n}I0.01J0.01*%\nX0Y0D03*\n%SR*%\n"
@@ -106,16 +132,91 @@ fn gen_cost(kind: &str, n: u32) -> String {
         "hstripes" => t.push_str(&format!(
             "%ADD10C,0.05*%\nD10*\n%SRX1Y{n}I0J0.1*%\nX0Y0D02*\nX100000000Y0D01*\n%SR*%\n"
         )),
-        _ => panic!("unknown corpus {kind}"),
+        "rrm" => {
+            t.push_str("%AMRoundRect*0 Rectangle with rounded corners*4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*1,1,$1+$1,$2,$3*1,1,$1+$1,$4,$5*1,1,$1+$1,$6,$7*1,1,$1+$1,$8,$9*20,1,$1+$1,$2,$3,$4,$5,0*20,1,$1+$1,$4,$5,$6,$7,0*20,1,$1+$1,$6,$7,$8,$9,0*20,1,$1+$1,$8,$9,$2,$3,0*%\n");
+            t.push_str("%ADD12RoundRect,0.094000X-0.156000X-0.156000X0.156000X-0.156000X0.156000X0.156000X-0.156000X0.156000*%\nD12*\n");
+            let c = cols(n);
+            for p in 0..n {
+                t.push_str(&format!(
+                    "X{}Y{}D03*\n",
+                    (p % c) * 1_000_000,
+                    (p / c) * 1_000_000
+                ));
+            }
+        }
+        "arcreg" => {
+            let r = 2_000_000;
+            let q = m / 4;
+            let quarter: Vec<(i64, i64)> = (0..=q)
+                .map(|j| {
+                    let d = q * q + j * j;
+                    (
+                        (2 * r * (q * q - j * j) + d) / (2 * d),
+                        (2 * r * 2 * q * j + d) / (2 * d),
+                    )
+                })
+                .collect();
+            let c = cols(n);
+            t.push_str("G75*\nG03*\n");
+            for p in 0..n {
+                let (cx, cy) = ((p % c) * 5_000_000, (p / c) * 5_000_000);
+                let (mut px, mut py) = (cx + r, cy);
+                t.push_str(&format!("G36*\nX{px}Y{py}D02*\n"));
+                for s in 1..=m {
+                    let quad = (s - 1) / q;
+                    let (mut x, mut y) = quarter[usize::try_from(s - quad * q).expect("index")];
+                    for _ in 0..quad {
+                        (x, y) = (-y, x);
+                    }
+                    t.push_str(&format!(
+                        "X{}Y{}I{}J{}D01*\n",
+                        cx + x,
+                        cy + y,
+                        cx - px,
+                        cy - py
+                    ));
+                    (px, py) = (cx + x, cy + y);
+                }
+                t.push_str("G37*\n");
+            }
+        }
+        _ => {
+            t.push_str("%ADD10C,0.6*%\n%ADD11C,0.2*%\nD10*\n");
+            let c = cols(m);
+            for p in 0..m {
+                t.push_str(&format!(
+                    "X{}Y{}D03*\n",
+                    (p % c) * 1_000_000,
+                    -5_000_000 - (p / c) * 1_000_000
+                ));
+            }
+            t.push_str("D11*\n");
+            let (mut x, mut y, mut up) = (0, 0, false);
+            for s in 0..n {
+                if s % 200 == 0 {
+                    y = (s / 200) * 600_000;
+                    x = 0;
+                    up = false;
+                    t.push_str(&format!("X0Y{y}D02*\n"));
+                }
+                if s % 2 == 0 {
+                    x += 1_000_000;
+                } else {
+                    x += 200_000;
+                    up = !up;
+                }
+                t.push_str(&format!("X{x}Y{}D01*\n", y + if up { 200_000 } else { 0 }));
+            }
+        }
     }
     t.push_str("M02*\n");
     t
 }
 
 /// 只请求 only（为空时全部）的单层结果。
-fn measure_cost(kind: &str, n: u32, only: &[MeasureKind]) -> Value {
+fn measure_cost(kind: &str, args: &[i64], only: &[MeasureKind]) -> Value {
     let dir = scratch();
-    let path = write(dir.path(), "cost.gbr", &gen_cost(kind, n));
+    let path = write(dir.path(), "cost.gbr", &gen_cost(kind, args));
     serde_json::from_str(&measure_text(&[path], &[], only)).expect("envelope is JSON")
 }
 
@@ -255,7 +356,7 @@ fn measure_work_budget_blocks_sr_of_small_pads() {
 
 #[test]
 fn cost_blocks_overlapping_circle_flashes() {
-    let out = measure_cost("circles", 60, &[]);
+    let out = measure_cost("circles", &[60], &[]);
     let l = layer(&out);
     assert!(l["copper_area"].is_null(), "{l}");
     assert!(l["min_spacing"].is_null(), "{l}");
@@ -276,7 +377,7 @@ fn cost_blocks_overlapping_circle_flashes() {
 
 #[test]
 fn certificate_cost_blocks_area_of_400_circles() {
-    let out = measure_cost("circles", 20, &[MeasureKind::CopperArea]);
+    let out = measure_cost("circles", &[20], &[MeasureKind::CopperArea]);
     let l = layer(&out);
     assert!(l["copper_area"].is_null(), "{l}");
     let found = diags(&out, "measure_work_budget_exceeded");
@@ -286,7 +387,7 @@ fn certificate_cost_blocks_area_of_400_circles() {
 
 #[test]
 fn crossing_cost_blocks_stroke_grid() {
-    let out = measure_cost("grid", 2000, &[]);
+    let out = measure_cost("grid", &[2000], &[]);
     let l = layer(&out);
     assert!(l["copper_area"].is_null(), "{l}");
     assert!(l["min_spacing"].is_null(), "{l}");
@@ -298,7 +399,7 @@ fn crossing_cost_blocks_stroke_grid() {
 
 #[test]
 fn sweep_fragments_block_horizontal_stripes() {
-    let out = measure_cost("hstripes", 60_000, &[]);
+    let out = measure_cost("hstripes", &[60_000], &[]);
     let l = layer(&out);
     assert!(l["copper_area"].is_null(), "{l}");
     assert!(l["min_spacing"].is_null(), "{l}");
@@ -381,4 +482,272 @@ fn spacing_pad_in_pour_islands_min_is_pair() {
     let v = min_spacing_of("pourR", 4);
     assert_eq!(v["value"], 100_000, "{v}");
     assert_eq!(v["method"], "boolean_e6", "{v}");
+}
+
+/// `bash <script> <args>` 的 stdout（工作区根目录下的脚本）；30 s 内未退出时 kill 并 panic。
+#[cfg(unix)]
+fn script_stdout(script: &str, args: &[String]) -> String {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = Command::new("bash")
+        .arg(root.join(script))
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn bash");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).expect("read stdout");
+        text
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for bash") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("kill bash");
+            child.wait().expect("reap bash");
+            panic!("{script} {args:?} did not exit within 30 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{script} {args:?}: {status}");
+    reader.join().expect("reader thread")
+}
+
+#[cfg(unix)]
+#[test]
+fn gen_spacing_matches_script() {
+    for kind in ["saw", "sawc", "pour", "pourR"] {
+        for n in [3, 17] {
+            let script = script_stdout(
+                "scripts/perf/gen-spacing.sh",
+                &[kind.to_owned(), n.to_string()],
+            );
+            assert!(script == gen_spacing(kind, n), "{kind} {n}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cost_corpus_matches_script() {
+    let cases: [(&str, &[i64]); 10] = [
+        ("circles", &[3]),
+        ("grid", &[4]),
+        ("stripes", &[5]),
+        ("stripes", &[5, 2]),
+        ("hstripes", &[5]),
+        ("zig", &[7, 5]),
+        ("zig", &[7, 5, 3]),
+        ("rrm", &[5]),
+        ("arcreg", &[2, 8]),
+        ("arcreg", &[1, 12, 3]),
+    ];
+    for (kind, args) in cases {
+        let mut argv = vec![kind.to_owned()];
+        argv.extend(args.iter().map(i64::to_string));
+        let script = script_stdout("scripts/perf/gen-measure-cost.sh", &argv);
+        assert!(script == gen_cost(kind, args), "{kind} {args:?}");
+    }
+}
+
+/// 全部上限按 1/100 等比缩放：竖直 stripes 的各成本项与证书工作量都随条数线性，stripes 600 在 1/100
+/// 上限下的判定与 stripes 60000 在全尺寸上限下相同（全尺寸由 release 判据覆盖，PC3-2）。
+fn limits_1_100() -> Limits {
+    Limits {
+        layer_ticks: MEASURE_LAYER_TICKS_MAX / 100,
+        layer_bytes: MEASURE_LAYER_BYTES_MAX / 100,
+        package_ticks: MEASURE_PACKAGE_TICKS_MAX / 100,
+        cert_work_max: CERT_WORK_MAX / 100,
+    }
+}
+
+#[test]
+fn stripes_area_blocked_at_scale_1_100() {
+    let dir = scratch();
+    let path = write(dir.path(), "cost.gbr", &gen_cost("stripes", &[600]));
+    let out = measure_limited_only(&[path], &[MeasureKind::CopperArea], &limits_1_100());
+    let l = layer(&out);
+    assert!(l["copper_area"].is_null(), "{l}");
+    let found = diags(&out, "measure_work_budget_exceeded");
+    assert!(
+        found
+            .iter()
+            .any(|d| affected(d).contains(&"layer:cost.gbr/copper_area")),
+        "{out}"
+    );
+}
+
+#[test]
+fn three_stripe_layers_area_blocked_at_scale_1_100() {
+    let dir = scratch();
+    let paths: Vec<PathBuf> = (1..=3)
+        .map(|k| {
+            write(
+                dir.path(),
+                &format!("s{k}.gbr"),
+                &gen_cost("stripes", &[600, k]),
+            )
+        })
+        .collect();
+    let out = measure_limited_only(&paths, &[MeasureKind::CopperArea], &limits_1_100());
+    let layers = out["data"]["layers"].as_array().expect("layers");
+    assert_eq!(layers.len(), 3, "{out}");
+    let found = diags(&out, "measure_work_budget_exceeded");
+    for l in layers {
+        assert!(l["copper_area"].is_null(), "{l}");
+        let wanted = format!("layer:{}/copper_area", l["path"].as_str().expect("path"));
+        assert!(
+            found.iter().any(|d| affected(d).contains(&wanted.as_str())),
+            "{wanted}: {out}"
+        );
+    }
+}
+
+#[test]
+fn stripes_spacing_known_at_scale_1_100() {
+    let dir = scratch();
+    let path = write(dir.path(), "cost.gbr", &gen_cost("stripes", &[600]));
+    let out = measure_limited_only(&[path], &[], &limits_1_100());
+    let v = &layer(&out)["min_spacing"];
+    if v.is_null() {
+        let found = diags(&out, "measure_work_budget_exceeded");
+        assert!(
+            found
+                .iter()
+                .any(|d| affected(d).contains(&"layer:cost.gbr/min_spacing")),
+            "{out}"
+        );
+    } else {
+        assert!(v.get("not_applicable").is_none(), "{v}");
+        let (lower, value, upper) = interval(v);
+        assert!(lower <= value && value <= upper, "{v}");
+    }
+}
+
+/// GAP-1 语料（与 scripts/ci/gen-c4-scale.sh 同一布局：100 × 100 个 C0.6 flash + 134 条 C0.25 走线）。
+fn gap1() -> String {
+    let mut t = String::from(
+        "%TF.FileFunction,Copper,L1,Top*%\n%TF.FilePolarity,Positive*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.600000*%\n%ADD11C,0.250000*%\nG75*\nG01*\nD10*\n",
+    );
+    for j in 0..100 {
+        for i in 0..100 {
+            t.push_str(&format!("X{}Y{}D03*\n", i * 1_000_000, j * 1_000_000));
+        }
+    }
+    t.push_str("D11*\n");
+    for j in 0..100 {
+        t.push_str(&format!("X0Y{0}D02*\nX99000000Y{0}D01*\n", j * 1_000_000));
+    }
+    for i in (0..100).step_by(3) {
+        t.push_str(&format!("X{0}Y0D02*\nX{0}Y99000000D01*\n", i * 1_000_000));
+    }
+    t.push_str("M02*\n");
+    t
+}
+
+/// 真实形态语料（只估计、不合成）的预测在 0.95 × 上限内（用户裁定：TASK-009 余量判据由 0.85 放宽为
+/// 0.95）：z28k、rrm8000、arcreg 40 100、GAP-1 与 z50k（R3，UDP-1 = (a′) 且 UDP-2 = 4 GiB，不在 (b) 分支）。
+#[test]
+fn realistic_estimates_fit_under_095_cap() {
+    let dir = scratch();
+    let mut paths = vec![write(dir.path(), "gap1.gbr", &gap1())];
+    for (name, kind, args) in [
+        ("z28k.gbr", "zig", &[28_000, 3_000][..]),
+        ("z50k.gbr", "zig", &[50_000, 3_000][..]),
+        ("rrm8000.gbr", "rrm", &[8_000][..]),
+        ("arcreg.gbr", "arcreg", &[40, 100][..]),
+    ] {
+        paths.push(write(dir.path(), name, &gen_cost(kind, args)));
+    }
+    for path in paths {
+        let layers = estimate_layers(&request(std::slice::from_ref(&path), &[], &[]))
+            .expect("estimate succeeds");
+        assert_eq!(layers.len(), 1, "{}", path.display());
+        let (name, c) = &layers[0];
+        let ticks = c.compose_ticks() + c.certificate_ticks();
+        let bytes = c.compose_bytes() + c.certificate_bytes();
+        eprintln!("{name}: {c:?} ticks {ticks} bytes {bytes}");
+        assert!(c.compose_complete && c.certificate_complete, "{name}");
+        assert!(
+            u128::from(ticks) * 100 <= u128::from(MEASURE_LAYER_TICKS_MAX) * 95,
+            "{name}: {ticks} ticks"
+        );
+        assert!(
+            u128::from(bytes) * 100 <= u128::from(MEASURE_LAYER_BYTES_MAX) * 95,
+            "{name}: {bytes} bytes"
+        );
+    }
+}
+
+/// 9 个常量在 S-D 登记的区间内（区间与 docs/spikes/S-D.md 的 measure 工作量计量（plan 登记）一致）。
+#[test]
+fn constants_within_registered_ranges() {
+    const GIB: u64 = 1 << 30;
+    for (name, value, lo, hi) in [
+        (
+            "MEASURE_TICKS_PER_OVERLAY_UNIT",
+            MEASURE_TICKS_PER_OVERLAY_UNIT,
+            300,
+            1_500,
+        ),
+        (
+            "MEASURE_TICKS_PER_CERT_EDGE",
+            MEASURE_TICKS_PER_CERT_EDGE,
+            800,
+            4_000,
+        ),
+        (
+            "MEASURE_TICKS_PER_WINDING_VISIT",
+            MEASURE_TICKS_PER_WINDING_VISIT,
+            5,
+            40,
+        ),
+        (
+            "MEASURE_BYTES_PER_OVERLAY_UNIT",
+            MEASURE_BYTES_PER_OVERLAY_UNIT,
+            100,
+            250,
+        ),
+        (
+            "MEASURE_BYTES_PER_CERT_EDGE",
+            MEASURE_BYTES_PER_CERT_EDGE,
+            300,
+            700,
+        ),
+        (
+            "MEASURE_LAYER_TICKS_MAX",
+            MEASURE_LAYER_TICKS_MAX,
+            15_000_000_000,
+            30_000_000_000,
+        ),
+        (
+            "MEASURE_LAYER_BYTES_MAX",
+            MEASURE_LAYER_BYTES_MAX,
+            2 * GIB,
+            4 * GIB,
+        ),
+        (
+            "MEASURE_PACKAGE_TICKS_MAX",
+            MEASURE_PACKAGE_TICKS_MAX,
+            45_000_000_000,
+            90_000_000_000,
+        ),
+        ("CERT_WORK_MAX", CERT_WORK_MAX, 200_000_000, 2_400_000_000),
+    ] {
+        assert!(
+            (lo..=hi).contains(&value),
+            "{name}={value} not in [{lo}, {hi}]"
+        );
+    }
+    assert!(
+        u128::from(CERT_WORK_MAX) * u128::from(MEASURE_TICKS_PER_WINDING_VISIT)
+            <= u128::from(MEASURE_LAYER_TICKS_MAX) * 3 / 2
+    );
 }

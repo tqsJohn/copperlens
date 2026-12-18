@@ -45,12 +45,13 @@ pub const SPACING_PAIR_EVAL_MAX: u64 = 16_000_000;
 
 // 以下为 measure 工作量计量（TASK-007，[`super::budget`]）的计划决策常量，不是 sd-decide 的 spike 结论：
 // 其中证书两项权重与 CERT_WORK_MAX 为用户裁定值，按 spike 消费规则登记到 docs/spikes/S-D.md 的
-// ## Decision 段（带 spike 记录行）；其余为暂定值，TASK-009 标定后改写。见 S-D.md 的 measure
-// 工作量计量（plan 登记）。tick 为参考机（本机 release，lto = fat，热点包 opt-level 3）上的预测 ns。
+// ## Decision 段（带 spike 记录行）；其余为 TASK-009 的标定值（权重只用真实语料拟合、对抗语料只验证
+// 阻断）。标定结果见 S-D.md 的 measure 工作量计量（plan 登记）。tick 为参考机（本机 release，
+// lto = fat，热点包 opt-level 3）上的预测 ns。
 
-/// 合成（i_overlay）每个 overlay 单位（边 + 扫描分段 + 2·交点）的预测 ns。由 tile20k 合成约
-/// 560 ns/边、h20k 约 144 ns/(边 + 分段) 取覆盖二者的上界；初值区间 300–1500。暂定值。
-pub const MEASURE_TICKS_PER_OVERLAY_UNIT: u64 = 600;
+/// 合成（i_overlay）每个 overlay 单位（边 + 扫描分段 + 2·交点）的预测 ns；初值区间 300–1500。标定结果
+/// 410：真实语料 min_spacing 运行满足“预测 ≥ 0.8 × 实测”的最小值（GAP-1 需 406）向上取 2 位有效数字。
+pub const MEASURE_TICKS_PER_OVERLAY_UNIT: u64 = 410;
 
 // spike: MEASURE_TICKS_PER_CERT_EDGE=800
 /// 面积证书每条证书边（E + X_cert：采样、点查询、C4，不含行桶访问）的预测 ns；初值区间 800–4000。
@@ -63,23 +64,25 @@ pub const MEASURE_TICKS_PER_CERT_EDGE: u64 = 800;
 /// 面积证书每次环绕访问 / 叶检查 / C4 候选命中的预测 ns；初值区间 5–40。26 为同一约束拟合（用户裁定）。
 pub const MEASURE_TICKS_PER_WINDING_VISIT: u64 = 26;
 
-/// 合成每个 overlay 单位的预测峰值增量字节：h20k 4.47 GB / 42M 单位 ≈ 105 B，tile20k 线距
-/// 241 MB / 1.32M ≈ 180 B；初值区间 100–250。暂定值。
-pub const MEASURE_BYTES_PER_OVERLAY_UNIT: u64 = 200;
+/// 合成每个 overlay 单位的预测峰值增量字节；初值区间 100–250。标定结果 130：真实语料 min_spacing 的
+/// RSS 要求 ≥ 116，另须 > 122 使 A3（grid 2000，实测 4.63 GB）的合成字节超过单层上限而在预检被挡。
+pub const MEASURE_BYTES_PER_OVERLAY_UNIT: u64 = 130;
 
-/// 面积证书每条证书边的预测峰值增量字节：证书阶段 RSS 增量 310–525 B/边；初值区间 300–700。暂定值。
-pub const MEASURE_BYTES_PER_CERT_EDGE: u64 = 600;
+/// 面积证书每条证书边的预测峰值增量字节；初值区间 300–700。标定结果 300：真实语料 copper_area 的 RSS
+/// 要求 ≥ 263（GAP-1），取初值区间下端。
+pub const MEASURE_BYTES_PER_CERT_EDGE: u64 = 300;
 
-/// 单层时长目标（tick）：25 s，放行真实语料（z50k 外推约 21 s，预测 ≤ 0.85 × 上限）；初值区间
-/// 15–30 s。超出时该层 copper_area / min_spacing（按阶段）为 Blocked（measure_work_budget_exceeded），
-/// 不调用布尔引擎。暂定值。
+/// 单层时长目标（tick）：25 s（用户裁定保持）；初值区间 15–30 s。超出时该层 copper_area / min_spacing
+/// （按阶段）为 Blocked（measure_work_budget_exceeded），不调用布尔引擎。标定结果：真实语料最大预测为
+/// z50k 的 0.845 × 上限（余量判据 ≤ 0.95），A4（stripes 60000）预测 1.05 × 上限，在预检被挡。
 pub const MEASURE_LAYER_TICKS_MAX: u64 = 25_000_000_000;
 
-/// 单层峰值内存目标（字节）：4 GiB（UDP-2）；初值区间 2–4 GiB。暂定值。
+/// 单层峰值内存目标（字节）：4 GiB（UDP-2）；初值区间 2–4 GiB。标定结果：真实语料最大预测为 z50k 的
+/// 0.81 × 上限。
 pub const MEASURE_LAYER_BYTES_MAX: u64 = 4_294_967_296;
 
 /// 一条 measure 命令的累计时长目标（tick）：60 s；初值区间 45–90 s。只约束 CPU：各层图元测完即释放，
-/// 内存由单层字节上限约束。暂定值。
+/// 内存由单层字节上限约束。标定结果：R8（3 层 zig 28000）预测 35.6e9，放行。
 pub const MEASURE_PACKAGE_TICKS_MAX: u64 = 60_000_000_000;
 
 // spike: CERT_WORK_MAX=1200000000
