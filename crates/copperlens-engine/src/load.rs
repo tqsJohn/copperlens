@@ -240,7 +240,7 @@ pub fn expand_one(layer: &BoardLayer, meter: &mut WorkMeter) -> Option<Expanded>
 
 /// 把 diag 并入同一生产者的诊断，sort_diagnostics + assign_ids（本地分配 = 全局重算，见
 /// `diag::assign_ids`），返回它分到的 id（Blocked 的 id 列表）。
-fn push_blocking(diags: &mut Vec<Diagnostic>, diag: Diagnostic) -> Vec<DiagId> {
+pub(crate) fn push_blocking(diags: &mut Vec<Diagnostic>, diag: Diagnostic) -> Vec<DiagId> {
     let key = (diag.code, diag.spans.clone(), diag.message.clone());
     diags.push(diag);
     sort_diagnostics(diags);

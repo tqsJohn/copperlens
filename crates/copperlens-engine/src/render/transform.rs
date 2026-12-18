@@ -141,6 +141,17 @@ impl CanvasTransform {
         self.scale_q8(i128::from(length.0))
     }
 
+    /// 长度（nm）的整像素数：div_ceil(max(length, 0) · dpi, 25_400_000)，超出 u64 时饱和。
+    /// 用于栅格工作量估计（`raster::raster_cost`）。
+    pub(crate) fn len_px(&self, length: i128) -> u64 {
+        let px = length
+            .max(0)
+            .checked_mul(i128::from(self.dpi))
+            .and_then(|v| div_ceil(v, nm_per_inch()))
+            .unwrap_or(i128::MAX);
+        u64::try_from(px).unwrap_or(u64::MAX)
+    }
+
     /// Q8 → f32：本模块唯一产生 f32 的地方。
     pub fn to_f32(q8: i32) -> f32 {
         q8 as f32 / 256.0
@@ -304,6 +315,86 @@ impl Figure {
     }
 }
 
+/// [`CanvasTransform::figure`] 对 shape 产出的 Q8 点数（Fill 为各轮廓点数之和，Stroke 为折线点数，
+/// None 为 0），按同一展平规则计算、不分配顶点（PDF 矢量预算的计量单位）：
+///
+/// - Circle：直径 ≤ 0 为 0，否则 `grid_order(⌈直径 / 2⌉, tol).n`；
+/// - Stroke：两端重合时按直径 = 线宽的圆计，否则 2；
+/// - ArcStroke：2 + 圆弧网格顶点数（半径为 0 时没有网格顶点），全部点重合时按圆计；
+/// - Polygon：顶点数；Region：Σ 轮廓 (1 + 直线段数 + Σ 圆弧段 (网格顶点数 + 1))；
+/// - Group：0（由调用方按部件计）。
+///
+/// 网格顶点坐标超出 i64 时 figure 会少产出点，这里不扣除：结果是 figure 点数的上界，合法坐标下
+/// 二者相等（`figure_point_count_matches_figure` 对拍）。
+pub(crate) fn figure_point_count(shape: &Shape, tol_nm: i64) -> u64 {
+    match shape {
+        Shape::Circle { diameter, .. } => circle_point_count(*diameter, tol_nm),
+        Shape::Stroke { from, to, width } => {
+            if from == to {
+                circle_point_count(*width, tol_nm)
+            } else {
+                2
+            }
+        }
+        Shape::ArcStroke { arc, width } => {
+            // 起止点重合时才可能全部点重合（逐个比较网格顶点，遇到不同的即停）
+            if arc.start == arc.end && arc_points(arc, tol_nm).all(|p| p == arc.start) {
+                return circle_point_count(*width, tol_nm);
+            }
+            arc_vertex_count(arc, tol_nm).saturating_add(2)
+        }
+        Shape::Polygon { vertices } => count_u64(vertices.len()),
+        Shape::Region { contours, .. } => contours
+            .iter()
+            .map(|contour| {
+                contour.segments.iter().fold(1u64, |n, segment| {
+                    let points = match segment {
+                        Segment::Line { .. } => 1,
+                        Segment::Arc(arc) => arc_vertex_count(arc, tol_nm).saturating_add(1),
+                    };
+                    n.saturating_add(points)
+                })
+            })
+            .fold(0, u64::saturating_add),
+        Shape::Group { .. } => 0,
+    }
+}
+
+/// [`circle_vertices`] 的顶点数（不分配）。
+fn circle_point_count(diameter: Nm, tol_nm: i64) -> u64 {
+    if diameter.0 <= 0 {
+        return 0;
+    }
+    u64::from(grid_order(diameter.0.saturating_add(1) / 2, tol_nm).n)
+}
+
+/// [`arc_vertices`] 的顶点数（不分配顶点）。
+fn arc_vertex_count(arc: &Arc, tol_nm: i64) -> u64 {
+    let radius = radius_nm(arc.start, arc.center);
+    if radius == 0 {
+        return 0;
+    }
+    count_u64(arc_grid_steps(arc, grid_order(radius, tol_nm).n).len())
+}
+
+fn count_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// 圆弧中心线扫过的网格方向上的顶点（不含起止点），逐个产生；半径取起点到圆心的距离（四舍五入到
+/// nm），为 0 时没有顶点。
+fn arc_points(arc: &Arc, tol_nm: i64) -> impl Iterator<Item = Point> + '_ {
+    let radius = radius_nm(arc.start, arc.center);
+    let steps = if radius == 0 {
+        Vec::new()
+    } else {
+        arc_grid_steps(arc, grid_order(radius, tol_nm).n)
+    };
+    steps
+        .into_iter()
+        .filter_map(move |k| offset(arc.center, radius, DIR_FRAC_BITS, k))
+}
+
 /// 整圆的网格顶点（逆时针，从 0° 起）：center + d·dir(k)/2（只舍入一次）；直径 ≤ 0 或坐标超出
 /// i64 时为 None。
 fn circle_vertices(center: Point, diameter: Nm, tol_nm: i64) -> Option<Vec<Point>> {
@@ -317,17 +408,9 @@ fn circle_vertices(center: Point, diameter: Nm, tol_nm: i64) -> Option<Vec<Point
         .collect()
 }
 
-/// 圆弧中心线扫过的网格方向上的顶点（不含起止点），半径取起点到圆心的距离（四舍五入到 nm）。
+/// [`arc_points`] 收集为 Vec。
 fn arc_vertices(arc: &Arc, tol_nm: i64) -> Vec<Point> {
-    let radius = radius_nm(arc.start, arc.center);
-    if radius == 0 {
-        return Vec::new();
-    }
-    let order = grid_order(radius, tol_nm);
-    arc_grid_steps(arc, order.n)
-        .into_iter()
-        .filter_map(|k| offset(arc.center, radius, DIR_FRAC_BITS, k))
-        .collect()
+    arc_points(arc, tol_nm).collect()
 }
 
 /// region 轮廓的顶点：起点、直线终点，圆弧段的网格顶点与终点。
@@ -430,9 +513,18 @@ fn saturate_i32(v: i128) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use copperlens_model::graphics::{ArcDir, RegionValidity, SrcPos};
+
     use super::*;
 
     const MM: i64 = 1_000_000;
+
+    const POS: SrcPos = SrcPos {
+        byte_start: 0,
+        byte_end: 0,
+        line: 1,
+        col: 1,
+    };
 
     fn bbox(x0: i64, y0: i64, x1: i64, y1: i64) -> BBox {
         BBox {
@@ -504,5 +596,143 @@ mod tests {
             assert!((r - MM).abs() <= 1, "{p:?} radius {r}");
         }
         assert!(circle_vertices(pt(0, 0), Nm(0), tol).is_none());
+    }
+
+    /// figure() 产出的 Q8 点数：Fill 为各轮廓点数之和，Stroke 为折线点数，None 为 0。
+    fn figure_points(canvas: &CanvasTransform, shape: &Shape, tol: i64) -> u64 {
+        match canvas.figure(shape, tol, false) {
+            Some(Figure::Fill(contours)) => contours.iter().map(|c| count_u64(c.len())).sum(),
+            Some(Figure::Stroke { points, .. }) => count_u64(points.len()),
+            None => 0,
+        }
+    }
+
+    fn arc(start: Point, end: Point, center: Point, dir: ArcDir, full_circle: bool) -> Arc {
+        Arc {
+            start,
+            end,
+            center,
+            dir,
+            full_circle,
+        }
+    }
+
+    #[test]
+    fn figure_point_count_matches_figure() {
+        let canvas =
+            CanvasTransform::new(bbox(-50 * MM, -50 * MM, 50 * MM, 50 * MM), 254, Side::Top)
+                .unwrap();
+        let o = pt(0, 0);
+        let mut shapes = Vec::new();
+        for d in [0, 1, 1_000, 99_999, MM, 10 * MM, 100 * MM, 10_000 * MM] {
+            shapes.push(Shape::Circle {
+                center: pt(MM, -MM),
+                diameter: Nm(d),
+            });
+            shapes.push(Shape::Stroke {
+                from: pt(3, 4),
+                to: pt(3, 4),
+                width: Nm(d),
+            });
+        }
+        shapes.push(Shape::Stroke {
+            from: o,
+            to: pt(5 * MM, 7 * MM),
+            width: Nm(0),
+        });
+        let arcs = [
+            // 四分之一圆（逆时针）、半圆（顺时针）、整圆、扫角为 0、半径为 0
+            arc(pt(5 * MM, 0), pt(0, 5 * MM), o, ArcDir::Ccw, false),
+            arc(pt(5 * MM, 0), pt(-5 * MM, 0), o, ArcDir::Cw, false),
+            arc(
+                pt(2 * MM, MM),
+                pt(2 * MM, MM),
+                pt(MM, MM),
+                ArcDir::Ccw,
+                true,
+            ),
+            arc(pt(5 * MM, 0), pt(5 * MM, 0), o, ArcDir::Ccw, false),
+            arc(
+                pt(3 * MM, 3),
+                pt(4 * MM, 7),
+                pt(3 * MM, 3),
+                ArcDir::Cw,
+                false,
+            ),
+            arc(o, o, o, ArcDir::Ccw, false),
+            arc(pt(40 * MM, 1), pt(1, 40 * MM), o, ArcDir::Ccw, false),
+        ];
+        for a in arcs {
+            for width in [0, 100_000] {
+                shapes.push(Shape::ArcStroke {
+                    arc: a,
+                    width: Nm(width),
+                });
+            }
+        }
+        shapes.push(Shape::Polygon {
+            vertices: vec![o, pt(MM, 0), pt(MM, MM), pt(0, MM), pt(-MM, MM / 2)],
+        });
+        shapes.push(Shape::Region {
+            contours: vec![
+                Contour {
+                    start: pt(5 * MM, 0),
+                    segments: vec![
+                        Segment::Arc(arc(pt(5 * MM, 0), pt(-5 * MM, 0), o, ArcDir::Ccw, false)),
+                        Segment::Line { to: pt(5 * MM, 0) },
+                    ],
+                    pos: POS,
+                },
+                Contour {
+                    start: pt(MM, MM),
+                    segments: vec![
+                        Segment::Line { to: pt(2 * MM, MM) },
+                        Segment::Line {
+                            to: pt(2 * MM, 2 * MM),
+                        },
+                        Segment::Arc(arc(
+                            pt(2 * MM, 2 * MM),
+                            pt(2 * MM, 2 * MM),
+                            pt(MM, 2 * MM),
+                            ArcDir::Cw,
+                            true,
+                        )),
+                    ],
+                    pos: POS,
+                },
+            ],
+            validity: RegionValidity::Valid,
+        });
+        for dpi in [72, 254, 600, 2400] {
+            let tol = flatten_tolerance_nm(dpi);
+            for shape in &shapes {
+                assert_eq!(
+                    figure_point_count(shape, tol),
+                    figure_points(&canvas, shape, tol),
+                    "{shape:?} at {dpi} dpi"
+                );
+            }
+        }
+        // 圆按网格阶数计：直径 100 mm 在 254 dpi（tol 25 µm）下为 256 点
+        let big = Shape::Circle {
+            center: o,
+            diameter: Nm(100 * MM),
+        };
+        assert_eq!(
+            figure_point_count(&big, flatten_tolerance_nm(254)),
+            u64::from(grid_order(50 * MM, flatten_tolerance_nm(254)).n)
+        );
+    }
+
+    #[test]
+    fn len_px_rounds_up_and_clamps_at_zero() {
+        let canvas = CanvasTransform::new(bbox(0, 0, MM, MM), 254, Side::Top).unwrap();
+        // 254 dpi：1 px = 100 µm
+        assert_eq!(canvas.len_px(i128::from(MM)), 10);
+        assert_eq!(canvas.len_px(i128::from(MM) + 1), 11);
+        assert_eq!(canvas.len_px(1), 1);
+        assert_eq!(canvas.len_px(0), 0);
+        assert_eq!(canvas.len_px(-5), 0);
+        assert_eq!(canvas.len_px(i128::MAX), u64::MAX);
     }
 }

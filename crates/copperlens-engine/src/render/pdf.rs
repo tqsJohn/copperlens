@@ -10,14 +10,18 @@
 //!   光圈内开洞（G9）；
 //! - 蒙版嵌套深度（Clear run 数 + Group 内 Off run 数的最大值）超过 [`RENDER_PDF_MAX_MASK_DEPTH`] 的
 //!   层改为嵌入该层的栅格：raster 掩膜着色后 `Image::from_rgba8`，按像素网格对齐页面左上角；
-//! - 矢量预算：每份文档按绘制顺序累计矢量层可见图元的展开权重（`item_weight`，Group 按全部部件计），
-//!   超过 [`RENDER_PDF_VECTOR_WEIGHT_MAX`] 的层同样改为嵌入栅格（不计入预算），矢量部分的内存因此
-//!   有上界。
+//! - 矢量预算（[`plan_fallback`]，在任何绘制之前）：每份文档由近及远（绘制顺序的逆序）逐层累计
+//!   矢量成本 = Σ 图元 (展平路径点数 + [`RENDER_PDF_FIGURE_COST`])；点数由
+//!   `transform::figure_point_count` 按 figure() 的同一展平规则不分配地计算，Group 每次 flash 都按
+//!   全部部件计（GroupCache 只复用展平结果，每次 flash 都把部件路径重新写进内容流），每个 Off run
+//!   另计 4 点（局部蒙版的矩形）+ [`RENDER_PDF_FIGURE_COST`]。超过 [`RENDER_PDF_VECTOR_POINTS_MAX`]
+//!   的层改为嵌入栅格（不计入矢量预算，改由 render 的栅格预算计费），krilla 内容流的内存因此有
+//!   上界；由近及远计费使配额优先留给视角面的丝印 / 阻焊 / 铜层。
 
 use std::collections::HashMap;
 use std::slice;
 
-use copperlens_geom::expand::{item_weight, Exposure, GroupKey, Item, Shape, WorkMeter};
+use copperlens_geom::expand::{Exposure, GroupKey, Item, Shape, WorkMeter};
 use copperlens_model::graphics::Polarity;
 use copperlens_model::num::div_round_half_even;
 use krilla::color::{luma, rgb};
@@ -32,14 +36,36 @@ use krilla::surface::Surface;
 use krilla::{Document, SerializeSettings};
 
 use super::raster::rasterize_layer;
-use super::transform::{CanvasTransform, Figure, Q8Point, PT_PER_INCH};
+use super::transform::{figure_point_count, CanvasTransform, Figure, Q8Point, PT_PER_INCH};
 use super::DrawLayer;
 
 /// 一层允许的蒙版嵌套深度；超过时该层以栅格嵌入。
 pub const RENDER_PDF_MAX_MASK_DEPTH: usize = 64;
 
-/// 一份 PDF 中以矢量绘制的图元展开权重之和的上限；超出的层以栅格嵌入。
-pub const RENDER_PDF_VECTOR_WEIGHT_MAX: u64 = 1_000_000;
+/// 一份 PDF 中以矢量绘制的内容的成本上限（单位：展平路径点；每个图形另计
+/// [`RENDER_PDF_FIGURE_COST`]）；超出的层以栅格嵌入。
+///
+/// 推导（目标：矢量内容在 krilla 中的内存 ≤ 512 MiB / 文档）：用 d015d74 的 release 二进制
+/// （矢量上限按权重 1e6，以下语料都在其内、全部以矢量绘制）测 `render --out x.pdf` 的峰值 RSS，
+/// 减去同一输入把 bbox 移到远处（图元已展开、不绘制）的对照，得到矢量内容的增量：
+///
+/// - A：200_000 条 C0.1 短走线（每条 2 点）@ 300 dpi：127_520 − 86_090 = 41_430 KB；
+/// - B：20_000 个 C10 圆（每个 grid_order(5_000_000, 2645).n = 128 点）@ 2400 dpi：
+///   116_230 − 9_100 = 107_130 KB；
+/// - 核对：C = 200_000 个 C0.1 圆（8 点）@ 300 dpi 为 84_630 KB（按下式预测 92_600 KB），
+///   B2 = 40_000 个 C10 圆为 216_000 KB（B 的 2.02 倍，线性）。
+///
+/// 由 A、B 解 200_000 · (2 · B_p + B_f) 与 20_000 · (128 · B_p + B_f)：bytes_per_point
+/// B_p ≈ 41.9 B，bytes_per_figure B_f ≈ 128 B（krilla 在压缩前持有整个内容流；SEC2-004 的
+/// 5.1e8 点外推约 21 GB，与 review 的外推一致）。上限 = 512 MiB / 41.9 B ≈ 1.28e7，向下取 1-2-5
+/// 序列为 1e7（最坏约 420 MB）。合法规模：fixture 包与 4 层 × 350_000 条走线的铺铜包
+/// （约 7e6）全部以矢量绘制。测量机器：Intel Core Ultra 9 185H（WSL2）。
+pub const RENDER_PDF_VECTOR_POINTS_MAX: u64 = 10_000_000;
+
+/// 每个矢量图形（一次 draw_path，含 fill / stroke 状态与路径头）的固定成本，以路径点计：
+/// round(bytes_per_figure / bytes_per_point) = round(128 / 41.9) = 3（推导见
+/// [`RENDER_PDF_VECTOR_POINTS_MAX`]）。
+pub const RENDER_PDF_FIGURE_COST: u64 = 3;
 
 /// 局部蒙版白底在 On 部件包围盒外多留的边（Q8，1 pt）。
 const LOCAL_MASK_MARGIN_Q8: i32 = 256;
@@ -49,24 +75,75 @@ const LOCAL_MASK_MARGIN_Q8: i32 = 256;
 pub(crate) enum Fallback {
     /// 蒙版嵌套深度超过 [`RENDER_PDF_MAX_MASK_DEPTH`]。
     MaskDepth(usize),
-    /// 该层矢量权重 weight 超过矢量预算的剩余量 remaining（[`RENDER_PDF_VECTOR_WEIGHT_MAX`]）。
-    VectorBudget { weight: u64, remaining: u64 },
+    /// 该层矢量成本 cost 超过矢量预算的剩余量 remaining（[`RENDER_PDF_VECTOR_POINTS_MAX`]）。
+    VectorBudget { cost: u64, remaining: u64 },
 }
 
-/// [`compose_pdf`] 的结果。
-pub(crate) struct PdfOutput {
-    pub bytes: Vec<u8>,
-    /// 与输入层一一对应：改为栅格嵌入的层为 Some(原因)。
-    pub fallback: Vec<Option<Fallback>>,
+/// 各层是否改为栅格嵌入（与 layers 一一对应，Some 为原因）：由近及远逐层，先看蒙版嵌套深度，
+/// 再向 `WorkMeter::new(budget)` 计矢量成本（只有以矢量绘制的层计费）。不绘制。
+pub(crate) fn plan_fallback(
+    layers: &[DrawLayer<'_>],
+    tol_nm: i64,
+    budget: u64,
+) -> Vec<Option<Fallback>> {
+    let mut meter = WorkMeter::new(budget);
+    let mut fallback = vec![None; layers.len()];
+    for (layer, slot) in layers.iter().zip(&mut fallback).rev() {
+        if layer.items.is_empty() {
+            continue;
+        }
+        let depth = mask_depth(&layer.items);
+        if depth > RENDER_PDF_MAX_MASK_DEPTH {
+            *slot = Some(Fallback::MaskDepth(depth));
+            continue;
+        }
+        let cost = vector_cost(&layer.items, tol_nm);
+        if let Err(e) = meter.charge(cost) {
+            *slot = Some(Fallback::VectorBudget {
+                cost,
+                remaining: e.limit - e.used,
+            });
+        }
+    }
+    fallback
 }
 
-/// 生成 PDF：raster 为栅格回退用的像素画布，page 为页面坐标（pt）。
+/// 一层的矢量成本（见模块文档），饱和加法。
+fn vector_cost(items: &[&Item], tol_nm: i64) -> u64 {
+    let figure =
+        |shape: &Shape| figure_point_count(shape, tol_nm).saturating_add(RENDER_PDF_FIGURE_COST);
+    items
+        .iter()
+        .map(|item| match &item.shape {
+            Shape::Group { parts, .. } => {
+                let off_runs = exposure_runs(parts)
+                    .iter()
+                    .filter(|(exposure, _)| *exposure == Exposure::Off)
+                    .count();
+                parts
+                    .iter()
+                    .map(|(_, shape)| figure(shape))
+                    .fold(0, u64::saturating_add)
+                    .saturating_add(
+                        u64::try_from(off_runs)
+                            .unwrap_or(u64::MAX)
+                            .saturating_mul(4 + RENDER_PDF_FIGURE_COST),
+                    )
+            }
+            shape => figure(shape),
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// 生成 PDF：raster 为栅格回退用的像素画布，page 为页面坐标（pt）；fallback 为 [`plan_fallback`]
+/// 的结果（与 layers 一一对应），Some 的层以栅格嵌入。
 pub(crate) fn compose_pdf(
     layers: &[DrawLayer<'_>],
     raster: &CanvasTransform,
     page: &CanvasTransform,
     tol_nm: i64,
-) -> Result<PdfOutput, String> {
+    fallback: &[Option<Fallback>],
+) -> Result<Vec<u8>, String> {
     let mut document = Document::new_with(SerializeSettings::default());
     document.set_metadata(Metadata::new().creator("copperlens".to_owned()));
     let (width, height) = page.extent_q8();
@@ -75,49 +152,24 @@ pub(crate) fn compose_pdf(
         CanvasTransform::to_f32(height),
     )
     .ok_or_else(|| format!("invalid PDF page size {width}x{height} (1/256 pt)"))?;
-    let mut fallback = Vec::with_capacity(layers.len());
-    let mut vector_meter = WorkMeter::new(RENDER_PDF_VECTOR_WEIGHT_MAX);
     {
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
-        for layer in layers {
+        for (layer, fallback) in layers.iter().zip(fallback) {
             if layer.items.is_empty() {
-                fallback.push(None);
                 continue;
             }
-            let reason = fallback_reason(&layer.items, &mut vector_meter);
-            match reason {
+            match fallback {
                 Some(_) => draw_raster(&mut surface, layer, raster, tol_nm)?,
                 None => draw_vector(&mut surface, layer, page, tol_nm),
             }
-            fallback.push(reason);
         }
         surface.finish();
         pdf_page.finish();
     }
-    let bytes = document
+    document
         .finish()
-        .map_err(|e| format!("PDF serialization failed: {e:?}"))?;
-    Ok(PdfOutput { bytes, fallback })
-}
-
-/// 一层是否改为栅格嵌入：先看蒙版嵌套深度，再向矢量预算计费（只有以矢量绘制的层计费）。
-fn fallback_reason(items: &[&Item], vector_meter: &mut WorkMeter) -> Option<Fallback> {
-    let depth = mask_depth(items);
-    if depth > RENDER_PDF_MAX_MASK_DEPTH {
-        return Some(Fallback::MaskDepth(depth));
-    }
-    let weight = items
-        .iter()
-        .map(|item| item_weight(item))
-        .fold(0, u64::saturating_add);
-    vector_meter
-        .charge(weight)
-        .err()
-        .map(|e| Fallback::VectorBudget {
-            weight,
-            remaining: e.limit - e.used,
-        })
+        .map_err(|e| format!("PDF serialization failed: {e:?}"))
 }
 
 /// 按极性切成 run（保持顺序），去掉排在所有 Dark 之前的 Clear run。
@@ -422,4 +474,163 @@ fn build_path(contours: &[Vec<Q8Point>], close: bool) -> Option<Path> {
         }
     }
     builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use copperlens_geom::expand::ItemOrigin;
+    use copperlens_geom::flatten::grid_order;
+    use copperlens_model::graphics::{ApertureTransform, DCode, SrcPos};
+    use copperlens_model::nm::{Nm, Point};
+
+    use super::*;
+    use crate::render::palette::{Rgb, Style};
+    use crate::render::transform::flatten_tolerance_nm;
+
+    const MM: i64 = 1_000_000;
+    const STYLE: Style = Style {
+        rgb: Rgb(241, 145, 86),
+        alpha: 220,
+    };
+
+    fn item(polarity: Polarity, shape: Shape) -> Item {
+        Item {
+            polarity,
+            shape,
+            origin: ItemOrigin {
+                object: 0,
+                instance: 0,
+                pos: SrcPos {
+                    byte_start: 0,
+                    byte_end: 0,
+                    line: 1,
+                    col: 1,
+                },
+                aperture: None,
+            },
+        }
+    }
+
+    fn circle(diameter: i64) -> Shape {
+        Shape::Circle {
+            center: Point::default(),
+            diameter: Nm(diameter),
+        }
+    }
+
+    fn stroke() -> Shape {
+        Shape::Stroke {
+            from: Point::default(),
+            to: Point {
+                x: Nm(MM),
+                y: Nm(MM),
+            },
+            width: Nm(MM / 10),
+        }
+    }
+
+    fn layer<'a>(items: &[&'a Item]) -> DrawLayer<'a> {
+        DrawLayer {
+            items: items.to_vec(),
+            style: STYLE,
+        }
+    }
+
+    fn circle_points(diameter: i64, tol: i64) -> u64 {
+        u64::from(grid_order((diameter + 1) / 2, tol).n)
+    }
+
+    #[test]
+    fn vector_cost_counts_flattened_points() {
+        let tol = flatten_tolerance_nm(2400);
+        let n = circle_points(100 * MM, tol);
+        assert_eq!(n, 512);
+        let big = item(Polarity::Dark, circle(100 * MM));
+        let line = item(Polarity::Dark, stroke());
+        assert_eq!(vector_cost(&[&big], tol), n + RENDER_PDF_FIGURE_COST);
+        assert_eq!(vector_cost(&[&line], tol), 2 + RENDER_PDF_FIGURE_COST);
+
+        // 带孔光圈：On 圆 + Off 圆，每次 flash 计全部部件 + 一个 Off run 的局部蒙版矩形
+        let parts: Arc<[(Exposure, Shape)]> = Arc::from(vec![
+            (Exposure::On, circle(10 * MM)),
+            (Exposure::Off, circle(5 * MM)),
+        ]);
+        let group = |x: i64| {
+            item(
+                Polarity::Dark,
+                Shape::Group {
+                    key: GroupKey {
+                        aperture: DCode(10),
+                        transform: ApertureTransform::IDENTITY,
+                    },
+                    at: Point { x: Nm(x), y: Nm(0) },
+                    parts: parts.clone(),
+                },
+            )
+        };
+        let (a, b) = (group(0), group(20 * MM));
+        let per_flash = circle_points(10 * MM, tol)
+            + circle_points(5 * MM, tol)
+            + 2 * RENDER_PDF_FIGURE_COST
+            + (4 + RENDER_PDF_FIGURE_COST);
+        assert_eq!(vector_cost(&[&a], tol), per_flash);
+        assert_eq!(
+            vector_cost(&[&a, &b, &big], tol),
+            2 * per_flash + n + RENDER_PDF_FIGURE_COST
+        );
+    }
+
+    #[test]
+    fn plan_fallback_charges_near_layers_first() {
+        let tol = flatten_tolerance_nm(2400);
+        let big = item(Polarity::Dark, circle(100 * MM));
+        let cost = vector_cost(&[&big], tol);
+        // 绘制顺序由远及近：far 在前、near 在后；预算只够一层
+        let layers = [layer(&[&big]), layer(&[&big])];
+        let fallback = plan_fallback(&layers, tol, cost + 1);
+        assert_eq!(fallback[1], None);
+        assert_eq!(
+            fallback[0],
+            Some(Fallback::VectorBudget { cost, remaining: 1 })
+        );
+        // 预算足够时都以矢量绘制
+        assert_eq!(plan_fallback(&layers, tol, 2 * cost), vec![None, None]);
+    }
+
+    #[test]
+    fn plan_fallback_over_budget_layer_falls_back() {
+        let tol = flatten_tolerance_nm(72);
+        let big = item(Polarity::Dark, circle(10_000 * MM));
+        let cost = vector_cost(&[&big], tol);
+        assert_eq!(cost, 1024 + RENDER_PDF_FIGURE_COST);
+        // 蒙版嵌套过深的层不计矢量费用：Dark / Clear 交替 RENDER_PDF_MAX_MASK_DEPTH + 1 次
+        let dark = item(Polarity::Dark, stroke());
+        let clear = item(Polarity::Clear, stroke());
+        let mut deep: Vec<&Item> = Vec::new();
+        for _ in 0..=RENDER_PDF_MAX_MASK_DEPTH {
+            deep.push(&dark);
+            deep.push(&clear);
+        }
+        let layers = [
+            layer(&[&big]),
+            layer(&deep),
+            layer(&[]),
+            layer(&[&big, &big]),
+        ];
+        let fallback = plan_fallback(&layers, tol, cost);
+        assert_eq!(
+            fallback,
+            vec![
+                None,
+                Some(Fallback::MaskDepth(RENDER_PDF_MAX_MASK_DEPTH + 1)),
+                None,
+                Some(Fallback::VectorBudget {
+                    cost: 2 * cost,
+                    remaining: cost
+                }),
+            ]
+        );
+    }
 }

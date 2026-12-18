@@ -1,6 +1,6 @@
 //! 包级预算（SEC-006 / SEC-004）：inspect / query / render 共用一个 `WorkMeter::new(PACKAGE_WEIGHT_MAX)`
-//! 跨层计费；inspect / query 逐层展开并释放图元（峰值堆只有一层）；render 的 Group 像素窗口预算与 PDF
-//! 矢量预算回退。Gerber 层写入 CARGO_TARGET_TMPDIR 下的临时目录，输入传目录（层 path 为
+//! 跨层计费；inspect / query 逐层展开并释放图元（峰值堆只有一层）；render 的栅格像素预算、PDF 矢量
+//! 预算回退、钻孔层预算的 render 域码与 blocked_by id 的可解析性。Gerber 层写入 CARGO_TARGET_TMPDIR 下的临时目录，输入传目录（层 path 为
 //! `<目录名>/<文件名>`）。
 //! 峰值堆用计数分配器统计，全部用例经 Mutex 串行，避免并行分配混入峰值。所有者：TASK-007
 
@@ -11,7 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use copperlens_engine::render::{
+    flatten_tolerance_nm, RENDER_PDF_FIGURE_COST, RENDER_PDF_VECTOR_POINTS_MAX,
+    RENDER_RASTER_PX_MAX,
+};
 use copperlens_engine::{inspect, query, render};
+use copperlens_geom::flatten::grid_order;
 use copperlens_model::nm::Nm;
 use copperlens_spec::envelope::{success_json, CommandOutput};
 use copperlens_spec::request::{
@@ -311,16 +316,63 @@ fn query_peak_heap_is_one_layer() {
     assert_eq!(out["data"]["returned"], 1);
 }
 
+/// 10 mm × 10 mm 的 req.bbox（左下角在原点）。
+fn bbox_10mm() -> Option<BBoxNm> {
+    Some(BBoxNm {
+        x0: Nm(0),
+        y0: Nm(0),
+        x1: Nm(10 * MM),
+        y1: Nm(10 * MM),
+    })
+}
+
+/// 远处 1 mm × 1 mm 的 req.bbox：Gerber 层的图元都不可见。
+fn bbox_far() -> Option<BBoxNm> {
+    let far = Nm(1_000_000_000_000);
+    Some(BBoxNm {
+        x0: far,
+        y0: far,
+        x1: Nm(far.0 + MM),
+        y1: Nm(far.0 + MM),
+    })
+}
+
+/// 能放下 count 次 flash 的 SR 行列数 (nx, ny)。
+fn sr_grid(count: u64) -> (u64, u64) {
+    let nx = count.isqrt() + 1;
+    (nx, count.div_ceil(nx))
+}
+
+/// 单层 Gerber：光圈定义 aperture（如 "C,10X5"）按 SR nx × ny（步长 step mm）flash 一次。
+fn flash_layer(function: &str, aperture: &str, (nx, ny): (u64, u64), step: &str) -> String {
+    format!(
+        "%TF.FileFunction,{function}*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10{aperture}*%\n\
+         %SRX{nx}Y{ny}I{step}J{step}*%\nD10*\nX0Y0D03*\n%SR*%\nM02*\n"
+    )
+}
+
+/// 一条诊断的 id（按 code 与首个 span 的 path 查找，恰好一条）。
+fn diag_id(envelope: &Value, code: &str, path: &str) -> String {
+    let found: Vec<&Value> = diags_with_code(envelope, code)
+        .into_iter()
+        .filter(|d| d["spans"][0]["path"] == path)
+        .collect();
+    assert_eq!(found.len(), 1, "{code} for {path} in {envelope:#}");
+    found[0]["id"].as_str().expect("id").to_owned()
+}
+
 #[test]
-fn render_group_pixel_budget_skips_layer() {
+fn render_raster_pixel_budget_skips_group_layer() {
     let _serial = serial();
     let dir = temp_dir();
-    // 带孔圆光圈（Group）：2540 dpi 下每次 flash 的像素窗口约 1000 × 1000，420 次 > 4e8
+    // 带孔圆光圈（Group）C10X5 @ 2540 dpi：每次 flash 的估计 = 窗口（约 1002²）+ 部件（外圆约
+    // 1003²、孔约 503²）；按偏小的 1000² + 1000² + 500² 推出 flash 数，使总量必然超出
+    let per_flash = 1000 * 1000 + 1000 * 1000 + 500 * 500;
+    let grid = sr_grid(RENDER_RASTER_PX_MAX / per_flash + 1);
     write(
         dir.path(),
         "copper.gbr",
-        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,10X5*%\n\
-         %SRX21Y20I1.0J1.0*%\nD10*\nX0Y0D03*\n%SR*%\nM02*\n",
+        &flash_layer("Copper,L1,Top", "C,10X5", grid, "0.01"),
     );
     let out_dir = temp_dir();
     let req = render_req(
@@ -334,14 +386,8 @@ fn render_group_pixel_budget_skips_layer() {
     let path = rel(&dir, "copper.gbr");
     let entry = layer(&out, &path);
     assert_eq!(entry["skipped"], true, "{out:#}");
-    assert_eq!(
-        entry["blocked_by"],
-        serde_json::json!([format!("render_work_budget_exceeded@{path}:0")])
-    );
-    assert_eq!(
-        diags_with_code(&out, "render_work_budget_exceeded").len(),
-        1
-    );
+    let id = diag_id(&out, "render_work_budget_exceeded", &path);
+    assert_eq!(entry["blocked_by"], serde_json::json!([id]));
     assert!(!out["data"]["sha256"].is_null(), "{out:#}");
     assert!(out_dir.path().join("a.png").is_file());
 }
@@ -350,19 +396,24 @@ fn render_group_pixel_budget_skips_layer() {
 fn pdf_vector_budget_falls_back_to_raster() {
     let _serial = serial();
     let dir = temp_dir();
-    // 16 × 16 次 flash × 4001 = 1_024_256 > 1_000_000
+    // 直径 10 m 的圆 @ 72 dpi：每个 n 点 + FIGURE_COST，圆数刚好超出矢量预算；画布只取 10 mm
+    let n = u64::from(grid_order(5_000_000_000, flatten_tolerance_nm(72)).n);
+    let circles = RENDER_PDF_VECTOR_POINTS_MAX / (n + RENDER_PDF_FIGURE_COST) + 1;
     write(
         dir.path(),
         "copper.gbr",
-        &heavy_layer(1, Some("Copper,L1,Top"), 16, 16, "0.5"),
+        &flash_layer("Copper,L1,Top", "C,10000", sr_grid(circles), "0.01"),
     );
     let out_dir = temp_dir();
-    let req = render_req(
-        dir.path(),
-        out_dir.path().join("a.pdf"),
-        RenderFormat::Pdf,
-        72,
-    );
+    let req = RenderRequest {
+        bbox: bbox_10mm(),
+        ..render_req(
+            dir.path(),
+            out_dir.path().join("a.pdf"),
+            RenderFormat::Pdf,
+            72,
+        )
+    };
     let out = envelope("render", render::run(&req).expect("render"));
 
     assert_eq!(out["ok"], true, "{out:#}");
@@ -374,4 +425,81 @@ fn pdf_vector_budget_falls_back_to_raster() {
         1
     );
     assert!(!out["data"]["sha256"].is_null(), "{out:#}");
+}
+
+/// heavy-1（CopperTop）、heavy-2（CopperBot）与 600_000 孔的钻孔文件：两层 Gerber 用掉
+/// 15_491_872 权重，钻孔层超出包级预算。
+fn drill_budget_dir() -> TempDir {
+    let dir = temp_dir();
+    for (k, function) in [(1, "Copper,L1,Top"), (2, "Copper,L2,Bot")] {
+        write(
+            dir.path(),
+            &format!("heavy-{k}.gbr"),
+            &heavy_layer(k, Some(function), 44, 44, "0.1"),
+        );
+    }
+    let mut drill = String::from(
+        "M48\n;FORMAT={-:-/ absolute / metric / decimal}\n; #@! TF.FileFunction,Plated,1,2,PTH\n\
+         FMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\n",
+    );
+    for k in 0..600_000u32 {
+        writeln!(drill, "X{}.0Y{}.0", k % 1000, k / 1000).expect("write");
+    }
+    drill.push_str("M30\n");
+    write(dir.path(), "holes.drl", &drill);
+    dir
+}
+
+fn drill_budget_req(dir: &Path, out: PathBuf, format: RenderFormat) -> RenderRequest {
+    RenderRequest {
+        bbox: bbox_far(),
+        ..render_req(dir, out, format, 72)
+    }
+}
+
+#[test]
+fn render_drill_budget_uses_render_code() {
+    let _serial = serial();
+    let dir = drill_budget_dir();
+    let out_dir = temp_dir();
+    let req = drill_budget_req(dir.path(), out_dir.path().join("a.png"), RenderFormat::Png);
+    let out = envelope("render", render::run(&req).expect("render"));
+
+    let drill = rel(&dir, "holes.drl");
+    let entry = layer(&out, &drill);
+    assert_eq!(entry["role"], "drill", "{out:#}");
+    assert_eq!(entry["skipped"], true, "{out:#}");
+    let id = diag_id(&out, "render_drill_budget_exceeded", &drill);
+    assert_eq!(entry["blocked_by"], serde_json::json!([id]));
+    let geom_on_drill = diags_with_code(&out, "geom_package_budget_exceeded")
+        .into_iter()
+        .filter(|d| d["spans"][0]["path"] == drill.as_str())
+        .count();
+    assert_eq!(geom_on_drill, 0, "{out:#}");
+}
+
+#[test]
+fn render_blocked_by_ids_resolve() {
+    let _serial = serial();
+    let dir = drill_budget_dir();
+    let out_dir = temp_dir();
+    for (name, format) in [("a.png", RenderFormat::Png), ("a.pdf", RenderFormat::Pdf)] {
+        let req = drill_budget_req(dir.path(), out_dir.path().join(name), format);
+        let out = envelope("render", render::run(&req).expect("render"));
+
+        let ids: Vec<&Value> = out["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .map(|d| &d["id"])
+            .collect();
+        let mut blocked = 0;
+        for entry in out["data"]["layers"].as_array().expect("layers") {
+            for id in entry["blocked_by"].as_array().expect("blocked_by") {
+                assert!(ids.contains(&id), "{id} of {entry:#} in {out:#}");
+                blocked += 1;
+            }
+        }
+        assert!(blocked >= 1, "{out:#}");
+    }
 }
