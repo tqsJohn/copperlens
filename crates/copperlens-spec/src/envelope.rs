@@ -12,7 +12,8 @@
 //! 之类的 RawValue 数字转成浮点文本）。
 
 use copperlens_model::diag::{
-    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, DIAG_RESPONSE_NONBLOCKING_MAX,
+    assign_ids, compact_outputs, sort_diagnostics, CommonCode, Diagnostic,
+    DIAG_RESPONSE_NONBLOCKING_MAX,
 };
 use copperlens_model::error::ErrorCode;
 use copperlens_model::json::AreaQuantum;
@@ -174,10 +175,11 @@ pub fn success_json(command: &str, out: CommandOutput) -> Result<String, Command
 }
 
 /// 信封兜底：按当前顺序保留全部阻断诊断与前 DIAG_RESPONSE_NONBLOCKING_MAX 条不阻断诊断，
-/// 有丢弃时追加一条 diagnostics_truncated。
+/// 有丢弃时追加一条 diagnostics_truncated；保留诊断的 affected_outputs 经 [`compact_outputs`]
+/// 压缩（超过 DIAG_OUTPUTS_LISTED_MAX 个时，同族超过该数的输出写成含 `*` 段的模式）。
 ///
-/// 在 assign_ids 之后执行且只删除不阻断诊断：data 中 Blocked 引用的都是阻断诊断，必然保留，
-/// 保留诊断的 id 不变（不重新分配）。
+/// 在 assign_ids 之后执行且只删除不阻断诊断、只改 affected_outputs：data 中 Blocked 引用的都是
+/// 阻断诊断，必然保留，保留诊断的 id 不变（不重新分配）。
 fn cap_response(diagnostics: &mut Vec<Diagnostic>) {
     let mut nonblocking = 0usize;
     diagnostics.retain(|d| {
@@ -187,6 +189,9 @@ fn cap_response(diagnostics: &mut Vec<Diagnostic>) {
         nonblocking += 1;
         nonblocking <= DIAG_RESPONSE_NONBLOCKING_MAX
     });
+    for d in diagnostics.iter_mut() {
+        compact_outputs(&mut d.affected_outputs);
+    }
     let dropped = nonblocking.saturating_sub(DIAG_RESPONSE_NONBLOCKING_MAX);
     if dropped == 0 {
         return;
@@ -197,7 +202,8 @@ fn cap_response(diagnostics: &mut Vec<Diagnostic>) {
             "{dropped} more non-blocking diagnostic(s) are not listed; the response keeps every blocking diagnostic and the first {DIAG_RESPONSE_NONBLOCKING_MAX} others"
         ),
     );
-    truncated.id = DiagId("diagnostics_truncated@-".to_owned());
+    // 无 span：assign_ids 给出 "diagnostics_truncated@-"（code 只有这一个生产者，不会重复）
+    assign_ids(std::slice::from_mut(&mut truncated));
     diagnostics.push(truncated);
     sort_diagnostics(diagnostics);
 }

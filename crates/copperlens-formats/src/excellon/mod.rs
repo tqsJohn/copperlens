@@ -26,7 +26,8 @@ pub use sidecar::apply_hints;
 use std::collections::BTreeMap;
 
 use copperlens_model::diag::{
-    assign_ids, cap_per_code, sort_diagnostics, DiagId, Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX,
+    assign_ids, cap_per_code, fold_blocking, sort_diagnostics, BlockIndex, DiagId, Diagnostic,
+    ExcellonCode, DIAG_PER_CODE_MAX,
 };
 use copperlens_model::drill::{DrillDoc, Plating, PlatingInfo, Tool};
 use copperlens_model::result::ResultValue;
@@ -58,33 +59,21 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
         .collect();
     sort_diagnostics(&mut diags);
     // 每个 (file, code) 只保留前 DIAG_PER_CODE_MAX 条；阻断诊断只在其输出已被保留者覆盖时截断，
-    // 所以下面的 Blocked 字段只引用保留的诊断且不会丢失阻断来源
-    let (mut diags, suppressed) = cap_per_code(diags, DIAG_PER_CODE_MAX);
-    for group in suppressed {
-        let mut diag = Diagnostic::new(
-            ExcellonCode::DiagnosticsSuppressed,
-            format!(
-                "{} more {} diagnostic(s) in this file are not listed; only the first {DIAG_PER_CODE_MAX} are kept",
-                group.count,
-                group.code.as_str()
-            ),
-        );
-        if let Some(span) = group.first {
-            diag = diag.with_span(span);
-        }
-        diags.push(diag);
-    }
+    // 输出各不相同的阻断诊断在前 DIAG_PER_CODE_MAX 条之后折叠为一条汇总阻断诊断，所以下面的
+    // Blocked 字段只引用保留的诊断且不会丢失阻断来源
+    let (diags, suppressed) = cap_per_code(diags, DIAG_PER_CODE_MAX);
+    let mut diags = fold_blocking(diags, DIAG_PER_CODE_MAX);
+    diags.extend(
+        suppressed
+            .iter()
+            .map(|s| s.to_diagnostic(ExcellonCode::DiagnosticsSuppressed)),
+    );
     sort_diagnostics(&mut diags);
     assign_ids(&mut diags);
 
-    // 阻断 output 的诊断 id（排序后的顺序）
-    let blocked_by = |output: &str| -> Vec<DiagId> {
-        diags
-            .iter()
-            .filter(|d| d.affected_outputs.iter().any(|o| o == output))
-            .map(|d| d.id.clone())
-            .collect()
-    };
+    // 阻断 output 的诊断 id（排序后的顺序），索引一次建成
+    let index = BlockIndex::new(&diags);
+    let blocked_by = |output: &str| index.blocked_by(output);
     let field = |name: &str| format!("file:{path}/{name}");
     let tools_blocked = blocked_by(&field("tools"));
     let tools: BTreeMap<u32, Tool> = exec
@@ -125,6 +114,7 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
         file_attrs: scan.file_attrs,
         hints: Vec::new(),
     };
+    drop(index);
     (Some(doc), diags)
 }
 

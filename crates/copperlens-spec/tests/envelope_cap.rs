@@ -1,5 +1,6 @@
 //! 信封兜底：success_json 保留全部阻断诊断与排序后前 DIAG_RESPONSE_NONBLOCKING_MAX 条不阻断诊断，
-//! 超出时追加一条 diagnostics_truncated；保留诊断的 id 与截断前相同。
+//! 超出时追加一条 diagnostics_truncated；保留诊断的 id 与截断前相同。单条诊断的 affected_outputs
+//! 超过 DIAG_OUTPUTS_LISTED_MAX 时，同族超过该数的输出压缩为含 `*` 段的模式。
 
 use copperlens_model::diag::{assign_ids, sort_diagnostics, CommonCode, Diagnostic};
 use copperlens_model::source::Span;
@@ -98,4 +99,50 @@ fn success_json_below_cap_is_unchanged() {
     let listed = json["diagnostics"].as_array().expect("diagnostics array");
     assert_eq!(listed.len(), 1000);
     assert!(listed.iter().all(|d| d["code"] != "diagnostics_truncated"));
+}
+
+/// 一条阻断诊断，输出为 file:p/hits 与 n 个 file:p/tools/T<k>/diameter。
+fn many_outputs(n: usize) -> Diagnostic {
+    let mut outputs = vec!["file:p/hits".to_owned()];
+    outputs.extend((0..n).map(|k| format!("file:p/tools/T{k}/diameter")));
+    Diagnostic::new(CommonCode::DecimalSyntaxInvalid, "blocking")
+        .with_span(span("p", 3))
+        .blocking(outputs)
+}
+
+fn envelope(diags: Vec<Diagnostic>) -> Value {
+    let out = CommandOutput::new(&serde_json::Map::new(), diags).expect("data serializes");
+    serde_json::from_str(&success_json("inspect", out).expect("envelope")).expect("JSON")
+}
+
+#[test]
+fn success_json_compacts_large_output_families() {
+    let diag = many_outputs(150);
+    let mut reference = vec![diag.clone()];
+    assign_ids(&mut reference);
+    let json = envelope(vec![diag]);
+    assert_eq!(json["status"], "blocked");
+    let listed = json["diagnostics"].as_array().expect("diagnostics array");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], reference[0].id.0.as_str());
+    assert_eq!(
+        listed[0]["affected_outputs"],
+        serde_json::json!(["file:p/hits", "file:p/tools/*/diameter"])
+    );
+}
+
+#[test]
+fn success_json_keeps_short_output_lists() {
+    // file:p/hits + 99 个 tool：共 100 个，逐一保留
+    let diag = many_outputs(99);
+    let expected = diag.affected_outputs.clone();
+    assert_eq!(expected.len(), 100);
+    let json = envelope(vec![diag]);
+    let listed: Vec<&str> = json["diagnostics"][0]["affected_outputs"]
+        .as_array()
+        .expect("affected_outputs array")
+        .iter()
+        .map(|o| o.as_str().expect("string"))
+        .collect();
+    assert_eq!(listed, expected);
 }

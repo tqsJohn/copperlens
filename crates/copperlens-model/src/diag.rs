@@ -12,8 +12,14 @@
 //!  "spans":[..],"candidates":[..],"chosen":null|{"index":..,"source":".."},
 //!  "affected_outputs":[".."],"resolve_with":[..]}
 //! ```
+//!
+//! affected_outputs 列出被本诊断阻断（置为 null）的输出字段。单条诊断的输出超过
+//! [`DIAG_OUTPUTS_LISTED_MAX`] 个时，信封用 [`compact_outputs`] 把同一族（按 `/` 切分的段数与第一段
+//! 都相同）超过该数的输出写成一个含 [`OUTPUT_WILDCARD`]（`*`）段的模式，例如
+//! `file:d.drl/tools/*/diameter`、`layer:a.gbr/apertures/*`；`*` 恰好匹配一段（见 [`output_matches`]）。
+//! 模式是上界：被阻断的确切字段以 data 中为 null 且 Blocked id 指向该诊断者为准。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Serialize, Serializer};
 
@@ -520,4 +526,216 @@ pub fn cap_per_code(diags: Vec<Diagnostic>, max: usize) -> (Vec<Diagnostic>, Vec
     let mut cap = DiagCap::default();
     let kept = diags.into_iter().filter(|d| cap.admit(d, max)).collect();
     (kept, cap.suppressed())
+}
+
+impl Suppressed {
+    /// 本组的 `*_diagnostics_suppressed` 汇总诊断（code 由调用方按域给出）：消息给出被截断的条数、
+    /// 被截断的 code 与保留上限 DIAG_PER_CODE_MAX，有被截断者时以其首个 span 定位。
+    pub fn to_diagnostic(&self, code: impl Into<DiagCode>) -> Diagnostic {
+        let diag = Diagnostic::new(
+            code,
+            format!(
+                "{} more {} diagnostic(s) in this file are not listed; only the first {DIAG_PER_CODE_MAX} are kept",
+                self.count,
+                self.code.as_str()
+            ),
+        );
+        match &self.first {
+            Some(span) => diag.with_span(span.clone()),
+            None => diag,
+        }
+    }
+}
+
+/// 一个 (path, code) 组的折叠状态。
+#[derive(Debug)]
+struct FoldGroup {
+    code: DiagCode,
+    kept: usize,
+    first: Option<Span>,
+    count: u64,
+    outputs: BTreeSet<String>,
+}
+
+/// 按 (首个 span 的 path, code) 分组的阻断诊断折叠器：只折叠、不截断。
+///
+/// 每组前 `max` 条阻断诊断原样保留；其后的阻断诊断不再逐条列出，只把 affected_outputs 并入本组，
+/// [`BlockFolder::finish`] 时每组汇总为一条同 code 的阻断诊断，阻断全部被折叠者的输出。生产方在
+/// assign_ids 之前折叠，被折叠诊断阻断的字段的 Blocked 因此引用汇总诊断的 id。不阻断的诊断原样通过。
+#[derive(Debug)]
+pub struct BlockFolder {
+    max: usize,
+    groups: BTreeMap<(String, &'static str), FoldGroup>,
+}
+
+impl BlockFolder {
+    pub fn new(max: usize) -> BlockFolder {
+        BlockFolder {
+            max,
+            groups: BTreeMap::new(),
+        }
+    }
+
+    /// 登记一条诊断：不阻断的诊断与每组前 max 条阻断诊断返回 `Some(d)`（原样），其余并入本组返回 None。
+    pub fn push(&mut self, d: Diagnostic) -> Option<Diagnostic> {
+        if d.affected_outputs.is_empty() {
+            return Some(d);
+        }
+        let path = d.spans.first().map_or("", |span| span.path.as_str());
+        let group = self
+            .groups
+            .entry((path.to_owned(), d.code.as_str()))
+            .or_insert_with(|| FoldGroup {
+                code: d.code,
+                kept: 0,
+                first: None,
+                count: 0,
+                outputs: BTreeSet::new(),
+            });
+        if group.kept < self.max {
+            group.kept += 1;
+            return Some(d);
+        }
+        let Diagnostic {
+            spans,
+            affected_outputs,
+            ..
+        } = d;
+        if group.count == 0 {
+            group.first = spans.into_iter().next();
+        }
+        group.count += 1;
+        group.outputs.extend(affected_outputs);
+        None
+    }
+
+    /// 每个有折叠的组一条汇总阻断诊断，按组键（path, code）顺序；affected_outputs 为全部被折叠者的
+    /// 输出（BTreeSet 顺序）。
+    pub fn finish(self) -> Vec<Diagnostic> {
+        let max = self.max;
+        self.groups
+            .into_values()
+            .filter(|group| group.count > 0)
+            .map(|group| {
+                let message = format!(
+                    "{} more {} diagnostic(s) in this file are folded into this one; it blocks their \
+                     {} output(s) (only the first {max} are listed individually)",
+                    group.count,
+                    group.code.as_str(),
+                    group.outputs.len()
+                );
+                let diag = Diagnostic::new(group.code, message);
+                let diag = match group.first {
+                    Some(span) => diag.with_span(span),
+                    None => diag,
+                };
+                diag.blocking(group.outputs)
+            })
+            .collect()
+    }
+}
+
+/// 按输入顺序逐条经 [`BlockFolder::push`] 折叠：返回保留的诊断（原顺序）与末尾的各组汇总诊断。
+pub fn fold_blocking(diags: Vec<Diagnostic>, max: usize) -> Vec<Diagnostic> {
+    let mut folder = BlockFolder::new(max);
+    let mut kept: Vec<Diagnostic> = diags.into_iter().filter_map(|d| folder.push(d)).collect();
+    kept.extend(folder.finish());
+    kept
+}
+
+/// 输出字段 → 阻断它的诊断 id：一次遍历全部 affected_outputs 建成，查询 O(1)。
+#[derive(Debug)]
+pub struct BlockIndex<'a> {
+    by_output: HashMap<&'a str, Vec<&'a DiagId>>,
+}
+
+impl<'a> BlockIndex<'a> {
+    pub fn new(diags: &'a [Diagnostic]) -> BlockIndex<'a> {
+        let mut by_output: HashMap<&'a str, Vec<&'a DiagId>> = HashMap::new();
+        for d in diags {
+            for output in &d.affected_outputs {
+                let ids = by_output.entry(output.as_str()).or_default();
+                // 同一诊断重复登记同一输出时只记一次（与按诊断线性扫描的结果相同）
+                if !ids.last().is_some_and(|&last| std::ptr::eq(last, &d.id)) {
+                    ids.push(&d.id);
+                }
+            }
+        }
+        BlockIndex { by_output }
+    }
+
+    /// affected_outputs 登记了 output 的诊断 id，按诊断在切片中的顺序。
+    pub fn blocked_by(&self, output: &str) -> Vec<DiagId> {
+        self.by_output
+            .get(output)
+            .map(|ids| ids.iter().map(|&id| id.clone()).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// 单条诊断逐个列出的 affected_outputs 上限；超过时由 [`compact_outputs`] 把大族写成通配模式。
+pub const DIAG_OUTPUTS_LISTED_MAX: usize = 100;
+
+/// 通配段：在 affected_outputs 模式中恰好匹配一段。
+pub const OUTPUT_WILDCARD: &str = "*";
+
+/// 输出数超过 [`DIAG_OUTPUTS_LISTED_MAX`] 时压缩：按 (按 `/` 切分的段数, 第一段) 分族，成员不超过
+/// 该数的族逐个保留，更多的族在其首个成员的位置换成一个模式（各段位置所有成员相同则取该值，否则取
+/// [`OUTPUT_WILDCARD`]）；结果去重。不超过上限时不变。
+pub fn compact_outputs(outputs: &mut Vec<String>) {
+    if outputs.len() <= DIAG_OUTPUTS_LISTED_MAX {
+        return;
+    }
+    // 每族的成员数与逐段公共值（None = 成员在该段不同）
+    let mut families: HashMap<FamilyKey, (usize, Vec<Option<&str>>)> = HashMap::new();
+    for output in outputs.iter() {
+        let (members, common) = families
+            .entry(family(output))
+            .or_insert_with(|| (0, output.split('/').map(Some).collect()));
+        *members += 1;
+        for (slot, segment) in common.iter_mut().zip(output.split('/')) {
+            if *slot != Some(segment) {
+                *slot = None;
+            }
+        }
+    }
+    let patterns: HashMap<FamilyKey, String> = families
+        .iter()
+        .filter(|(_, (members, _))| *members > DIAG_OUTPUTS_LISTED_MAX)
+        .map(|(&key, (_, common))| {
+            let segments: Vec<&str> = common
+                .iter()
+                .map(|segment| segment.unwrap_or(OUTPUT_WILDCARD))
+                .collect();
+            (key, segments.join("/"))
+        })
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut compacted = Vec::new();
+    for output in outputs.iter() {
+        let item = patterns.get(&family(output)).unwrap_or(output);
+        if seen.insert(item.as_str()) {
+            compacted.push(item.clone());
+        }
+    }
+    *outputs = compacted;
+}
+
+/// [`compact_outputs`] 的族键：(按 `/` 切分的段数, 第一段)。
+type FamilyKey<'a> = (usize, &'a str);
+
+fn family(output: &str) -> FamilyKey<'_> {
+    (
+        output.split('/').count(),
+        output.split('/').next().unwrap_or(""),
+    )
+}
+
+/// pattern 是否匹配 output：段数相同，且每段相等或模式段恰为 [`OUTPUT_WILDCARD`]。
+pub fn output_matches(pattern: &str, output: &str) -> bool {
+    pattern.split('/').count() == output.split('/').count()
+        && pattern
+            .split('/')
+            .zip(output.split('/'))
+            .all(|(p, o)| p == OUTPUT_WILDCARD || p == o)
 }

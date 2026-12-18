@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use copperlens_model::diag::{
     assign_ids, Candidate, Confidence, Diagnostic, Evidence, ExcellonCode, ResolveArg, Stance,
+    DIAG_OUTPUTS_LISTED_MAX,
 };
 use copperlens_model::drill::{Plating, PlatingInfo};
 use copperlens_model::graphics::SrcPos;
@@ -42,11 +43,21 @@ pub(super) fn resolve(
     let mut diags = Vec::new();
     // 与覆盖值不同的第一条文件线索
     let mut replaced: Option<SrcPos> = None;
+    // 线索在 claims 中的下标：文件级（tool 为 None）与按 tool，一次建成
+    let mut file_wide: Vec<usize> = Vec::new();
+    let mut by_tool: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, claim) in claims.iter().enumerate() {
+        match claim.tool {
+            None => file_wide.push(i),
+            Some(t) => by_tool.entry(t).or_default().push(i),
+        }
+    }
     for &(number, pos) in tools {
-        let own: Vec<&PlatingClaim> = claims
-            .iter()
-            .filter(|c| c.tool.is_none_or(|t| t == number))
-            .collect();
+        // 两个有序下标列表归并：与按 claims 顺序过滤 `tool.is_none_or(|t| t == number)` 逐一相同
+        let mut indices: Vec<usize> = file_wide.clone();
+        indices.extend(by_tool.get(&number).into_iter().flatten().copied());
+        indices.sort_unstable();
+        let own: Vec<&PlatingClaim> = indices.iter().map(|&i| &claims[i]).collect();
         let definite: Vec<&PlatingClaim> = own
             .iter()
             .copied()
@@ -214,12 +225,23 @@ fn conflict_diag(
 
 /// excellon_plating_unknown（Info）：TASK-014 合并文件名规则后，对仍为 Unknown 的 tool 输出一条诊断，
 /// resolve_with 给出 drill_plating 的 plated 与 non_plated 两个值。
+///
+/// EC-114：消息只逐个列出前 [`DIAG_OUTPUTS_LISTED_MAX`] 个 tool，更多时其后写
+/// `" and <n> more tool(s)"`；不超过该数时消息与列出全部 tool 相同。不阻断，affected_outputs 恒为空。
 pub fn unknown_plating_diagnostic(path: &str, tools: &[u32]) -> Diagnostic {
-    let list: Vec<String> = tools.iter().map(|t| format!("T{t}")).collect();
+    let listed = &tools[..tools.len().min(DIAG_OUTPUTS_LISTED_MAX)];
+    let mut list = listed
+        .iter()
+        .map(|t| format!("T{t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let omitted = tools.len() - listed.len();
+    if omitted > 0 {
+        list.push_str(&format!(" and {omitted} more tool(s)"));
+    }
     let message = format!(
-        "plating of {} is unknown (no X2 / XNC attribute, generator comment or file name rule); \
-         set drill_plating if it matters",
-        list.join(", ")
+        "plating of {list} is unknown (no X2 / XNC attribute, generator comment or file name rule); \
+         set drill_plating if it matters"
     );
     let span = Span {
         path: path.to_owned(),
