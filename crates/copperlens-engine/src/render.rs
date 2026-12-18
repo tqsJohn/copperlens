@@ -5,11 +5,17 @@
 //! 亮度蒙版）→ 写 req.out。只用展开结果，不做布尔与多边形化（不经 TASK-013 的 compose，region 一律按
 //! nonzero 填充）。
 //!
-//! - 预算：所选层需要同时保留图元，各层（按绘制顺序，再加决定画布的 Profile 层）共用一个
-//!   `WorkMeter::new(PACKAGE_WEIGHT_MAX)`：Gerber 层的展开权重与钻孔层的 hits + 槽孔段数都计入，超出
-//!   的层不绘制（geom_package_budget_exceeded）。宏 / 带孔光圈（Group）每次 flash 的像素窗口面积按
-//!   绘制顺序累计，超过 [`RENDER_GROUP_PX_MAX`] 的层不绘制（render_work_budget_exceeded）；PDF 的矢量
-//!   预算见 [`RENDER_PDF_VECTOR_WEIGHT_MAX`]。
+//! - 预算（都在分配 / 栅格化 / 写内容流之前计费）：
+//!   - 包级：所选层需要同时保留图元，各层（按绘制顺序，再加决定画布的 Profile 层）共用一个
+//!     `WorkMeter::new(PACKAGE_WEIGHT_MAX)`：Gerber 层的展开权重（超出时 geom_package_budget_exceeded，
+//!     由 geom 展开产生）与钻孔层的 hits + 槽孔段数（超出时 render_drill_budget_exceeded）都计入，
+//!     超出的层不绘制；
+//!   - PDF 矢量：先由近及远确定哪些层改为栅格嵌入（蒙版嵌套过深，或展平路径点数超出
+//!     [`RENDER_PDF_VECTOR_POINTS_MAX`]，见 pdf 模块文档）；
+//!   - 栅格：要栅格化的层（PNG 的全部层、PDF 中改为栅格的层）由近及远逐层把全部图元的像素工作量
+//!     估计（`raster::raster_cost`）一次性计入 `WorkMeter::new(RENDER_RASTER_PX_MAX)`，超出的层不
+//!     绘制（render_work_budget_exceeded）。由近及远计费使配额优先留给视角面的层；
+//!   - 预算诊断的 id 经 `load::push_blocking` 取得（与最终的 assign_ids 一致），不手工拼接。
 //!
 //! - 选层：req.layer 为空时取 side 对应叠层（铜层、视角面的阻焊 / 钢网 / 丝印、钻孔、板框）；非空时
 //!   每个值按层 path 或角色名精确匹配，任一值没有匹配的层 → invalid_args。绘制顺序由远及近：
@@ -34,17 +40,14 @@ mod png;
 mod raster;
 mod transform;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::slice;
 
 use copperlens_geom::expand::{Item, ItemOrigin, Shape, WorkMeter, PACKAGE_WEIGHT_MAX};
 use copperlens_model::board::{BoardLayer, BoardModel, LayerContent};
-use copperlens_model::diag::{
-    assign_ids, sort_diagnostics, DiagId, Diagnostic, GeomCode, RenderCode,
-};
+use copperlens_model::diag::{assign_ids, sort_diagnostics, DiagId, Diagnostic, RenderCode};
 use copperlens_model::drill::{DrillDoc, SlotPath};
 use copperlens_model::graphics::{
     BBox, FilePolarity, GerberDoc, ImagePolarity, Polarity, Segment, SrcPos,
@@ -60,17 +63,34 @@ use sha2::{Digest, Sha256};
 
 use self::palette::{layer_style, Style};
 use self::pdf::Fallback;
+use self::raster::raster_cost;
 use self::transform::{CanvasTooLarge, CanvasTransform};
 use crate::load::{
-    dark_centerline_bbox, expand_one, load_board, profile_layers, BBoxJson, LoadedBoard,
+    dark_centerline_bbox, expand_one, load_board, profile_layers, push_blocking, BBoxJson,
+    LoadedBoard,
 };
 
-pub use self::pdf::{RENDER_PDF_MAX_MASK_DEPTH, RENDER_PDF_VECTOR_WEIGHT_MAX};
+pub use self::pdf::{
+    RENDER_PDF_FIGURE_COST, RENDER_PDF_MAX_MASK_DEPTH, RENDER_PDF_VECTOR_POINTS_MAX,
+};
 pub use self::transform::{flatten_tolerance_nm, RENDER_MAX_DIM_PX, RENDER_MAX_PIXELS};
 
-/// 一条 render 命令中 Group 图元（宏 / 带孔光圈）每次 flash 的像素窗口面积之和的上限（按绘制顺序
-/// 逐层累计）；超出的层不绘制。
-pub const RENDER_GROUP_PX_MAX: u64 = 4 * RENDER_MAX_PIXELS;
+/// 一条 render 命令要栅格化的全部图元的像素工作量上限（PNG 的全部层、PDF 中改为栅格的层；估计
+/// 见 raster 模块文档），超出的层不绘制。
+///
+/// 推导（目标：本地栅格化 ≤ 10 s / 命令）：用 d015d74 的 release 二进制渲染 `%ADD10C,50*%` 按
+/// `%SRX{N}Y{N}I0.1J0.1*%` 一次 flash 的输入 @ 254 dpi（每个圆的像素窗口 502² = 252_004），3 次
+/// 墙钟中位数 N = 10 / 20 / 40 / 80 / 160 为 21 / 41 / 107 / 392 / 1526 ms；对 N² · 252_004 做
+/// 最小二乘，斜率 ns_per_px ≈ 0.234（截距约 15 ms，为装载与 PNG 编码；N ≤ 40 时耗时被截距主导，
+/// 故补测 80 / 160）。10 s / 0.234 ns ≈ 4.3e10，向下取 1-2-5 序列为 2e10（本地约 4.7 s；
+/// ubuntu-latest 约慢 1.5–2 倍）。核对：改动后 C50 × SR274×274（估计 1.89e10，在预算内）实测
+/// 4.28 s，SR285×285（估计 2.05e10）在栅格化之前被阻断，0.03 s。描边估计的标定见 raster 模块的
+/// STROKE_ROW_COST。测量机器：Intel Core Ultra 9 185H（WSL2）。
+///
+/// 这是对抗输入的安全上限，合法板在其内：SEC2-002 的 C100 × SR300×300（约 5e11）与 SEC2-003 的
+/// 4000 部件宏 × 64 次 flash（约 1.4e12）在栅格化之前被阻断；三个 fixture 包在 1200 dpi
+/// （`fixture_packages_stay_within_render_budgets`）与 4 层 × 350_000 条走线的铺铜包都不触发。
+pub const RENDER_RASTER_PX_MAX: u64 = 20_000_000_000;
 
 /// 画布超出上限或写文件失败时被置为 null 的输出。
 const SHA256_OUTPUT: &str = "board:board/sha256";
@@ -193,28 +213,45 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
             style: *style,
         })
         .collect();
-    charge_group_pixels(&mut layers, &mut entries, &canvas, &mut diagnostics);
+    // 先确定 PDF 中哪些层改为栅格，再只对要栅格化的层计像素
+    let fallback = match req.format {
+        RenderFormat::Png => vec![None; layers.len()],
+        RenderFormat::Pdf => pdf::plan_fallback(&layers, tol_nm, RENDER_PDF_VECTOR_POINTS_MAX),
+    };
+    let rasterized: Vec<bool> = match req.format {
+        RenderFormat::Png => vec![true; layers.len()],
+        RenderFormat::Pdf => fallback.iter().map(Option::is_some).collect(),
+    };
+    charge_raster_pixels(
+        &mut layers,
+        &mut entries,
+        &rasterized,
+        &canvas,
+        &mut diagnostics,
+    );
     let bytes = match req.format {
         RenderFormat::Png => {
             png::compose_png(&layers, &canvas, tol_nm).map_err(CommandError::internal)?
         }
         RenderFormat::Pdf => {
-            let page = CanvasTransform::points(bbox, req.side);
-            let output = pdf::compose_pdf(&layers, &canvas, &page, tol_nm)
-                .map_err(CommandError::internal)?;
-            for (entry, fallback) in entries.iter_mut().zip(&output.fallback) {
+            for (entry, fallback) in entries.iter_mut().zip(&fallback) {
                 let Some(fallback) = fallback else {
                     continue;
                 };
+                if entry.skipped {
+                    continue;
+                }
                 entry.raster_fallback = true;
                 diagnostics.push(match *fallback {
                     Fallback::MaskDepth(depth) => fallback_diag(&entry.path, depth, &canvas),
-                    Fallback::VectorBudget { weight, remaining } => {
-                        vector_fallback_diag(&entry.path, weight, remaining, &canvas)
+                    Fallback::VectorBudget { cost, remaining } => {
+                        vector_fallback_diag(&entry.path, cost, remaining, &canvas)
                     }
                 });
             }
-            output.bytes
+            let page = CanvasTransform::points(bbox, req.side);
+            pdf::compose_pdf(&layers, &canvas, &page, tol_nm, &fallback)
+                .map_err(CommandError::internal)?
         }
     };
 
@@ -389,22 +426,18 @@ fn drill_items(
         .map(|slot| slot_shape_count(&slot.path))
         .fold(count(hits.len()), u64::saturating_add);
     if let Err(e) = meter.charge(weight) {
-        diagnostics.push(
-            Diagnostic::new(
-                GeomCode::PackageBudgetExceeded,
-                format!(
-                    "drill layer '{path}' needs {weight} weight units but only {} of the command \
-                     budget of {} remain; it is not drawn",
-                    e.limit - e.used,
-                    e.limit
-                ),
-            )
-            .with_span(file_start(path))
-            .blocking([format!("layer:{path}/items")]),
-        );
-        // 与 assign_ids 的结果一致：每个钻孔层至多一条，位置为文件开头
-        let code = GeomCode::PackageBudgetExceeded.as_str();
-        return Err(vec![DiagId(format!("{code}@{path}:0"))]);
+        let diag = Diagnostic::new(
+            RenderCode::DrillBudgetExceeded,
+            format!(
+                "drill layer '{path}' needs {weight} weight units but only {} of the command \
+                 budget of {} remain; it is not drawn",
+                e.limit - e.used,
+                e.limit
+            ),
+        )
+        .with_span(file_start(path))
+        .blocking([format!("layer:{path}/items")]);
+        return Err(push_blocking(diagnostics, diag));
     }
     let diameter = |tool: u32| {
         doc.tools
@@ -443,50 +476,53 @@ fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// Group 像素预算：按绘制顺序累计每层 Group 图元像素窗口（与栅格化时的 `pixel_window` 相同）的面积，
-/// 整层一次向 `WorkMeter::new(RENDER_GROUP_PX_MAX)` 计费；超出的层清空图元、不绘制（PNG 与 PDF 的
-/// 栅格回退都受约束）。
-fn charge_group_pixels(
+/// 栅格像素预算：由近及远遍历要栅格化（rasterized 为 true）的非空层，每层把全部图元的
+/// [`raster_cost`] 之和一次性向 `WorkMeter::new(RENDER_RASTER_PX_MAX)` 计费；超出的层清空图元、
+/// 不绘制（render_work_budget_exceeded 阻断 `layer:<path>/image`，再出 render_layer_skipped）。
+fn charge_raster_pixels(
     layers: &mut [DrawLayer<'_>],
     entries: &mut [LayerEntry],
+    rasterized: &[bool],
     canvas: &CanvasTransform,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut meter = WorkMeter::new(RENDER_GROUP_PX_MAX);
-    for (layer, entry) in layers.iter_mut().zip(entries) {
+    let mut meter = WorkMeter::new(RENDER_RASTER_PX_MAX);
+    for ((layer, entry), _) in layers
+        .iter_mut()
+        .zip(entries.iter_mut())
+        .zip(rasterized)
+        .rev()
+        .filter(|(_, rasterized)| **rasterized)
+    {
+        if layer.items.is_empty() {
+            continue;
+        }
+        // GroupKey 只在一个文件内有意义：部件估计的缓存每层一份
+        let mut parts = HashMap::new();
         let px = layer
             .items
             .iter()
-            .filter(|item| matches!(item.shape, Shape::Group { .. }))
-            .filter_map(|item| canvas.pixel_window(item.bbox()))
-            .map(|(x0, y0, x1, y1)| u64::from(x1 - x0) * u64::from(y1 - y0))
+            .map(|item| raster_cost(item, canvas, &mut parts))
             .fold(0, u64::saturating_add);
         let Err(e) = meter.charge(px) else {
             continue;
         };
         let path = &entry.path;
         layer.items.clear();
-        diagnostics.push(
-            Diagnostic::new(
-                RenderCode::WorkBudgetExceeded,
-                format!(
-                    "layer '{path}' would composite {px} pixels of macro / hole apertures, over \
-                     the remaining render budget of {} (total {RENDER_GROUP_PX_MAX}); it is not \
-                     drawn",
-                    e.limit - e.used
-                ),
-            )
-            .with_span(file_start(path))
-            .blocking([format!("layer:{path}/image")]),
-        );
-        // 与 assign_ids 的结果一致：每层至多一条，位置为文件开头
-        let id = DiagId(format!(
-            "{}@{path}:0",
-            RenderCode::WorkBudgetExceeded.as_str()
-        ));
-        diagnostics.push(skipped_diag(path, slice::from_ref(&id)));
+        let diag = Diagnostic::new(
+            RenderCode::WorkBudgetExceeded,
+            format!(
+                "layer '{path}' would rasterize about {px} pixels, over the remaining render \
+                 budget of {} (total {RENDER_RASTER_PX_MAX}); it is not drawn",
+                e.limit - e.used
+            ),
+        )
+        .with_span(file_start(path))
+        .blocking([format!("layer:{path}/image")]);
+        let ids = push_blocking(diagnostics, diag);
+        diagnostics.push(skipped_diag(path, &ids));
         entry.skipped = true;
-        entry.blocked_by = vec![id];
+        entry.blocked_by = ids;
     }
 }
 
@@ -670,19 +706,20 @@ fn fallback_diag(path: &str, depth: usize, canvas: &CanvasTransform) -> Diagnost
 
 fn vector_fallback_diag(
     path: &str,
-    weight: u64,
+    cost: u64,
     remaining: u64,
     canvas: &CanvasTransform,
 ) -> Diagnostic {
     Diagnostic::new(
         RenderCode::PdfVectorBudgetFallback,
         format!(
-            "layer '{path}' has {weight} weight units of vector content, over the remaining PDF \
-             vector budget of {remaining} (total {RENDER_PDF_VECTOR_WEIGHT_MAX}); it is embedded \
-             as a {}x{} pixel raster at {} dpi",
-            canvas.width_px(),
-            canvas.height_px(),
-            canvas.dpi()
+            "layer '{path}' needs {cost} vector cost units (path points + \
+             {RENDER_PDF_FIGURE_COST} per figure), over the remaining PDF vector budget of \
+             {remaining} (total {RENDER_PDF_VECTOR_POINTS_MAX}); it is embedded as a {w}x{h} \
+             pixel raster at {dpi} dpi",
+            w = canvas.width_px(),
+            h = canvas.height_px(),
+            dpi = canvas.dpi()
         ),
     )
     .with_span(file_start(path))
