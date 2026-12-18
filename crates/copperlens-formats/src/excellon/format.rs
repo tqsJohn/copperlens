@@ -572,7 +572,7 @@ fn consequence(
     ];
     values
         .into_iter()
-        .filter_map(|(key, value)| Some((key.to_owned(), ConsequenceValue::Int(value?.0))))
+        .filter_map(|(key, value)| Some((key.to_owned(), ConsequenceValue::int(value?.0)?)))
         .collect()
 }
 

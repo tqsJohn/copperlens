@@ -166,8 +166,13 @@ fn candidate(board: &BoardModel, index: usize, geometry: Option<&LayerGeometry>)
     let mut consequence = BTreeMap::new();
     if let Some(bbox) = geometry.and_then(|g| g.centerline) {
         if let (Some(width), Some(height)) = (bbox.width(), bbox.height()) {
-            consequence.insert("width_nm".to_owned(), ConsequenceValue::Int(width.0));
-            consequence.insert("height_nm".to_owned(), ConsequenceValue::Int(height.0));
+            if let (Some(w), Some(h)) = (
+                ConsequenceValue::int(width.0),
+                ConsequenceValue::int(height.0),
+            ) {
+                consequence.insert("width_nm".to_owned(), w);
+                consequence.insert("height_nm".to_owned(), h);
+            }
         }
     }
     Candidate {

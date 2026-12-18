@@ -145,7 +145,8 @@ struct ErrorEnvelope<'a> {
 /// 成功信封的紧凑 JSON：先 sort_diagnostics + assign_ids，再由 [`cap_response`] 限制不阻断诊断
 /// 的条数，status 由 [`status_of`] 决定。
 ///
-/// 诊断序列化可能失败（如 ConsequenceValue::Int 超出 2^53−1），此时返回 internal 错误。
+/// consequence 中越界的整数在序列化时被省略；其他整数由生产方保证在 JSON 安全范围内，
+/// 序列化失败视为 internal。
 pub fn success_json(command: &str, out: CommandOutput) -> Result<String, CommandError> {
     let CommandOutput {
         data,

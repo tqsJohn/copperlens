@@ -434,6 +434,33 @@ fn consequence_value_is_untagged() {
 }
 
 #[test]
+fn consequence_int_constructor_is_checked() {
+    assert_eq!(
+        ConsequenceValue::int(9_007_199_254_740_991),
+        Some(ConsequenceValue::Int(9_007_199_254_740_991))
+    );
+    assert_eq!(
+        ConsequenceValue::int(-9_007_199_254_740_991),
+        Some(ConsequenceValue::Int(-9_007_199_254_740_991))
+    );
+    assert_eq!(ConsequenceValue::int(9_007_199_254_740_992), None);
+    assert_eq!(ConsequenceValue::int(i64::MIN), None);
+}
+
+#[test]
+fn candidate_omits_out_of_range_consequence_int() {
+    let mut c = candidate("mm");
+    c.consequence = BTreeMap::from([
+        ("a".to_owned(), ConsequenceValue::Int(1)),
+        ("b".to_owned(), ConsequenceValue::Int(9_007_199_254_740_992)),
+        ("c".to_owned(), ConsequenceValue::Text("x".to_owned())),
+    ]);
+    let text = json(&c);
+    assert!(text.contains(r#""consequence":{"a":1,"c":"x"}"#), "{text}");
+    assert!(!text.contains(r#""b""#), "{text}");
+}
+
+#[test]
 fn result_value_serialization() {
     assert_eq!(json(&ResultValue::<Nm>::Blocked(vec![])), "null");
     let blocked: ResultValue<Nm> = ResultValue::Blocked(vec![DiagId("x@-".to_owned())]);

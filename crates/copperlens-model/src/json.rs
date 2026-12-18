@@ -26,6 +26,14 @@ pub fn checked_json_int(v: i64) -> Option<i64> {
         .then_some(v)
 }
 
+/// L3 几何坐标（nm）的绝对值上限：2^53−1 的一半，任意两坐标之差也是 JSON 安全整数（G2）。
+pub const JSON_SAFE_COORD_MAX: i64 = JSON_SAFE_INT_MAX / 2;
+
+/// |v| ≤ [`JSON_SAFE_COORD_MAX`] 时为 true。
+pub fn coord_in_json_range(v: i64) -> bool {
+    (-JSON_SAFE_COORD_MAX..=JSON_SAFE_COORD_MAX).contains(&v)
+}
+
 /// 序列化 JSON 整数；越界时返回错误 `json_integer_out_of_range`（Nm 与 ConsequenceValue::Int 共用）。
 pub(crate) fn serialize_json_int<S: Serializer>(v: i64, serializer: S) -> Result<S::Ok, S::Error> {
     match checked_json_int(v) {

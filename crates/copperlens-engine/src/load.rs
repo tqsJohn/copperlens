@@ -41,9 +41,9 @@ use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, Layer
 use copperlens_model::diag::{
     assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, LayerCode,
 };
-use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath};
+use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{BBox, ObjectKind, Polarity, Segment, SrcPos};
-use copperlens_model::json::JSON_SAFE_INT_MAX;
+use copperlens_model::json::coord_in_json_range as json_coord_ok;
 use copperlens_model::layer::{parse_layer_role_override, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
@@ -61,9 +61,9 @@ const LAYER_ROLE: &str = "layer_role";
 const REGION_FILL: &str = "region_fill";
 const REGION_FILL_VALUES: [&str; 3] = ["nonzero", "evenodd", "skip"];
 
-/// L3 几何坐标（nm）的绝对值上限：坐标限制在 2^53−1 的一半以内，任意两坐标之差（bbox 宽高、
-/// 板框尺寸）也是 JSON 安全整数（G2）。超出的层几何在 L2→L3 边界被阻断。
-pub const JSON_SAFE_COORD_MAX: i64 = JSON_SAFE_INT_MAX / 2;
+/// L3 几何坐标（nm）的绝对值上限（定义在 `copperlens_model::json`）：超出的层几何在 L2→L3
+/// 边界被阻断。
+pub use copperlens_model::json::JSON_SAFE_COORD_MAX;
 
 /// 装载结果：L2 模型与装载过程的全部诊断（已排序并分配 id）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,10 +141,11 @@ pub fn load_board(
         let (claims, claim_diags, paths_redacted) = claims_from_job(&file.path, doc, &layer_paths);
         job_claims = claims;
         diagnostics.extend(claim_diags);
-        let (facts, facts_redacted) = job_facts(&file.path, doc);
+        let (mut facts, facts_redacted) = job_facts(&file.path, doc);
         if paths_redacted || facts_redacted {
             diagnostics.push(job_pii_diag(&file.path));
         }
+        diagnostics.extend(guard_job_json_range(&file.path, &mut facts));
         job = Some(facts);
     }
 
@@ -271,7 +272,7 @@ pub(crate) fn json_range_guard(path: &str, items: &[Item]) -> Option<Diagnostic>
 }
 
 fn coord_in_json_range(v: Nm) -> bool {
-    (-JSON_SAFE_COORD_MAX..=JSON_SAFE_COORD_MAX).contains(&v.0)
+    json_coord_ok(v.0)
 }
 
 fn point_in_json_range(p: Point) -> bool {
@@ -519,6 +520,42 @@ fn job_facts(path: &str, doc: &GbrJobDoc) -> (JobFacts, bool) {
     (facts, redacted)
 }
 
+/// gbrjob 板级长度的 JSON 整数界检查（G2）：size_x / size_y / board_thickness 超出
+/// ±[`JSON_SAFE_COORD_MAX`] 者置为 None，并出一条阻断 `board:board/job/<field>` 的
+/// json_integer_out_of_range；都在范围内时为 None。
+fn guard_job_json_range(path: &str, facts: &mut JobFacts) -> Option<Diagnostic> {
+    let mut fields = Vec::new();
+    for (field, value) in [
+        ("size_x", &mut facts.size_x),
+        ("size_y", &mut facts.size_y),
+        ("board_thickness", &mut facts.board_thickness),
+    ] {
+        if value.is_some_and(|v| !coord_in_json_range(v)) {
+            *value = None;
+            fields.push(field);
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let outputs: Vec<String> = fields
+        .iter()
+        .map(|field| format!("board:board/job/{field}"))
+        .collect();
+    Some(
+        Diagnostic::new(
+            CommonCode::JsonIntegerOutOfRange,
+            format!(
+                "job file '{path}' declares {} beyond ±{JSON_SAFE_COORD_MAX} nm, which cannot be \
+                 reported as JSON integers (G2); they are reported as null",
+                fields.join(", ")
+            ),
+        )
+        .with_span(file_start(path))
+        .blocking(outputs),
+    )
+}
+
 fn job_pii_diag(path: &str) -> Diagnostic {
     Diagnostic::new(
         LayerCode::PiiRedacted,
@@ -618,9 +655,10 @@ fn profile_outline(layers: &[BoardLayer]) -> Option<BBox> {
     dark_centerline_bbox(expanded.items.known()?)
 }
 
-/// L2→L3 边界的钻孔 JSON 整数界检查（G2）：hits 与 slots 都为 Known 的钻孔层，任一孔心 / 槽孔
-/// 路径点坐标或 Known 孔径超出 ±[`JSON_SAFE_COORD_MAX`] 时出 json_integer_out_of_range，并把
-/// hits、slots 与越界 tool 的 diameter 置为 Blocked。
+/// L2→L3 边界的钻孔 JSON 整数界检查（G2）：Known 孔径（与 hits / slots 是否被阻断无关）或孔 /
+/// 槽孔的墨迹包围盒（[`hole_bbox`] / [`slot_bbox`]）超出 ±[`JSON_SAFE_COORD_MAX`] 时出
+/// json_integer_out_of_range，并把原为 Known 的 hits、slots 与越界 tool 的 diameter 置为 Blocked
+/// （原为 Blocked 的 hits / slots 保持原 id）。
 fn guard_drill_json_range(layers: &mut [BoardLayer], layer_diags: &mut [Vec<Diagnostic>]) {
     for (layer, diags) in layers.iter_mut().zip(layer_diags) {
         let LayerContent::Drill(doc) = &mut layer.content else {
@@ -630,81 +668,80 @@ fn guard_drill_json_range(layers: &mut [BoardLayer], layer_diags: &mut [Vec<Diag
             continue;
         };
         let ids = push_blocking(diags, diag);
-        doc.hits = ResultValue::Blocked(ids.clone());
-        doc.slots = ResultValue::Blocked(ids.clone());
+        if doc.hits.known().is_some() {
+            doc.hits = ResultValue::Blocked(ids.clone());
+        }
+        if doc.slots.known().is_some() {
+            doc.slots = ResultValue::Blocked(ids.clone());
+        }
         for tool in doc.tools.values_mut() {
-            if tool
-                .diameter
-                .known()
-                .is_some_and(|d| !coord_in_json_range(*d))
-            {
+            if diameter_beyond_json_range(tool) {
                 tool.diameter = ResultValue::Blocked(ids.clone());
             }
         }
     }
 }
 
+/// tool 的孔径为 Known 且超出 ±[`JSON_SAFE_COORD_MAX`]。
+fn diameter_beyond_json_range(tool: &Tool) -> bool {
+    tool.diameter
+        .known()
+        .is_some_and(|d| !coord_in_json_range(*d))
+}
+
 /// 钻孔层的越界诊断（见 [`guard_drill_json_range`]）；span 为第一个越界对象（先 tools，再 hits、
 /// slots），都在范围内时为 None。
 fn drill_json_range_diag(path: &str, doc: &DrillDoc) -> Option<Diagnostic> {
-    let (Some(hits), Some(slots)) = (doc.hits.known(), doc.slots.known()) else {
-        return None;
+    let diameter = |tool: u32| {
+        doc.tools
+            .get(&tool)
+            .and_then(|t| t.diameter.known().copied())
     };
-    let far_tools: Vec<u32> = doc
+    let far_tools: Vec<&Tool> = doc
         .tools
         .values()
-        .filter(|t| t.diameter.known().is_some_and(|d| !coord_in_json_range(*d)))
-        .map(|t| t.number)
+        .filter(|t| diameter_beyond_json_range(t))
         .collect();
-    let first = doc
-        .tools
-        .values()
-        .find(|t| far_tools.contains(&t.number))
+    let hits = doc.hits.known();
+    let slots = doc.slots.known();
+    let far_hit = hits.and_then(|hits| {
+        hits.iter()
+            .find(|h| !bbox_in_json_range(hole_bbox(h.at, diameter(h.tool), h.pos)))
+    });
+    let far_slot = slots.and_then(|slots| {
+        slots
+            .iter()
+            .find(|s| !bbox_in_json_range(slot_bbox(&s.path, diameter(s.tool), s.pos)))
+    });
+    let first = far_tools
+        .first()
         .map(|t| t.pos)
-        .or_else(|| {
-            hits.iter()
-                .find(|h| !point_in_json_range(h.at))
-                .map(|h| h.pos)
-        })
-        .or_else(|| {
-            slots
-                .iter()
-                .find(|s| !slot_in_json_range(&s.path))
-                .map(|s| s.pos)
-        })?;
-    let mut outputs = vec![format!("file:{path}/hits"), format!("file:{path}/slots")];
+        .or(far_hit.map(|h| h.pos))
+        .or(far_slot.map(|s| s.pos))?;
+    let mut outputs = Vec::with_capacity(far_tools.len() + 2);
+    if hits.is_some() {
+        outputs.push(format!("file:{path}/hits"));
+    }
+    if slots.is_some() {
+        outputs.push(format!("file:{path}/slots"));
+    }
     outputs.extend(
         far_tools
             .iter()
-            .map(|n| format!("file:{path}/tools/T{n}/diameter")),
+            .map(|t| format!("file:{path}/tools/T{}/diameter", t.number)),
     );
     Some(
         Diagnostic::new(
             CommonCode::JsonIntegerOutOfRange,
             format!(
-                "drill file '{path}' has a hole position or diameter beyond \
-                 ±{JSON_SAFE_COORD_MAX} nm; hits and slots are blocked"
+                "drill file '{path}' has a hole, slot or diameter beyond ±{JSON_SAFE_COORD_MAX} \
+                 nm, which cannot be reported as JSON integers (G2); the affected outputs are \
+                 blocked"
             ),
         )
         .with_span(first.to_span(path))
         .blocking(outputs),
     )
-}
-
-/// 槽孔路径的全部点（Line 两端；Route 起点、各段终点与圆弧圆心）都在 JSON 坐标范围内。
-fn slot_in_json_range(path: &SlotPath) -> bool {
-    match path {
-        SlotPath::Line { from, to } => point_in_json_range(*from) && point_in_json_range(*to),
-        SlotPath::Route { start, segments } => {
-            point_in_json_range(*start)
-                && segments.iter().all(|segment| match segment {
-                    Segment::Line { to } => point_in_json_range(*to),
-                    Segment::Arc(arc) => {
-                        point_in_json_range(arc.end) && point_in_json_range(arc.center)
-                    }
-                })
-        }
-    }
 }
 
 /// 铜层（角色已知）顶层 flash 对象的位置（L2，不展开）。
