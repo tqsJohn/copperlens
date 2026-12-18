@@ -8,7 +8,10 @@
 //!   W = W_self + W_cross（叶检查 + 行桶访问）；
 //! - 线距只依赖合成（PERF2-003），面积需要合成 + 证书。
 //!
-//! 各项用整数权重折算成 tick（参考机 release 上的预测 ns）与字节，与 [`Limits`] 比较（[`admit`]）。
+//! 各项用整数权重折算成 tick（参考机 release 上的预测 ns）与字节。预测只用于单层准入：与 [`Limits`]
+//! 的单层 tick / 字节上限比较（[`admit`]）；包级（一条命令的累计 tick）不扣预测，而在层测完后按实际
+//! 工作量结算（[`settle`]：合成按估计的 E + F + 2X，证书按证书边与 [`CertStats::work`] 的实际计数，
+//! 与权重拟合口径相同），已结算余量 > 0 时后续层照常准入（PERF3-003）。
 //! 估计在 compose 分配之前完成，逐级早退：① 解析上界 Σ [`shape_vertex_bound`]（圆弧按扫角计，
 //! PERF2-004）；② 每个平移不变的模板（同直径圆、同 (宽, dx, dy) 走线、同相对端点的圆弧走线、
 //! 同 GroupKey 的 Group）只多边形化一次，得到与 polygonize 一致的边数（ARCH2-004）、Σ|dx|、凸性与
@@ -70,7 +73,7 @@ use copperlens_geom::polygon::{polygonize, ScaledPoint, SCALE_S};
 use copperlens_model::graphics::{Arc, ArcDir, BBox, Polarity, Segment};
 use copperlens_model::nm::{Nm, Point};
 
-use super::certificate::{template_winding_visits, RowProfile};
+use super::certificate::{template_winding_visits, CertStats, RowProfile};
 use super::config::{
     CERT_WORK_MAX, MEASURE_BYTES_PER_CERT_EDGE, MEASURE_BYTES_PER_OVERLAY_UNIT,
     MEASURE_LAYER_BYTES_MAX, MEASURE_LAYER_TICKS_MAX, MEASURE_PACKAGE_TICKS_MAX,
@@ -685,14 +688,14 @@ pub(super) struct Admission {
     pub spacing: Verdict,
 }
 
-/// 按阶段准入（纯函数，除 meter 计费外无副作用）：线距只看合成项；面积看合成 + 证书项，合成不可行
-/// 时面积按同一原因拒绝。包级按 total = [有一项可行] 合成 tick + [面积可行] 证书 tick 一次计费；
-/// 失败时若线距可行，只放弃面积再计合成 tick，仍失败则两者都按包级拒绝。
+/// 按阶段准入（纯函数，不计费）：线距只看合成项；面积看合成 + 证书项，合成不可行时面积按同一原因
+/// 拒绝。预测只用于单层准入；包级只看已结算的实际工作量（[`settle`]）：meter 仍有余量（> 0）即准入，
+/// 耗尽时可行的字段按包级拒绝（needed 为预测 tick：面积为合成 + 证书，线距为合成；remaining 为 0）。
 pub(super) fn admit(
     cost: &LayerCost,
     area: bool,
     spacing: bool,
-    meter: &mut WorkMeter,
+    meter: &WorkMeter,
     limits: &Limits,
 ) -> Admission {
     let compose_ticks = cost.compose_ticks();
@@ -720,28 +723,44 @@ pub(super) fn admit(
         area: verdict(area, area_refusal),
         spacing: verdict(spacing, compose_refusal),
     };
-    let area_run = out.area == Verdict::Run;
-    let spacing_run = out.spacing == Verdict::Run;
-    if !area_run && !spacing_run {
-        return out;
-    }
-    let total = if area_run { area_ticks } else { compose_ticks };
-    let package = |needed: u64, meter: &WorkMeter| {
-        Verdict::Refused(Refusal::Package {
-            needed,
-            remaining: meter.remaining(),
-        })
-    };
-    if meter.charge(total).is_ok() {
-        return out;
-    }
-    if area_run {
-        out.area = package(total, meter);
-    }
-    if spacing_run && (!area_run || meter.charge(compose_ticks).is_err()) {
-        out.spacing = package(compose_ticks, meter);
+    if meter.remaining() == 0 {
+        let package = |needed: u64| {
+            Verdict::Refused(Refusal::Package {
+                needed,
+                remaining: 0,
+            })
+        };
+        if out.area == Verdict::Run {
+            out.area = package(area_ticks);
+        }
+        if out.spacing == Verdict::Run {
+            out.spacing = package(compose_ticks);
+        }
     }
     out
+}
+
+/// 层测完后按实际工作量结算包级 tick，口径与权重拟合一致：合成按估计的 E + F + 2X（composed 时；
+/// i_overlay 不暴露交点数，[`MEASURE_TICKS_PER_OVERLAY_UNIT`] 按估计量拟合），证书按
+/// [`MEASURE_TICKS_PER_CERT_EDGE`]·(E + X_cert) + [`MEASURE_TICKS_PER_WINDING_VISIT`]·
+/// [`CertStats::work`]（cert 为证书运行时的实际计数，含闸门触发时停止前的计数）。meter 只计到剩余
+/// 为止（耗尽后的层按包级拒绝）；返回未截断的结算 tick。
+pub(super) fn settle(
+    cost: &LayerCost,
+    composed: bool,
+    cert: Option<&CertStats>,
+    meter: &mut WorkMeter,
+) -> u64 {
+    let compose = if composed { cost.compose_ticks() } else { 0 };
+    let certificate = cert.map_or(0, |s| {
+        MEASURE_TICKS_PER_CERT_EDGE
+            .saturating_mul(cost.cert_edges())
+            .saturating_add(MEASURE_TICKS_PER_WINDING_VISIT.saturating_mul(s.work()))
+    });
+    let ticks = compose.saturating_add(certificate);
+    let charged = meter.charge(ticks.min(meter.remaining()));
+    debug_assert!(charged.is_ok());
+    ticks
 }
 
 /// 单层上限：tick 先于字节判定；估计不完整（早退）时部分值必已越线，按 tick 记。
@@ -807,13 +826,13 @@ mod tests {
     use copperlens_model::nm::{Nm, Point};
 
     use super::{
-        admit, fragments, fragments_for, layer_cost, layer_cost_counted, shape_vertex_bound,
-        template, template_key, LayerCost, Limits, Refusal, Verdict,
+        admit, fragments, fragments_for, layer_cost, layer_cost_counted, settle,
+        shape_vertex_bound, template, template_key, LayerCost, Limits, Refusal, Verdict,
     };
-    use crate::measure::certificate::certify_stats;
+    use crate::measure::certificate::{certify_stats, CertStats};
     use crate::measure::config::{
         CERT_WORK_MAX, MEASURE_BYTES_PER_OVERLAY_UNIT, MEASURE_LAYER_BYTES_MAX,
-        MEASURE_LAYER_TICKS_MAX, MEASURE_TICKS_PER_WINDING_VISIT,
+        MEASURE_LAYER_TICKS_MAX, MEASURE_TICKS_PER_CERT_EDGE, MEASURE_TICKS_PER_WINDING_VISIT,
     };
 
     const MM: i64 = 1_000_000;
@@ -1348,27 +1367,28 @@ mod tests {
             ..unit_cost()
         };
         assert!(cost.compose_ticks() <= MEASURE_LAYER_TICKS_MAX);
-        let mut meter = WorkMeter::new(u64::MAX);
-        let both = admit(&cost, true, true, &mut meter, &Limits::DEFAULT);
+        let meter = WorkMeter::new(u64::MAX);
+        let both = admit(&cost, true, true, &meter, &Limits::DEFAULT);
         assert!(matches!(
             both.area,
             Verdict::Refused(Refusal::LayerTicks { .. })
         ));
         assert_eq!(both.spacing, Verdict::Run);
-        assert_eq!(meter.used(), cost.compose_ticks());
+        // admit 不计费：包级按实际结算（settle）
+        assert_eq!(meter.used(), 0);
 
-        let mut meter = WorkMeter::new(u64::MAX);
-        let area_only = admit(&cost, true, false, &mut meter, &Limits::DEFAULT);
+        let meter = WorkMeter::new(u64::MAX);
+        let area_only = admit(&cost, true, false, &meter, &Limits::DEFAULT);
         assert!(matches!(area_only.area, Verdict::Refused(_)));
         assert_eq!(area_only.spacing, Verdict::NotWanted);
         assert_eq!(meter.used(), 0);
     }
 
     #[test]
-    fn package_ticks_meter_blocks_third_layer() {
+    fn package_admits_while_settled_work_remains() {
         let cost = unit_cost();
         let t = cost.compose_ticks();
-        // 与“上限 500 / 1000、每层 400”同比例：单层 5t/4、包级 5t/2、每层 t
+        // 与“上限 500 / 1000、每层 400”同比例：单层 5t/4、包级 5t/2、每层结算 t
         let limits = Limits {
             layer_ticks: 5 * t / 4,
             layer_bytes: u64::MAX,
@@ -1376,17 +1396,58 @@ mod tests {
             cert_work_max: u64::MAX,
         };
         let mut meter = WorkMeter::new(limits.package_ticks);
-        let mut admit_one = || admit(&cost, false, true, &mut meter, &limits).spacing;
-        assert_eq!(admit_one(), Verdict::Run);
-        assert_eq!(admit_one(), Verdict::Run);
+        for _ in 0..3 {
+            assert_eq!(
+                admit(&cost, false, true, &meter, &limits).spacing,
+                Verdict::Run
+            );
+            assert_eq!(settle(&cost, true, None, &mut meter), t);
+        }
+        // 第 3 层的结算被截到剩余的 t/2
+        assert_eq!(meter.used(), 5 * t / 2);
         assert_eq!(
-            admit_one(),
+            admit(&cost, false, true, &meter, &limits).spacing,
             Verdict::Refused(Refusal::Package {
                 needed: t,
-                remaining: 5 * t / 2 - 2 * t,
+                remaining: 0,
             })
         );
-        assert_eq!(meter.used(), 2 * t);
+        assert_eq!(meter.used(), 5 * t / 2);
+    }
+
+    #[test]
+    fn settle_charges_actual_certificate_work() {
+        // 预测的环绕访问很大，结算只看证书的实际计数
+        let cost = LayerCost {
+            edges: 1_000,
+            cert_crossings: 20,
+            winding_self: u64::MAX / 4,
+            ..unit_cost()
+        };
+        let w = 123_456;
+        let stats = CertStats {
+            winding_visits: w,
+            ..CertStats::default()
+        };
+        let expected = cost.compose_ticks()
+            + MEASURE_TICKS_PER_CERT_EDGE * (1_000 + 20)
+            + MEASURE_TICKS_PER_WINDING_VISIT * w;
+
+        let mut meter = WorkMeter::new(u64::MAX);
+        assert_eq!(settle(&cost, true, Some(&stats), &mut meter), expected);
+        assert_eq!(meter.used(), expected);
+
+        // 包级剩余不足：只计到剩余，返回值不截断
+        let mut meter = WorkMeter::new(expected / 2);
+        assert_eq!(settle(&cost, true, Some(&stats), &mut meter), expected);
+        assert_eq!(meter.used(), expected / 2);
+        assert_eq!(meter.remaining(), 0);
+
+        // 未合成、未跑证书：不计费；只合成：只计合成
+        let mut meter = WorkMeter::new(u64::MAX);
+        assert_eq!(settle(&cost, false, None, &mut meter), 0);
+        assert_eq!(settle(&cost, true, None, &mut meter), cost.compose_ticks());
+        assert_eq!(meter.used(), cost.compose_ticks());
     }
 
     #[test]

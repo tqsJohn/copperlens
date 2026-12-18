@@ -22,10 +22,12 @@
 //! 5. 工作量预算（SEC-003、SEC2-R1、SEC2-007）→ measure_work_budget_exceeded，按阶段计量、两道闸门：
 //!    - 预检：compose 之前按 [`budget`] 的分阶段成本模型估计该层（合成 tick = 边 + 扫描分段 +
 //!      2·交点，证书 tick = 证书边 + 环绕访问，单位为参考机预测 ns；字节同理）；线距只需合成项、
-//!      面积需要合成 + 证书项（PERF2-003），超过单层 tick / 字节上限或一条命令的累计 tick 时不调用
-//!      compose（或只放弃 copper_area），被拒的字段为 null；
+//!      面积需要合成 + 证书项（PERF2-003），超过单层 tick / 字节上限时不调用 compose（或只放弃
+//!      copper_area），被拒的字段为 null；预测只用于单层准入，一条命令的累计 tick 在每层测完后按
+//!      实际工作量结算（[`budget::settle`]：合成按估计的 E + F + 2X，证书按证书边与证书实际计数），
+//!      已结算的累计 tick 用尽后，后续层的字段按包级拒绝；
 //!    - 证书实际工作量闸门：证书的环绕访问 + 叶检查 + 候选命中超过 cert_work_max 时 copper_area 为
-//!      null（不按规模降级为 empirical），并按单层 tick 上限的一半补记包级 tick；
+//!      null（不按规模降级为 empirical），停止前的实际计数照常结算；
 //!    - 线距配对求值次数超过 SPACING_PAIR_EVAL_MAX 时 min_spacing 为 null。
 //!
 //!    上限（[`budget::Limits`]）由 [`run_with_limits`] 经 Tally 传到各层的准入与证书；[`run`] 使用
@@ -318,7 +320,7 @@ struct Tally {
     excluded: Excluded,
     /// 展开权重（单位：expand::shape_weight，上限 PACKAGE_WEIGHT_MAX，SEC-006）。
     expand_weight: WorkMeter,
-    /// 合成 + 面积证书的预测工作量（单位：tick，参考机预测 ns；上限 limits.package_ticks）。
+    /// 合成 + 面积证书按实际结算的工作量（单位：tick，参考机预测 ns；上限 limits.package_ticks）。
     work_ticks: WorkMeter,
     limits: Limits,
 }
@@ -632,19 +634,21 @@ fn measure_layer<'a>(
         excluded.non_round_draws += outcome.excluded_draws;
         out.min_width = Some(outcome.min_width);
     }
-    let admission = if wants.area || wants.spacing {
-        let cost = layer_cost(&items, wants.area, limits);
-        let admission = admit(&cost, wants.area, wants.spacing, work_ticks, limits);
-        push_refusals(path, &cost, admission, limits, diags);
-        admission
-    } else {
-        budget::Admission {
+    let cost = (wants.area || wants.spacing).then(|| layer_cost(&items, wants.area, limits));
+    let admission = match &cost {
+        Some(cost) => {
+            let admission = admit(cost, wants.area, wants.spacing, work_ticks, limits);
+            push_refusals(path, cost, admission, limits, diags);
+            admission
+        }
+        None => budget::Admission {
             area: Verdict::NotWanted,
             spacing: Verdict::NotWanted,
-        }
+        },
     };
     let area_run = admission.area == Verdict::Run;
     let spacing_run = admission.spacing == Verdict::Run;
+    let mut cert_stats = None;
     if area_run || spacing_run {
         let composed = compose_layer(
             &items,
@@ -674,14 +678,9 @@ fn measure_layer<'a>(
             };
             if area_run {
                 // None 时 geom_area_overflow 或 measure_work_budget_exceeded 已阻断 copper_area
-                let (area, tripped) =
+                let (area, _, stats) =
                     copper_area_with(path, &items, fill, composition, diags, limits.cert_work_max);
-                if tripped {
-                    // 准入只记了预测值；闸门触发说明实际证书工作远超预测
-                    let extra = work_ticks.remaining().min(limits.layer_ticks / 2);
-                    let charged = work_ticks.charge(extra);
-                    debug_assert!(charged.is_ok());
-                }
+                cert_stats = stats;
                 out.copper_area = Some(area.map_or(MeasureValue::Blocked, MeasureValue::Known));
             }
             if spacing_run {
@@ -694,6 +693,15 @@ fn measure_layer<'a>(
                 out.min_spacing = Some(min_spacing(&input, diags));
             }
         }
+    }
+    if let Some(cost) = &cost {
+        // 包级按实际结算：compose 的 shapes 为 Blocked 时仍计合成、不计证书
+        budget::settle(
+            cost,
+            area_run || spacing_run,
+            cert_stats.as_ref(),
+            work_ticks,
+        );
     }
     (out, Some((stream, items)))
 }
