@@ -2,8 +2,8 @@
 
 use copperlens_model::interval::{area_interval_from_nm2, BoundKind, Interval};
 use copperlens_model::json::{
-    checked_json_int, format_mm2_fixed6, AreaMm2, AreaQuantum, Rounding, AREA_QUANTUM_MM2_TEXT,
-    AREA_UM2_MAX, JSON_SAFE_INT_MAX,
+    checked_json_int, coord_in_json_range, format_mm2_fixed6, AreaMm2, AreaQuantum, Rounding,
+    AREA_QUANTUM_MM2_TEXT, AREA_UM2_MAX, JSON_SAFE_COORD_MAX, JSON_SAFE_INT_MAX,
 };
 use copperlens_model::nm::{Nm, Point};
 use serde::Serialize;
@@ -217,4 +217,14 @@ fn area_interval_from_nm2_directed_rounding() {
     // 越界 → None
     let over = i128::from(AREA_UM2_MAX) * 1_000_000 + 1;
     assert_eq!(area_interval_from_nm2(0, 0, over, BoundKind::Proven), None);
+}
+
+#[test]
+fn json_safe_coord_max_is_half_of_int_max() {
+    assert_eq!(JSON_SAFE_COORD_MAX, 4_503_599_627_370_495);
+    assert_eq!(JSON_SAFE_COORD_MAX, JSON_SAFE_INT_MAX / 2);
+    assert!(coord_in_json_range(JSON_SAFE_COORD_MAX));
+    assert!(coord_in_json_range(-JSON_SAFE_COORD_MAX));
+    assert!(!coord_in_json_range(JSON_SAFE_COORD_MAX + 1));
+    assert!(!coord_in_json_range(-JSON_SAFE_COORD_MAX - 1));
 }

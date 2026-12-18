@@ -1909,8 +1909,8 @@ impl Interp<'_> {
                 .and_then(|(lo, hi)| hi.checked_sub(lo))
                 .and_then(|span| Decimal::from_scaled_int(span, u32::from(scale)).ok())
                 .and_then(|d| decimal_to_nm(d, unit).ok());
-            if let Some(nm) = nm {
-                out.insert(name.to_owned(), ConsequenceValue::Int(nm.0));
+            if let Some(v) = nm.and_then(|nm| ConsequenceValue::int(nm.0)) {
+                out.insert(name.to_owned(), v);
             }
         }
         out

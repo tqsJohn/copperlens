@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Serialize, Serializer};
 
-use crate::json::serialize_json_int;
+use crate::json::{checked_json_int, serialize_json_int};
 use crate::source::{Provenance, Source, Span};
 
 mod common;
@@ -225,7 +225,8 @@ pub struct Candidate {
     pub interpretation: BTreeMap<String, String>,
     /// 支持或反对它的证据。
     pub evidence: Vec<Evidence>,
-    /// 采用它之后的关键后果预览（例如钻孔 bbox）。
+    /// 采用它之后的关键后果预览（例如钻孔 bbox）。序列化时跳过越界的整数值。
+    #[serde(serialize_with = "serialize_consequence")]
     pub consequence: BTreeMap<String, ConsequenceValue>,
     pub confidence: Confidence,
     pub recommended: bool,
@@ -266,10 +267,30 @@ pub struct Chosen {
 /// 后果预览中的值，JSON 中不带标签（整数 / 字符串 / 布尔）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsequenceValue {
-    /// 序列化前检查 |v| ≤ 2^53−1，越界返回错误 json_integer_out_of_range。
+    /// 生产方用 [`ConsequenceValue::int`] 构造；Candidate 序列化时跳过越界值，
+    /// 单独序列化越界值仍报错 json_integer_out_of_range。
     Int(i64),
     Text(String),
     Bool(bool),
+}
+
+impl ConsequenceValue {
+    /// |v| ≤ 2^53−1 时为 Some(Int(v))；越界为 None，生产方省略该 key（consequence 只是预览）。
+    pub fn int(v: i64) -> Option<ConsequenceValue> {
+        checked_json_int(v).map(ConsequenceValue::Int)
+    }
+}
+
+/// 序列化 consequence，跳过越界的 Int（类型层面的最后防线：预览值不能让整条命令失败）。
+fn serialize_consequence<S: Serializer>(
+    map: &BTreeMap<String, ConsequenceValue>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_map(
+        map.iter().filter(
+            |(_, v)| !matches!(v, ConsequenceValue::Int(i) if checked_json_int(*i).is_none()),
+        ),
+    )
 }
 
 impl Serialize for ConsequenceValue {
