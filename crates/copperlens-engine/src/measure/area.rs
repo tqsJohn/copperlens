@@ -21,7 +21,7 @@ use copperlens_model::num::{div_ceil, div_floor, div_round_half_even};
 use copperlens_model::source::Span;
 use serde::Serialize;
 
-use super::certificate::{certify_budgeted, CertOutcome};
+use super::certificate::{certify_budgeted, CertOutcome, CertStats};
 use super::config::{AREA_BOUND_KIND, CERT_WORK_MAX, D_EMP_NM};
 use super::uncertain::judge_area;
 
@@ -64,7 +64,8 @@ pub fn copper_area(
 }
 
 /// [`copper_area`]，证书实际工作量上限为 work_max；第二项为证书闸门是否触发（触发时 copper_area
-/// 为 Blocked + measure_work_budget_exceeded，不降级为 empirical）。
+/// 为 Blocked + measure_work_budget_exceeded，不降级为 empirical）；第三项为证书运行时的实际计数
+/// （闸门触发时为停止前的计数；AREA_BOUND_KIND 不是 certified 时为 None），供包级结算用。
 pub(super) fn copper_area_with(
     layer_path: &str,
     items: &[Item],
@@ -72,12 +73,13 @@ pub(super) fn copper_area_with(
     composed: Composition<'_>,
     diags: &mut Vec<Diagnostic>,
     work_max: u64,
-) -> (Option<CopperArea>, bool) {
-    let certificate = match AREA_BOUND_KIND {
+) -> (Option<CopperArea>, bool, Option<CertStats>) {
+    let (certificate, stats) = match AREA_BOUND_KIND {
         BoundKind::Certified => {
-            match certify_budgeted(items, region_fill, composed.shapes, work_max).0 {
-                CertOutcome::Holds(d) => Some(Some(d)),
-                CertOutcome::Fails => Some(None),
+            let (outcome, stats) = certify_budgeted(items, region_fill, composed.shapes, work_max);
+            let d = match outcome {
+                CertOutcome::Holds(d) => Some(d),
+                CertOutcome::Fails => None,
                 CertOutcome::WorkExceeded => {
                     diags.push(
                         Diagnostic::new(
@@ -89,13 +91,18 @@ pub(super) fn copper_area_with(
                         .with_span(file_start(layer_path))
                         .blocking([format!("layer:{layer_path}/copper_area")]),
                     );
-                    return (None, true);
+                    return (None, true, Some(stats));
                 }
-            }
+            };
+            (Some(d), Some(stats))
         }
-        BoundKind::Proven | BoundKind::Empirical => None,
+        BoundKind::Proven | BoundKind::Empirical => (None, None),
     };
-    (assemble(layer_path, composed, certificate, diags), false)
+    (
+        assemble(layer_path, composed, certificate, diags),
+        false,
+        stats,
+    )
 }
 
 /// 由证书结果组装：certificate 为 None 表示不做证书（empirical），Some(None) 表示证书不成立
@@ -196,7 +203,8 @@ mod tests {
             sliver_minus: 0,
         };
         let mut diags = Vec::new();
-        let (area, tripped) = copper_area_with("t.gbr", &items, None, composition, &mut diags, 1);
+        let (area, tripped, _) =
+            copper_area_with("t.gbr", &items, None, composition, &mut diags, 1);
         assert!(area.is_none());
         assert!(tripped);
         assert_eq!(diags.len(), 1, "{diags:?}");
@@ -211,7 +219,7 @@ mod tests {
             .all(|d| d.code != DiagCode::Measure(MeasureCode::AreaCertificateFailed)));
 
         let mut diags = Vec::new();
-        let (area, tripped) =
+        let (area, tripped, _) =
             copper_area_with("t.gbr", &items, None, composition, &mut diags, u64::MAX);
         assert!(area.is_some() && !tripped && diags.is_empty(), "{diags:?}");
     }

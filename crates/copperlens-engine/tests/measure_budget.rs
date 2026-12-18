@@ -570,6 +570,54 @@ fn limits_propagate_to_certificate_net() {
     );
 }
 
+/// 包级准入只看已结算余量（PERF3-003，EC-1 = A）：包级上限 1 tick 远小于单层预测，第一层照常出数
+/// （余量 1 > 0），结算后余量截到 0，第二层按包级拒绝——与预测和实际工作量的大小无关。
+#[test]
+fn package_admission_ignores_prediction() {
+    let dir = scratch();
+    let body = "%ADD10C,0.6*%\nD10*\nX0Y0D03*\nX2000000Y0D03*\n";
+    let l1 = write(dir.path(), "l1.gbr", &copper(body));
+    let l2 = write(
+        dir.path(),
+        "l2.gbr",
+        &copper(body).replace("Copper,L1,Top", "Copper,L2,Bot"),
+    );
+    let out = measure_limited(
+        &[l1, l2],
+        &Limits {
+            package_ticks: 1,
+            ..Limits::DEFAULT
+        },
+    );
+    let layers = out["data"]["layers"].as_array().expect("layers");
+    assert_eq!(layers.len(), 2, "{out}");
+    assert_eq!(layers[0]["path"], "l1.gbr", "{out}");
+    assert_eq!(layers[1]["path"], "l2.gbr", "{out}");
+    assert!(!layers[0]["copper_area"].is_null(), "{out}");
+    assert!(!layers[0]["min_spacing"].is_null(), "{out}");
+    assert!(layers[1]["copper_area"].is_null(), "{out}");
+    assert!(layers[1]["min_spacing"].is_null(), "{out}");
+    let found = diags(&out, "measure_work_budget_exceeded");
+    let package: Vec<&&Value> = found
+        .iter()
+        .filter(|d| {
+            d["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("(0 left in this command)"))
+        })
+        .collect();
+    assert_eq!(package.len(), 1, "{out}");
+    let outputs = affected(package[0]);
+    assert!(outputs.contains(&"layer:l2.gbr/copper_area"), "{outputs:?}");
+    assert!(outputs.contains(&"layer:l2.gbr/min_spacing"), "{outputs:?}");
+    assert!(
+        found
+            .iter()
+            .all(|d| affected(d).iter().all(|o| !o.starts_with("layer:l1.gbr/"))),
+        "{out}"
+    );
+}
+
 #[test]
 fn spacing_sawtooth_pours_tip_gap() {
     for (kind, method) in [("saw", "polygon_e6"), ("sawc", "boolean_e6")] {
