@@ -15,6 +15,12 @@
 #   arcreg <n> <segs> [<k>]      n 个 r = 2 mm 的圆形 G36/G37 region，⌈√n⌉ 列、节距 5 mm，每个由 segs 段 G03
 #                                组成（G75 + G03 模态；segs 为 4 的倍数；每个象限的端点取有理参数 t = j/(segs/4)：
 #                                x = r(q² − j²)/(q² + j²)、y = 2rqj/(q² + j²)，整数四舍五入）
+#   pour <rows> <segs> [<k>]     KiCad fractured 铺铜层（形态同 run-review-gaps-3 的 gen_board.py）：板宽 100 mm，
+#                                每行 4 条 20 mm 总线（8 条 C0.2、节距 0.4 mm，每条 segs 段，20000000 % segs = 0），
+#                                每条总线后 6 个 C0.6 过孔，1 个 G36/G37 GND 铺铜（总线圆角矩形孔 + 过孔圆孔，
+#                                圆弧点取固定整数余弦表：jπ/16 处 r 倍余弦的四舍五入，j = 0..8）
+#   diag45 <tracks> <segs> [<k>] 45° C0.2 走线（形态同 run-review-gaps-3 的 gen_diag45.py）：16 条一组（垂直节距
+#                                0.4 mm），每条 segs 段 × 2 mm，组按 20 列排布
 #
 # k 为铜层序号（默认 1）：1 → Top，3 → Bot，其他 → Inr。
 #
@@ -22,7 +28,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 circles <side> | grid <n> | stripes <n> [<k>] | hstripes <n> [<k>] | zig <segs> <pads> [<k>] | rrm <n> [<k>] | arcreg <n> <segs> [<k>]" >&2
+  echo "usage: $0 circles <side> | grid <n> | stripes <n> [<k>] | hstripes <n> [<k>] | zig <segs> <pads> [<k>] | rrm <n> [<k>] | arcreg <n> <segs> [<k>] | pour <rows> <segs> [<k>] | diag45 <tracks> <segs> [<k>]" >&2
   exit 2
 }
 
@@ -50,11 +56,38 @@ case "$kind" in
     [[ ($# -eq 2 || $# -eq 3) && "$1" -ge 1 && "$2" -ge 4 && $(($2 % 4)) -eq 0 ]] || usage
     n=$1 m=$2 k=${3:-1}
     ;;
+  pour)
+    [[ ($# -eq 2 || $# -eq 3) && "$1" -ge 1 && "$2" -ge 1 ]] || usage
+    [[ $((20000000 % $2)) -eq 0 ]] || usage
+    n=$1 m=$2 k=${3:-1}
+    ;;
+  diag45)
+    [[ ($# -eq 2 || $# -eq 3) && "$1" -ge 1 && "$2" -ge 1 ]] || usage
+    n=$1 m=$2 k=${3:-1}
+    ;;
   *) usage ;;
 esac
 [[ "$k" -ge 1 ]] || usage
 
-awk -v kind="$kind" -v n="$n" -v m="$m" -v k="$k" 'BEGIN {
+awk -v kind="$kind" -v n="$n" -v m="$m" -v k="$k" '
+# pour：孔 h 追加一个点
+function pt(h, x, y) {
+  px[h, np[h]] = x
+  py[h, np[h]] = y
+  np[h]++
+}
+function out(x, y) {
+  printf "X%dY%dD01*\n", x, y
+}
+# 半径 c[0] 在 jπ/16 处的整数余弦（j 取模 32），c 为 j = 0..8 的整数表
+function cs(c, j) {
+  j %= 32
+  if (j <= 8) return c[j]
+  if (j <= 16) return -c[16 - j]
+  if (j <= 24) return -c[j - 16]
+  return c[32 - j]
+}
+BEGIN {
   side = (k == 1) ? "Top" : (k == 3) ? "Bot" : "Inr"
   printf "%%TF.FileFunction,Copper,L%d,%s*%%\n", k, side
   print "%FSLAX46Y46*%"
@@ -134,6 +167,108 @@ awk -v kind="$kind" -v n="$n" -v m="$m" -v k="$k" 'BEGIN {
         py = cy + y
       }
       print "G37*"
+    }
+  } else if (kind == "pour") {
+    split("400000 392314 369552 332588 282843 222228 153073 78036 0", t4, " ")
+    split("550000 539432 508134 457308 388909 305564 210476 107300 0", t5, " ")
+    for (j = 0; j <= 8; j++) {
+      c4[j] = t4[j + 1]
+      c5[j] = t5[j + 1]
+    }
+    w = 100000000
+    h = n * 4800000 + 2000000
+    step = 20000000 / m
+    print "%ADD10C,0.2*%"
+    print "%ADD11C,0.6*%"
+    print "D11*"
+    for (r = 0; r < n; r++)
+      for (b = 0; b < 4; b++)
+        for (vi = 0; vi < 6; vi++)
+          printf "X%dY%dD03*\n", 1000000 + b * 24500000 + 20000000 + 875000 + vi * 550000, 3400000 + r * 4800000
+    print "D10*"
+    lx = -1
+    ly = -1
+    for (r = 0; r < n; r++)
+      for (b = 0; b < 4; b++)
+        for (tr = 0; tr < 8; tr++)
+          for (s = 0; s < m; s++) {
+            x0 = 1000000 + b * 24500000
+            y = 3400000 + r * 4800000 - 1400000 + tr * 400000
+            if (lx != x0 + s * step || ly != y)
+              printf "X%dY%dD02*\n", x0 + s * step, y
+            lx = x0 + (s + 1) * step
+            ly = y
+            printf "X%dY%dD01*\n", lx, ly
+          }
+    print "G36*"
+    print "X0Y0D02*"
+    out(w, 0)
+    out(w, h)
+    out(0, h)
+    hh = 1800000
+    rr = 400000
+    for (r = n - 1; r >= 0; r--) {
+      cy = 3400000 + r * 4800000
+      top = cy + hh - rr
+      bot = cy - hh + rr
+      # 本行的孔按最左 x 升序：每条总线的圆角矩形孔（38 点，最右点下标 19），接着其右侧 6 个过孔圆孔
+      # （32 点，最右点下标 16）；点序都从最左点起顺时针
+      nh = 0
+      for (b = 0; b < 4; b++) {
+        x0 = 1000000 + b * 24500000
+        x1 = x0 + 20000000
+        hx0 = x0 - 400000
+        hx1 = x1 + 400000
+        np[nh] = 0
+        ri[nh] = 19
+        pt(nh, hx0, cy)
+        pt(nh, hx0, top)
+        for (j = 1; j <= 7; j++) pt(nh, hx0 + rr - c4[j], top + c4[8 - j])
+        pt(nh, hx0 + rr, cy + hh)
+        pt(nh, hx1 - rr, cy + hh)
+        for (j = 1; j <= 7; j++) pt(nh, hx1 - rr + c4[8 - j], top + c4[j])
+        pt(nh, hx1, top)
+        pt(nh, hx1, cy)
+        pt(nh, hx1, bot)
+        for (j = 1; j <= 7; j++) pt(nh, hx1 - rr + c4[j], bot - c4[8 - j])
+        pt(nh, hx1 - rr, cy - hh)
+        pt(nh, hx0 + rr, cy - hh)
+        for (j = 1; j <= 7; j++) pt(nh, hx0 + rr - c4[8 - j], bot - c4[j])
+        pt(nh, hx0, bot)
+        nh++
+        for (vi = 0; vi < 6; vi++) {
+          vx = x1 + 875000 + vi * 550000
+          np[nh] = 0
+          ri[nh] = 16
+          for (j = 0; j < 32; j++) pt(nh, vx - cs(c5, j), cy + cs(c5, j + 24))
+          nh++
+        }
+      }
+      out(0, cy)
+      for (i = 0; i < nh; i++)
+        for (j = 0; j <= ri[i]; j++) out(px[i, j], py[i, j])
+      for (i = nh - 1; i >= 0; i--) {
+        for (j = ri[i]; j < np[i]; j++) out(px[i, j], py[i, j])
+        out(px[i, 0], py[i, 0])
+      }
+      out(0, cy)
+    }
+    out(0, 0)
+    print "G37*"
+  } else if (kind == "diag45") {
+    # 2 mm 段长的 45° 偏移 D 与 0.4 mm 垂直节距的偏移 P（nm，取整）
+    d = 1414214
+    p = 282843
+    print "%ADD10C,0.2*%"
+    print "D10*"
+    for (i = 0; i < n; i++) {
+      bus = int(i / 16)
+      tr = i % 16
+      x0 = (bus % 20) * (m * 2000000 + 8000000) - tr * p
+      y0 = int(bus / 20) * 14100000 + tr * p
+      printf "X%dY%dD02*\n", x0, y0
+      for (j = 1; j <= m; j++)
+        printf "X%dY%dD01*\n", x0 + j * d, y0 + j * d
     }
   } else {
     print "%ADD10C,0.6*%"
