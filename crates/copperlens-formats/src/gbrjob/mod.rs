@@ -14,7 +14,9 @@ pub mod paths;
 
 use serde::Serialize;
 
-use copperlens_model::diag::{assign_ids, sort_diagnostics, Diagnostic, GbrJobCode};
+use copperlens_model::diag::{
+    assign_ids, cap_per_code, sort_diagnostics, Diagnostic, GbrJobCode, DIAG_PER_CODE_MAX,
+};
 use copperlens_model::nm::Nm;
 use copperlens_model::source::{FileOverride, FormatKind, SourceFile, Span};
 
@@ -121,7 +123,8 @@ impl GbrJobDoc {
 /// 解析 job 文件：去掉 UTF-8 BOM 与前导空白后首字节为 `{` → JSON，否则 → Gerber 语法。
 ///
 /// 返回 None 表示整个文件无法解释（JSON 不是合法 UTF-8 / JSON），原因在诊断中；
-/// 诊断已按 `sort_diagnostics` 排序并分配 id。
+/// 每个 (file, code) 只保留排序后的前 DIAG_PER_CODE_MAX 条，其余以 gbrjob_diagnostics_suppressed
+/// 计数；诊断已按 `sort_diagnostics` 排序并分配 id。
 pub fn parse(file: &SourceFile) -> (Option<GbrJobDoc>, Vec<Diagnostic>) {
     let start = bom_len(&file.bytes);
     let body = &file.bytes[start..];
@@ -132,13 +135,21 @@ pub fn parse(file: &SourceFile) -> (Option<GbrJobDoc>, Vec<Diagnostic>) {
                 let at = start + e.valid_up_to();
                 let message = format!("job file is not valid UTF-8 (first invalid byte at {at})");
                 let diag = Diagnostic::new(GbrJobCode::JsonInvalid, message)
-                    .with_span(span_at(file, at, at));
+                    .with_span(LineStarts::new(&file.bytes).span(file, at, at));
                 (None, vec![diag])
             }
         }
     } else {
         gerber_syntax::parse(file)
     };
+    sort_diagnostics(&mut diags);
+    // gbrjob 诊断都不阻断任何输出，所以只截断、不折叠
+    let (mut diags, suppressed) = cap_per_code(diags, DIAG_PER_CODE_MAX);
+    diags.extend(
+        suppressed
+            .iter()
+            .map(|s| s.to_diagnostic(GbrJobCode::DiagnosticsSuppressed)),
+    );
     sort_diagnostics(&mut diags);
     assign_ids(&mut diags);
     (doc, diags)
@@ -168,22 +179,40 @@ fn bom_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// file 中 `[start, end)` 的 span：line 按 `\n` 计数，col 为行内字节列，均从 1 起。
-fn span_at(file: &SourceFile, start: usize, end: usize) -> Span {
-    let start = start.min(file.bytes.len());
-    let end = end.clamp(start, file.bytes.len());
-    let before = &file.bytes[..start];
-    let line_start = before
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
-    Span {
-        path: file.path.clone(),
-        byte_start: to_u64(start),
-        byte_end: to_u64(end),
-        line: u32::try_from(line).unwrap_or(u32::MAX),
-        col: u32::try_from(start - line_start + 1).unwrap_or(u32::MAX),
+/// 行首偏移表：只按 `\n` 分行（单独的 `\r` 不算换行，与 gerber 的 LineIndex 不同）。
+/// 每次解析建一次，span 用二分查找定位行，成本与 span 个数 × log(行数) 成正比。
+pub(crate) struct LineStarts {
+    /// 第 i 行（从 0 起）的首字节偏移；starts[0] = 0。
+    starts: Vec<usize>,
+}
+
+impl LineStarts {
+    pub(crate) fn new(bytes: &[u8]) -> LineStarts {
+        let mut starts = vec![0];
+        starts.extend(
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b == b'\n')
+                .map(|(i, _)| i + 1),
+        );
+        LineStarts { starts }
+    }
+
+    /// file 中 `[start, end)` 的 span：line 按 `\n` 计数，col 为行内字节列，均从 1 起。
+    pub(crate) fn span(&self, file: &SourceFile, start: usize, end: usize) -> Span {
+        let start = start.min(file.bytes.len());
+        let end = end.clamp(start, file.bytes.len());
+        // starts[0] = 0 <= start，所以 line >= 1
+        let line = self.starts.partition_point(|&s| s <= start);
+        let line_start = self.starts[line - 1];
+        Span {
+            path: file.path.clone(),
+            byte_start: to_u64(start),
+            byte_end: to_u64(end),
+            line: u32::try_from(line).unwrap_or(u32::MAX),
+            col: u32::try_from(start - line_start + 1).unwrap_or(u32::MAX),
+        }
     }
 }
 

@@ -9,7 +9,7 @@ use copperlens_model::diag::{Diagnostic, GbrJobCode};
 use copperlens_model::source::SourceFile;
 
 use super::{
-    bom_len, parse_count, span_at, GbrJobDoc, GbrJobSyntax, GenerationSoftware, JobAttribute,
+    bom_len, parse_count, GbrJobDoc, GbrJobSyntax, GenerationSoftware, JobAttribute, LineStarts,
 };
 
 /// 脱敏后的字段值。
@@ -17,6 +17,7 @@ const REDACTED: &str = "<redacted>";
 
 pub(super) fn parse(file: &SourceFile) -> (Option<GbrJobDoc>, Vec<Diagnostic>) {
     let bytes = &file.bytes;
+    let lines = LineStarts::new(bytes);
     let mut doc = GbrJobDoc::empty(GbrJobSyntax::GerberAttributes);
     let mut diags = Vec::new();
     let mut i = bom_len(bytes);
@@ -27,7 +28,7 @@ pub(super) fn parse(file: &SourceFile) -> (Option<GbrJobDoc>, Vec<Diagnostic>) {
             // 只取以 * 结尾的完整命令；未闭合的块读到文件末尾
             while let Some(star) = bytes[start..block_end].iter().position(|&b| b == b'*') {
                 let end = start + star;
-                attribute(file, start, end, &mut doc, &mut diags);
+                attribute(file, &lines, start, end, &mut doc, &mut diags);
                 start = end + 1;
             }
             i = block_end + 1;
@@ -51,6 +52,7 @@ fn find(bytes: &[u8], from: usize, needle: u8) -> usize {
 /// 处理块内 `[start, end)` 的一条命令（不含结尾的 `*`）。
 fn attribute(
     file: &SourceFile,
+    lines: &LineStarts,
     start: usize,
     end: usize,
     doc: &mut GbrJobDoc,
@@ -72,7 +74,7 @@ fn attribute(
     let mut parts = text.split(',');
     let name = parts.next().unwrap_or_default().to_owned();
     let mut fields: Vec<String> = parts.map(str::to_owned).collect();
-    let span = span_at(file, start, end);
+    let span = lines.span(file, start, end);
 
     match name.as_str() {
         "TF.GenerationSoftware" => {

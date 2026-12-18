@@ -5,7 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use copperlens_model::diag::{assign_ids, sort_diagnostics, Diagnostic, GbrJobCode};
+use copperlens_model::diag::{
+    assign_ids, cap_per_code, sort_diagnostics, Diagnostic, GbrJobCode, DIAG_PER_CODE_MAX,
+};
 use copperlens_model::source::Span;
 
 use super::JobFile;
@@ -32,7 +34,8 @@ pub struct PathMatch {
 /// - package_paths 中未被任何条目匹配的 path 各发一条 gbrjob_file_unlisted（Info，span 为该文件
 ///   byte 0）。调用方只传入 format 为 Gerber 或 Excellon 的文件 path。
 ///
-/// 诊断已按 `sort_diagnostics` 排序并分配 id。
+/// 每个 (file, code) 只保留排序后的前 DIAG_PER_CODE_MAX 条，其余以 gbrjob_diagnostics_suppressed
+/// 计数；诊断已按 `sort_diagnostics` 排序并分配 id。
 pub fn match_paths(
     job_file_path: &str,
     files: &[JobFile],
@@ -113,6 +116,14 @@ pub fn match_paths(
         }
     }
 
+    sort_diagnostics(&mut diags);
+    // gbrjob 诊断都不阻断任何输出，所以只截断、不折叠
+    let (mut diags, suppressed) = cap_per_code(diags, DIAG_PER_CODE_MAX);
+    diags.extend(
+        suppressed
+            .iter()
+            .map(|s| s.to_diagnostic(GbrJobCode::DiagnosticsSuppressed)),
+    );
     sort_diagnostics(&mut diags);
     assign_ids(&mut diags);
     (matches, diags)

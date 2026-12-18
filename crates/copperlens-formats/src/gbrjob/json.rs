@@ -21,7 +21,7 @@ use copperlens_model::nm::Nm;
 use copperlens_model::source::{SourceFile, Span};
 
 use super::{
-    parse_count, span_at, GbrJobDoc, GbrJobSyntax, GenerationSoftware, JobFile, StackupLayer,
+    parse_count, GbrJobDoc, GbrJobSyntax, GenerationSoftware, JobFile, LineStarts, StackupLayer,
 };
 
 #[derive(Deserialize)]
@@ -111,12 +111,14 @@ struct StackEntry<'a> {
 /// 解析 JSON job。text 是 file.bytes 去掉 BOM 后的后缀（已确认是合法 UTF-8）。
 pub(super) fn parse(file: &SourceFile, text: &str) -> (Option<GbrJobDoc>, Vec<Diagnostic>) {
     let base = file.bytes.len() - text.len();
+    let lines = LineStarts::new(&file.bytes);
     let root: Root = match serde_json::from_str(text) {
         Ok(root) => root,
-        Err(e) => return (None, vec![json_invalid(file, text, base, &e)]),
+        Err(e) => return (None, vec![json_invalid(file, &lines, text, base, &e)]),
     };
     let mut r = Reader {
         file,
+        lines: &lines,
         text,
         base,
         diags: Vec::new(),
@@ -207,13 +209,19 @@ pub(super) fn parse(file: &SourceFile, text: &str) -> (Option<GbrJobDoc>, Vec<Di
 }
 
 /// serde_json 报错 → gbrjob_json_invalid，span 为出错位置（零长度）。
-fn json_invalid(file: &SourceFile, text: &str, base: usize, e: &serde_json::Error) -> Diagnostic {
+fn json_invalid(
+    file: &SourceFile,
+    lines: &LineStarts,
+    text: &str,
+    base: usize,
+    e: &serde_json::Error,
+) -> Diagnostic {
     let at = base + offset_of(text, e.line(), e.column());
     Diagnostic::new(
         GbrJobCode::JsonInvalid,
         format!("job file is not valid JSON: {e}"),
     )
-    .with_span(span_at(file, at, at))
+    .with_span(lines.span(file, at, at))
 }
 
 /// serde_json 的 (line, column) → 出错字节在 text 中的偏移。line 从 1 起、按 `\n` 计数；column
@@ -238,15 +246,17 @@ fn offset_of(text: &str, line: usize, column: usize) -> usize {
 }
 
 /// 读取已知键时的上下文：诊断累积在 diags 中。
-struct Reader<'f, 't> {
+struct Reader<'f, 'l, 't> {
     file: &'f SourceFile,
+    /// job 文件的行首表（每次解析建一次）。
+    lines: &'l LineStarts,
     text: &'t str,
     /// text 在 file.bytes 中的起始偏移（BOM 长度）。
     base: usize,
     diags: Vec<Diagnostic>,
 }
 
-impl Reader<'_, '_> {
+impl Reader<'_, '_, '_> {
     /// 值在 job 文件中的 span。RawValue 的原文借用自 text，偏移由两者的地址差得到。
     fn span(&self, raw: &RawValue) -> Span {
         let part = raw.get();
@@ -257,7 +267,7 @@ impl Reader<'_, '_> {
             .filter(|&o| o + part.len() <= self.text.len());
         debug_assert!(offset.is_some(), "RawValue must borrow from the job text");
         let start = self.base + offset.unwrap_or(0);
-        span_at(self.file, start, start + part.len())
+        self.lines.span(self.file, start, start + part.len())
     }
 
     fn push_type_invalid(&mut self, raw: &RawValue, message: String) {
