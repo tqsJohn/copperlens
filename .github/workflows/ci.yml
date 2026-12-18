@@ -185,3 +185,5 @@ jobs:
       # SEC2-R1 / SEC2-007：measure 对抗守护（预检阻断、时间与峰值 RSS 上限）
       - run: test -x /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)
       - run: bash scripts/ci/measure-adversarial.sh target/release/copperlens
+      # BP4-001：pkg6 / pkgp 在包级上限 69e9 下每层都 certified（不检查墙钟）
+      - run: bash scripts/ci/measure-package.sh target/release/copperlens
