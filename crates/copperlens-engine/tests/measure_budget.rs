@@ -100,14 +100,15 @@ fn sr_flash(d: &str, nx: u32, ny: u32) -> String {
 }
 
 /// 与 scripts/perf/gen-measure-cost.sh 逐字节相同的语料（kind 与参数同脚本：circles <side>、grid <n>、
-/// stripes / hstripes <n> [<k>]、zig <segs> <pads> [<k>]、rrm <n> [<k>]、arcreg <n> <segs> [<k>]）。
+/// stripes / hstripes <n> [<k>]、zig <segs> <pads> [<k>]、rrm <n> [<k>]、arcreg <n> <segs> [<k>]、
+/// pour <rows> <segs> [<k>]、diag45 <tracks> <segs> [<k>]）。
 fn gen_cost(kind: &str, args: &[i64]) -> String {
     let (n, m, k) = match (kind, args) {
         ("circles" | "grid", &[n]) => (n, 0, 1),
         ("stripes" | "hstripes" | "rrm", &[n]) => (n, 0, 1),
         ("stripes" | "hstripes" | "rrm", &[n, k]) => (n, 0, k),
-        ("zig" | "arcreg", &[n, m]) => (n, m, 1),
-        ("zig" | "arcreg", &[n, m, k]) => (n, m, k),
+        ("zig" | "arcreg" | "pour" | "diag45", &[n, m]) => (n, m, 1),
+        ("zig" | "arcreg" | "pour" | "diag45", &[n, m, k]) => (n, m, k),
         _ => panic!("unknown corpus {kind} {args:?}"),
     };
     let side = match k {
@@ -178,6 +179,109 @@ fn gen_cost(kind: &str, args: &[i64]) -> String {
                     (px, py) = (cx + x, cy + y);
                 }
                 t.push_str("G37*\n");
+            }
+        }
+        "pour" => {
+            // round(r · cos(jπ/16))，j = 0..8；sin(jπ/16) 取 C[8 − j]
+            const C400: [i64; 9] = [
+                400_000, 392_314, 369_552, 332_588, 282_843, 222_228, 153_073, 78_036, 0,
+            ];
+            const C550: [i64; 9] = [
+                550_000, 539_432, 508_134, 457_308, 388_909, 305_564, 210_476, 107_300, 0,
+            ];
+            let cos550 = |j: usize| match j % 32 {
+                j @ 0..=8 => C550[j],
+                j @ 9..=16 => -C550[16 - j],
+                j @ 17..=24 => -C550[j - 16],
+                j => C550[32 - j],
+            };
+            let (w, h, step) = (100_000_000, n * 4_800_000 + 2_000_000, 20_000_000 / m);
+            let row_y = |r: i64| 3_400_000 + r * 4_800_000;
+            let bus_x = |b: i64| 1_000_000 + b * 24_500_000;
+            let via_x = |b: i64, vi: i64| bus_x(b) + 20_000_000 + 875_000 + vi * 550_000;
+            t.push_str("%ADD10C,0.2*%\n%ADD11C,0.6*%\nD11*\n");
+            for r in 0..n {
+                for b in 0..4 {
+                    for vi in 0..6 {
+                        t.push_str(&format!("X{}Y{}D03*\n", via_x(b, vi), row_y(r)));
+                    }
+                }
+            }
+            t.push_str("D10*\n");
+            let mut last = None;
+            for r in 0..n {
+                for b in 0..4 {
+                    for tr in 0..8 {
+                        let y = row_y(r) - 1_400_000 + tr * 400_000;
+                        for s in 0..m {
+                            let (a, c) = (bus_x(b) + s * step, bus_x(b) + (s + 1) * step);
+                            if last != Some((a, y)) {
+                                t.push_str(&format!("X{a}Y{y}D02*\n"));
+                            }
+                            t.push_str(&format!("X{c}Y{y}D01*\n"));
+                            last = Some((c, y));
+                        }
+                    }
+                }
+            }
+            let out = |t: &mut String, (x, y): (i64, i64)| t.push_str(&format!("X{x}Y{y}D01*\n"));
+            t.push_str("G36*\nX0Y0D02*\n");
+            for p in [(w, 0), (w, h), (0, h)] {
+                out(&mut t, p);
+            }
+            let (hh, rr) = (1_800_000, 400_000);
+            for r in (0..n).rev() {
+                let cy = row_y(r);
+                let (top, bot) = (cy + hh - rr, cy - hh + rr);
+                // 本行的孔按最左 x 升序：每条总线的圆角矩形孔（38 点，最右点下标 19），接着其右侧 6 个过孔
+                // 圆孔（32 点，最右点下标 16）；点序都从最左点起顺时针
+                let mut holes: Vec<(Vec<(i64, i64)>, usize)> = Vec::new();
+                for b in 0..4 {
+                    let (hx0, hx1) = (bus_x(b) - 400_000, bus_x(b) + 20_000_000 + 400_000);
+                    let mut p = vec![(hx0, cy), (hx0, top)];
+                    p.extend((1..8).map(|j| (hx0 + rr - C400[j], top + C400[8 - j])));
+                    p.extend([(hx0 + rr, cy + hh), (hx1 - rr, cy + hh)]);
+                    p.extend((1..8).map(|j| (hx1 - rr + C400[8 - j], top + C400[j])));
+                    p.extend([(hx1, top), (hx1, cy), (hx1, bot)]);
+                    p.extend((1..8).map(|j| (hx1 - rr + C400[j], bot - C400[8 - j])));
+                    p.extend([(hx1 - rr, cy - hh), (hx0 + rr, cy - hh)]);
+                    p.extend((1..8).map(|j| (hx0 + rr - C400[8 - j], bot - C400[j])));
+                    p.push((hx0, bot));
+                    holes.push((p, 19));
+                    for vi in 0..6 {
+                        let vx = via_x(b, vi);
+                        let p = (0..32).map(|j| (vx - cos550(j), cy + cos550(j + 24)));
+                        holes.push((p.collect(), 16));
+                    }
+                }
+                out(&mut t, (0, cy));
+                for (p, ri) in &holes {
+                    for &q in &p[..=*ri] {
+                        out(&mut t, q);
+                    }
+                }
+                for (p, ri) in holes.iter().rev() {
+                    for &q in p[*ri..].iter().chain(&p[..1]) {
+                        out(&mut t, q);
+                    }
+                }
+                out(&mut t, (0, cy));
+            }
+            out(&mut t, (0, 0));
+            t.push_str("G37*\n");
+        }
+        "diag45" => {
+            // 2 mm 段长的 45° 偏移 d 与 0.4 mm 垂直节距的偏移 p（nm，取整）
+            let (d, p) = (1_414_214, 282_843);
+            t.push_str("%ADD10C,0.2*%\nD10*\n");
+            for i in 0..n {
+                let (bus, tr) = (i / 16, i % 16);
+                let x0 = (bus % 20) * (m * 2_000_000 + 8_000_000) - tr * p;
+                let y0 = (bus / 20) * 14_100_000 + tr * p;
+                t.push_str(&format!("X{x0}Y{y0}D02*\n"));
+                for j in 1..=m {
+                    t.push_str(&format!("X{}Y{}D01*\n", x0 + j * d, y0 + j * d));
+                }
             }
         }
         _ => {
@@ -537,7 +641,7 @@ fn gen_spacing_matches_script() {
 #[cfg(unix)]
 #[test]
 fn cost_corpus_matches_script() {
-    let cases: [(&str, &[i64]); 10] = [
+    let cases: [(&str, &[i64]); 14] = [
         ("circles", &[3]),
         ("grid", &[4]),
         ("stripes", &[5]),
@@ -548,6 +652,10 @@ fn cost_corpus_matches_script() {
         ("rrm", &[5]),
         ("arcreg", &[2, 8]),
         ("arcreg", &[1, 12, 3]),
+        ("pour", &[1, 5]),
+        ("pour", &[2, 10, 4]),
+        ("diag45", &[17, 3]),
+        ("diag45", &[40, 2, 3]),
     ];
     for (kind, args) in cases {
         let mut argv = vec![kind.to_owned()];
