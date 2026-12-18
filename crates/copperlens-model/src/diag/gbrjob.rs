@@ -17,5 +17,7 @@ crate::diag_codes! {
         FileUnlisted => ("gbrjob_file_unlisted", Info, []),
         /// 含个人信息的属性（TJ.B_Owner）已替换为 "<redacted>"。
         PiiRedacted => ("gbrjob_pii_redacted", Info, []),
+        /// 同一文件同一 code 的诊断超过上限，其余只计数不列出。
+        DiagnosticsSuppressed => ("gbrjob_diagnostics_suppressed", Info, []),
     }
 }
