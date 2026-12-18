@@ -19,10 +19,17 @@
 //! 3. geometry 或展开结果 Blocked → measure_layer_geometry_blocked（message 引用上游诊断 id）；
 //! 4. compose 阻断（region 无效 / 填充歧义、预检越界等）→ 沿用 compose 的 geom_* 诊断，copper_area
 //!    与 min_spacing 都登记在它的 affected_outputs 中；
-//! 5. 工作量预算（SEC-003）→ measure_work_budget_exceeded：compose 之前该层的展平顶点估计
-//!    （[`budget`]）超过 MEASURE_LAYER_VERTEX_MAX，或使一条命令的累计估计超过
-//!    MEASURE_PACKAGE_VERTEX_MAX 时，不调用 compose，copper_area / min_spacing 为 null；线距配对
-//!    求值次数超过 SPACING_PAIR_EVAL_MAX 时 min_spacing 为 null。
+//! 5. 工作量预算（SEC-003、SEC2-R1、SEC2-007）→ measure_work_budget_exceeded，按阶段计量、两道闸门：
+//!    - 预检：compose 之前按 [`budget`] 的分阶段成本模型估计该层（合成 tick = 边 + 扫描分段 +
+//!      2·交点，证书 tick = 证书边 + 环绕访问，单位为参考机预测 ns；字节同理）；线距只需合成项、
+//!      面积需要合成 + 证书项（PERF2-003），超过单层 tick / 字节上限或一条命令的累计 tick 时不调用
+//!      compose（或只放弃 copper_area），被拒的字段为 null；
+//!    - 证书实际工作量闸门：证书的环绕访问 + 叶检查 + 候选命中超过 cert_work_max 时 copper_area 为
+//!      null（不按规模降级为 empirical），并按单层 tick 上限的一半补记包级 tick；
+//!    - 线距配对求值次数超过 SPACING_PAIR_EVAL_MAX 时 min_spacing 为 null。
+//!
+//!    上限（[`budget::Limits`]）由 [`run_with_limits`] 经 Tally 传到各层的准入与证书；[`run`] 使用
+//!    config 中的常量。
 //!
 //! 展开用一条命令共享的 WorkMeter（PACKAGE_WEIGHT_MAX，SEC-006），包级耗尽时按规则 3 阻断。未请求
 //! annular_ring 时各层的图元在该层测完后立即释放。
@@ -33,8 +40,9 @@ pub mod area;
 pub mod certificate;
 pub mod config;
 
+pub mod budget;
+
 mod annular;
-mod budget;
 mod spacing;
 mod uncertain;
 mod width;
@@ -61,9 +69,9 @@ use serde::{Serialize, Serializer};
 use crate::load::{load_board, LoadedBoard};
 
 use self::annular::{AnnularRing, CopperLayer};
-use self::area::{copper_area, file_start, Composition, CopperArea};
-use self::budget::layer_vertex_estimate;
-use self::config::{D_EMP_NM, MEASURE_LAYER_VERTEX_MAX, MEASURE_PACKAGE_VERTEX_MAX};
+use self::area::{copper_area_with, file_start, Composition, CopperArea};
+use self::budget::{admit, layer_cost, LayerCost, Limits, Refusal, Verdict};
+use self::config::D_EMP_NM;
 use self::spacing::{min_spacing, SpacingInput};
 use self::uncertain::judge_length;
 use self::width::min_width;
@@ -304,28 +312,47 @@ impl Wants {
     }
 }
 
-/// 一条命令内跨层累计的状态：measure 产生的诊断、不参与测量的计数与两个包级计数器（展开权重、
-/// 展平顶点估计）。
+/// 一条命令内跨层累计的状态：measure 产生的诊断、不参与测量的计数、两个包级计数器与工作量上限。
 struct Tally {
     produced: Vec<Diagnostic>,
     excluded: Excluded,
-    expand_meter: WorkMeter,
-    work_meter: WorkMeter,
+    /// 展开权重（单位：expand::shape_weight，上限 PACKAGE_WEIGHT_MAX，SEC-006）。
+    expand_weight: WorkMeter,
+    /// 合成 + 面积证书的预测工作量（单位：tick，参考机预测 ns；上限 limits.package_ticks）。
+    work_ticks: WorkMeter,
+    limits: Limits,
 }
 
+impl Tally {
+    fn new(limits: &Limits) -> Tally {
+        let expand_weight = WorkMeter::new(PACKAGE_WEIGHT_MAX);
+        let work_ticks = WorkMeter::new(limits.package_ticks);
+        Tally {
+            produced: Vec::new(),
+            excluded: Excluded::default(),
+            expand_weight,
+            work_ticks,
+            limits: *limits,
+        }
+    }
+}
+
+/// measure 命令的结果。
+type Measured = Result<CommandOutput, CommandError>;
+
 /// `copperlens measure` / `pcb_measure`。
-pub fn run(req: &MeasureRequest) -> Result<CommandOutput, CommandError> {
+pub fn run(req: &MeasureRequest) -> Measured {
+    run_with_limits(req, &Limits::DEFAULT)
+}
+
+/// [`run`]，工作量上限由调用方给出（测试与标定探针用；CLI / MCP 只走 [`run`]）。
+pub fn run_with_limits(req: &MeasureRequest, limits: &budget::Limits) -> Measured {
     let LoadedBoard {
         board,
         mut diagnostics,
     } = load_board(&req.inputs, &req.overrides)?;
     let wants = Wants::new(&req.only);
-    let mut tally = Tally {
-        produced: Vec::new(),
-        excluded: Excluded::default(),
-        expand_meter: WorkMeter::new(PACKAGE_WEIGHT_MAX),
-        work_meter: WorkMeter::new(MEASURE_PACKAGE_VERTEX_MAX),
-    };
+    let mut tally = Tally::new(limits);
     let (layers, expanded) = measure_layers(&board, req, wants, &diagnostics, &mut tally);
     debug_assert!(wants.annular || retained_geometry_layers(&expanded) == 0);
     let Tally {
@@ -363,15 +390,42 @@ pub fn run(req: &MeasureRequest) -> Result<CommandOutput, CommandError> {
     Ok(CommandOutput::new(&data, diagnostics)?.with_flatten_tolerance_nm(FLATTEN_TOLERANCE_NM))
 }
 
-/// 逐个测量所选铜层（LayerRole 为 copper_*，按 --layer 过滤，path 字节序）；只在请求了 annular_ring
-/// 时保留各层的几何（否则该层的图元在测完后立即释放，SEC-006）。
-fn measure_layers<'b>(
+/// 各请求层（与 [`run`] 相同的 load / 展开路径与同一展开权重计数器）的分阶段成本估计，不早退、
+/// 不合成。开发 / 标定用，不在 CLI / MCP 暴露。
+pub fn estimate_layers(req: &MeasureRequest) -> Result<Vec<(String, LayerCost)>, CommandError> {
+    let LoadedBoard { board, diagnostics } = load_board(&req.inputs, &req.overrides)?;
+    let wants = Wants::new(&req.only);
+    let mut expand_weight = WorkMeter::new(PACKAGE_WEIGHT_MAX);
+    let mut out = Vec::new();
+    for (layer, _) in selected_layers(&board, req) {
+        let LayerContent::Gerber(doc) = &layer.content else {
+            continue;
+        };
+        if reject(&layer.path, doc, &diagnostics).is_some() {
+            continue;
+        }
+        let Some(stream) = doc.geometry.known() else {
+            continue;
+        };
+        let expanded = expand::expand_layer_metered(
+            &layer.path,
+            stream,
+            &ExpandBudget::DEFAULT,
+            &mut expand_weight,
+        );
+        if let ResultValue::Known(items) = expanded.items {
+            let cost = layer_cost(&items, wants.area, &Limits::UNBOUNDED);
+            out.push((layer.path.clone(), cost));
+        }
+    }
+    Ok(out)
+}
+
+/// 所选铜层：LayerRole 为 copper_*，按 --layer 过滤，path 字节序。
+fn selected_layers<'b>(
     board: &'b BoardModel,
     req: &MeasureRequest,
-    wants: Wants,
-    upstream: &[Diagnostic],
-    tally: &mut Tally,
-) -> (Vec<LayerMeasure>, Vec<(&'b str, Geometry<'b>)>) {
+) -> Vec<(&'b BoardLayer, LayerRole)> {
     let filter: BTreeSet<&str> = req.layer.iter().map(String::as_str).collect();
     let mut selected: Vec<(&BoardLayer, LayerRole)> = board
         .layers
@@ -384,7 +438,19 @@ fn measure_layers<'b>(
         })
         .collect();
     selected.sort_by(|a, b| a.0.path.as_bytes().cmp(b.0.path.as_bytes()));
+    selected
+}
 
+/// 逐个测量所选铜层（[`selected_layers`]）；只在请求了 annular_ring 时保留各层的几何（否则该层的
+/// 图元在测完后立即释放，SEC-006）。
+fn measure_layers<'b>(
+    board: &'b BoardModel,
+    req: &MeasureRequest,
+    wants: Wants,
+    upstream: &[Diagnostic],
+    tally: &mut Tally,
+) -> (Vec<LayerMeasure>, Vec<(&'b str, Geometry<'b>)>) {
+    let selected = selected_layers(board, req);
     let mut layers = Vec::with_capacity(selected.len());
     let mut expanded = Vec::with_capacity(selected.len());
     for (layer, role) in selected {
@@ -404,43 +470,81 @@ fn retained_geometry_layers(expanded: &[(&str, Geometry<'_>)]) -> usize {
     expanded.iter().filter(|(_, g)| g.is_some()).count()
 }
 
-/// 单层 / 包级展平顶点预算：estimate > layer_max 时不计费；否则计入 meter（原子，失败时 used 不变）。
-/// 失败时返回 meter 的剩余额度。
-fn charge_layer_work(meter: &mut WorkMeter, estimate: u64, layer_max: u64) -> Result<(), u64> {
-    if estimate > layer_max {
-        return Err(meter.remaining());
+/// 准入拒绝的字段推入 measure_work_budget_exceeded：两个字段因同一类原因被拒时合成一条（needed 取
+/// 较大者），否则各一条。
+fn push_refusals(
+    path: &str,
+    cost: &LayerCost,
+    admission: budget::Admission,
+    limits: &Limits,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let refused = |v: Verdict, field: &'static str| match v {
+        Verdict::Refused(r) => Some((r, field)),
+        Verdict::NotWanted | Verdict::Run => None,
+    };
+    let mut groups: Vec<(Refusal, Vec<&'static str>)> = Vec::new();
+    for (r, field) in [
+        refused(admission.area, "copper_area"),
+        refused(admission.spacing, "min_spacing"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match groups
+            .iter_mut()
+            .find(|(g, _)| std::mem::discriminant(g) == std::mem::discriminant(&r))
+        {
+            Some((g, fields)) => {
+                if needed(r) > needed(*g) {
+                    *g = r;
+                }
+                fields.push(field);
+            }
+            None => groups.push((r, vec![field])),
+        }
     }
-    meter.charge(estimate).map_err(|_| meter.remaining())
+    for (r, fields) in groups {
+        let names = fields.join(" / ");
+        let (needed, budget) = match r {
+            Refusal::LayerTicks { needed } => (
+                needed,
+                format!("{} work ticks per layer", limits.layer_ticks),
+            ),
+            Refusal::LayerBytes { needed } => {
+                (needed, format!("{} bytes per layer", limits.layer_bytes))
+            }
+            Refusal::Package { needed, remaining } => {
+                (needed, format!("{remaining} left in this command"))
+            }
+        };
+        let unit = match r {
+            Refusal::LayerBytes { .. } => "bytes",
+            Refusal::LayerTicks { .. } | Refusal::Package { .. } => "work ticks",
+        };
+        diags.push(
+            Diagnostic::new(
+                MeasureCode::WorkBudgetExceeded,
+                format!(
+                    "layer {path} needs about {needed} {unit} for {names} (edges {}, sweep fragments {}, crossings {}, certificate visits {}), over the measure work budget ({budget}); {names} not computed",
+                    cost.edges,
+                    cost.fragments,
+                    cost.crossings,
+                    cost.winding(),
+                ),
+            )
+            .with_span(file_start(path))
+            .blocking(fields.iter().map(|f| format!("layer:{path}/{f}"))),
+        );
+    }
 }
 
-/// compose 之前的工作量预算检查；超出时输出 measure_work_budget_exceeded（阻断请求了的
-/// copper_area / min_spacing）并返回 false。
-fn within_work_budget(
-    path: &str,
-    wants: Wants,
-    items: &[Item],
-    work_meter: &mut WorkMeter,
-    diags: &mut Vec<Diagnostic>,
-) -> bool {
-    let estimate = layer_vertex_estimate(items);
-    let Err(remaining) = charge_layer_work(work_meter, estimate, MEASURE_LAYER_VERTEX_MAX) else {
-        return true;
-    };
-    let blocked = [(wants.area, "copper_area"), (wants.spacing, "min_spacing")]
-        .into_iter()
-        .filter(|(wanted, _)| *wanted)
-        .map(|(_, field)| format!("layer:{path}/{field}"));
-    diags.push(
-        Diagnostic::new(
-            MeasureCode::WorkBudgetExceeded,
-            format!(
-                "layer {path} needs about {estimate} flattened vertices for copper_area / min_spacing, over the measure work budget ({MEASURE_LAYER_VERTEX_MAX} per layer, {remaining} left in this command); these measurements are not computed"
-            ),
-        )
-        .with_span(file_start(path))
-        .blocking(blocked),
-    );
-    false
+fn needed(r: Refusal) -> u64 {
+    match r {
+        Refusal::LayerTicks { needed }
+        | Refusal::LayerBytes { needed }
+        | Refusal::Package { needed, .. } => needed,
+    }
 }
 
 /// 该文件的 region_fill 覆盖（load_board 已校验取值）。
@@ -470,8 +574,9 @@ fn measure_layer<'a>(
     let Tally {
         produced: diags,
         excluded,
-        expand_meter,
-        work_meter,
+        expand_weight,
+        work_ticks,
+        limits,
     } = tally;
     let path = layer.path.as_str();
     let mut out = LayerMeasure {
@@ -503,7 +608,8 @@ fn measure_layer<'a>(
             return (out, None);
         }
     };
-    let expanded = expand::expand_layer_metered(path, stream, &ExpandBudget::DEFAULT, expand_meter);
+    let expanded =
+        expand::expand_layer_metered(path, stream, &ExpandBudget::DEFAULT, expand_weight);
     diags.extend(expanded.diagnostics);
     let items = match expanded.items {
         ResultValue::Known(items) => items,
@@ -526,7 +632,20 @@ fn measure_layer<'a>(
         excluded.non_round_draws += outcome.excluded_draws;
         out.min_width = Some(outcome.min_width);
     }
-    if (wants.area || wants.spacing) && within_work_budget(path, wants, &items, work_meter, diags) {
+    let admission = if wants.area || wants.spacing {
+        let cost = layer_cost(&items, wants.area, limits);
+        let admission = admit(&cost, wants.area, wants.spacing, work_ticks, limits);
+        push_refusals(path, &cost, admission, limits, diags);
+        admission
+    } else {
+        budget::Admission {
+            area: Verdict::NotWanted,
+            spacing: Verdict::NotWanted,
+        }
+    };
+    let area_run = admission.area == Verdict::Run;
+    let spacing_run = admission.spacing == Verdict::Run;
+    if area_run || spacing_run {
         let composed = compose_layer(
             &items,
             &ComposeOptions {
@@ -538,10 +657,10 @@ fn measure_layer<'a>(
         let spacing_output = format!("layer:{path}/min_spacing");
         for mut d in composed.diagnostics {
             if !d.affected_outputs.is_empty() {
-                if !wants.area {
+                if !area_run {
                     d.affected_outputs.retain(|o| *o != area_output);
                 }
-                if wants.spacing {
+                if spacing_run {
                     d.affected_outputs.push(spacing_output.clone());
                 }
             }
@@ -553,12 +672,19 @@ fn measure_layer<'a>(
                 sliver_plus: composed.sliver_plus,
                 sliver_minus: composed.sliver_minus,
             };
-            if wants.area {
-                // None 时 geom_area_overflow 已阻断 copper_area
-                let area = copper_area(path, &items, fill, composition, diags);
+            if area_run {
+                // None 时 geom_area_overflow 或 measure_work_budget_exceeded 已阻断 copper_area
+                let (area, tripped) =
+                    copper_area_with(path, &items, fill, composition, diags, limits.cert_work_max);
+                if tripped {
+                    // 准入只记了预测值；闸门触发说明实际证书工作远超预测
+                    let extra = work_ticks.remaining().min(limits.layer_ticks / 2);
+                    let charged = work_ticks.charge(extra);
+                    debug_assert!(charged.is_ok());
+                }
                 out.copper_area = Some(area.map_or(MeasureValue::Blocked, MeasureValue::Known));
             }
-            if wants.spacing {
+            if spacing_run {
                 let input = SpacingInput {
                     layer_path: path,
                     items: &items,
@@ -633,12 +759,11 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use copperlens_geom::expand::WorkMeter;
     use copperlens_spec::request::{MeasureKind, MeasureRequest};
 
+    use super::budget::Limits;
     use super::{
-        charge_layer_work, measure_layers, retained_geometry_layers, Excluded, MeasureValue,
-        NotApplicable, Tally, Wants,
+        measure_layers, retained_geometry_layers, MeasureValue, NotApplicable, Tally, Wants,
     };
     use crate::load::load_board;
 
@@ -676,12 +801,7 @@ mod tests {
             layer: Vec::new(),
         };
         let loaded = load_board(&req.inputs, &req.overrides).expect("loads");
-        let mut tally = Tally {
-            produced: Vec::new(),
-            excluded: Excluded::default(),
-            expand_meter: WorkMeter::new(u64::MAX),
-            work_meter: WorkMeter::new(u64::MAX),
-        };
+        let mut tally = Tally::new(&Limits::UNBOUNDED);
         let wants = Wants::new(&req.only);
         let (layers, expanded) =
             measure_layers(&loaded.board, &req, wants, &loaded.diagnostics, &mut tally);
@@ -693,20 +813,6 @@ mod tests {
     fn unrequested_annular_retains_no_layer_items() {
         assert_eq!(retained_layers(&[MeasureKind::CopperArea]), 0);
         assert_eq!(retained_layers(&MeasureKind::ALL), 2);
-    }
-
-    #[test]
-    fn package_vertex_meter_blocks_third_layer() {
-        let mut meter = WorkMeter::new(1_000);
-        assert_eq!(charge_layer_work(&mut meter, 400, 500), Ok(()));
-        assert_eq!(charge_layer_work(&mut meter, 400, 500), Ok(()));
-        assert_eq!(charge_layer_work(&mut meter, 400, 500), Err(200));
-        assert_eq!(meter.used(), 800);
-
-        // 单层上限先于包级计费
-        let mut fresh = WorkMeter::new(1_000);
-        assert_eq!(charge_layer_work(&mut fresh, 600, 500), Err(1_000));
-        assert_eq!(fresh.used(), 0);
     }
 
     #[test]

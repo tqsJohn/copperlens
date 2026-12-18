@@ -7,7 +7,8 @@
 //!
 //! d 的来源由 [`AREA_BOUND_KIND`] 决定：certified 时逐层求证书（[`certify`]），成立则 d = d_cert、
 //! bound_kind = certified；不成立则该层降级为 empirical、d = D_EMP_NM，并输出
-//! measure_area_certificate_failed。
+//! measure_area_certificate_failed。证书实际工作量（[`CertStats::work`](super::certificate::CertStats::work)）
+//! 超过 work_max 时 copper_area 为 Blocked（measure_work_budget_exceeded），不按规模降级为 empirical。
 
 use copperlens_geom::area::{area2_checked, perimeter_ceil};
 use copperlens_geom::boolean::compose::RegionFill;
@@ -20,8 +21,8 @@ use copperlens_model::num::{div_ceil, div_floor, div_round_half_even};
 use copperlens_model::source::Span;
 use serde::Serialize;
 
-use super::certificate::certify;
-use super::config::{AREA_BOUND_KIND, D_EMP_NM};
+use super::certificate::{certify_budgeted, CertOutcome};
+use super::config::{AREA_BOUND_KIND, CERT_WORK_MAX, D_EMP_NM};
 use super::uncertain::judge_area;
 
 /// 每层的 copper_area 输出。
@@ -42,7 +43,8 @@ pub struct Composition<'a> {
 }
 
 /// 一层的 copper_area：按 AREA_BOUND_KIND 取 d 后组装区间。items 与 region_fill 是 compose 的
-/// 输入（证书用）。返回值为 None 时 diags 中有阻断诊断（geom_area_overflow）。
+/// 输入（证书用）。返回值为 None 时 diags 中有阻断诊断（geom_area_overflow 或
+/// measure_work_budget_exceeded）。证书实际工作量上限为 [`CERT_WORK_MAX`]。
 pub fn copper_area(
     layer_path: &str,
     items: &[Item],
@@ -50,11 +52,50 @@ pub fn copper_area(
     composed: Composition<'_>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<CopperArea> {
+    copper_area_with(
+        layer_path,
+        items,
+        region_fill,
+        composed,
+        diags,
+        CERT_WORK_MAX,
+    )
+    .0
+}
+
+/// [`copper_area`]，证书实际工作量上限为 work_max；第二项为证书闸门是否触发（触发时 copper_area
+/// 为 Blocked + measure_work_budget_exceeded，不降级为 empirical）。
+pub(super) fn copper_area_with(
+    layer_path: &str,
+    items: &[Item],
+    region_fill: Option<RegionFill>,
+    composed: Composition<'_>,
+    diags: &mut Vec<Diagnostic>,
+    work_max: u64,
+) -> (Option<CopperArea>, bool) {
     let certificate = match AREA_BOUND_KIND {
-        BoundKind::Certified => Some(certify(items, region_fill, composed.shapes)),
+        BoundKind::Certified => {
+            match certify_budgeted(items, region_fill, composed.shapes, work_max).0 {
+                CertOutcome::Holds(d) => Some(Some(d)),
+                CertOutcome::Fails => Some(None),
+                CertOutcome::WorkExceeded => {
+                    diags.push(
+                        Diagnostic::new(
+                            MeasureCode::WorkBudgetExceeded,
+                            format!(
+                                "the area certificate of layer {layer_path} exceeded {work_max} work units (winding visits + leaf checks + candidate hits); copper_area is not computed (no empirical fallback by scale)"
+                            ),
+                        )
+                        .with_span(file_start(layer_path))
+                        .blocking([format!("layer:{layer_path}/copper_area")]),
+                    );
+                    return (None, true);
+                }
+            }
+        }
         BoundKind::Proven | BoundKind::Empirical => None,
     };
-    assemble(layer_path, composed, certificate, diags)
+    (assemble(layer_path, composed, certificate, diags), false)
 }
 
 /// 由证书结果组装：certificate 为 None 表示不做证书（empirical），Some(None) 表示证书不成立
@@ -136,5 +177,42 @@ pub(crate) fn file_start(path: &str) -> Span {
         byte_end: 0,
         line: 1,
         col: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use copperlens_model::diag::{DiagCode, MeasureCode};
+
+    use super::{copper_area_with, Composition};
+    use crate::measure::certificate::tests::small_layer;
+
+    #[test]
+    fn certificate_work_limit_blocks_instead_of_empirical() {
+        let (items, shapes) = small_layer();
+        let composition = Composition {
+            shapes: &shapes,
+            sliver_plus: 0,
+            sliver_minus: 0,
+        };
+        let mut diags = Vec::new();
+        let (area, tripped) = copper_area_with("t.gbr", &items, None, composition, &mut diags, 1);
+        assert!(area.is_none());
+        assert!(tripped);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            diags[0].code,
+            DiagCode::Measure(MeasureCode::WorkBudgetExceeded)
+        );
+        assert_eq!(diags[0].affected_outputs, ["layer:t.gbr/copper_area"]);
+        assert!(diags[0].message.contains("area certificate"));
+        assert!(diags
+            .iter()
+            .all(|d| d.code != DiagCode::Measure(MeasureCode::AreaCertificateFailed)));
+
+        let mut diags = Vec::new();
+        let (area, tripped) =
+            copper_area_with("t.gbr", &items, None, composition, &mut diags, u64::MAX);
+        assert!(area.is_some() && !tripped && diags.is_empty(), "{diags:?}");
     }
 }
