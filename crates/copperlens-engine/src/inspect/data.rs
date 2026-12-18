@@ -2,7 +2,8 @@
 //!
 //! 长度一律为整数 nm；无法确定的值为 null（Blocked 的原因在诊断中）。回显文件内容的文本值
 //! （属性字段、识别来源说明、格式来源说明）经 PII 脱敏，每层最多出一条 layer_pii_redacted。光圈尺寸
-//! 超出 2^53−1 nm 时为 null，每个 D 码出一条 json_integer_out_of_range（G2）。
+//! 超出 2^53−1 nm 时为 null，每层前 DIAG_PER_CODE_MAX（100）个越界 D 码各出一条
+//! json_integer_out_of_range（G2），其余汇总为一条（BlockFolder）。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +12,9 @@ use copperlens_model::aperture::{ApertureDef, ApertureHole};
 use copperlens_model::attrs::FileAttribute;
 use copperlens_model::board::{BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::decimal::{decimal_to_nm, Decimal, LengthUnit};
-use copperlens_model::diag::{CommonCode, Confidence, DiagId, Diagnostic, LayerCode};
+use copperlens_model::diag::{
+    BlockFolder, CommonCode, Confidence, DiagId, Diagnostic, LayerCode, DIAG_PER_CODE_MAX,
+};
 use copperlens_model::drill::{DrillDoc, ExcellonFormat, NumberFormat, Plating};
 use copperlens_model::graphics::{
     BBox, CoordFormat, FilePolarity, GerberDoc, ImagePolarity, Notation, ZeroOmission,
@@ -191,7 +194,8 @@ pub(super) struct ToolSummary {
 }
 
 /// 组装 inspect 的 data；返回值第二项为 layer_pii_redacted（每层最多一条）与光圈尺寸的
-/// json_integer_out_of_range（每个 D 码最多一条）诊断。geometry 与 board.layers 下标对齐。
+/// json_integer_out_of_range（每层前 100 个越界 D 码各一条，其余汇总为一条）诊断。
+/// geometry 与 board.layers 下标对齐。
 pub(super) fn inspect_data(
     board: &BoardModel,
     geometry: &[Option<LayerGeometry>],
@@ -441,16 +445,18 @@ fn attributes(
         .collect()
 }
 
-/// 全部 D 码：aperture 字典与使用统计的并集，按 D 码升序。尺寸超出 JSON 安全整数的 D 码向 diags
-/// 追加一条 json_integer_out_of_range。
+/// 全部 D 码：aperture 字典与使用统计的并集，按 D 码升序。尺寸超出 JSON 安全整数的 D 码各有一条
+/// json_integer_out_of_range，经 [`BlockFolder`] 流式折叠：本层前 DIAG_PER_CODE_MAX 条追加到 diags，
+/// 其余在层末汇总为一条。
 fn apertures(doc: &GerberDoc, path: &str, diags: &mut Vec<Diagnostic>) -> Vec<ApertureSummary> {
+    let mut folder = BlockFolder::new(DIAG_PER_CODE_MAX);
     let stream = doc.geometry.known();
     let codes: BTreeSet<_> = stream
         .into_iter()
         .flat_map(|s| s.apertures.keys().copied())
         .chain(doc.stats.aperture_use.keys().copied())
         .collect();
-    codes
+    let summaries = codes
         .into_iter()
         .map(|code| {
             let usage = doc
@@ -474,7 +480,7 @@ fn apertures(doc: &GerberDoc, path: &str, diags: &mut Vec<Diagnostic>) -> Vec<Ap
                 stream.and_then(|s| s.apertures.get(&code).map(|entry| (entry, s.unit)))
             {
                 if describe(&entry.def, unit, &mut summary) {
-                    diags.push(
+                    let diag = folder.push(
                         Diagnostic::new(
                             CommonCode::JsonIntegerOutOfRange,
                             format!(
@@ -486,11 +492,14 @@ fn apertures(doc: &GerberDoc, path: &str, diags: &mut Vec<Diagnostic>) -> Vec<Ap
                         .with_span(entry.pos.to_span(path))
                         .blocking([format!("layer:{path}/apertures/D{}", code.0)]),
                     );
+                    diags.extend(diag);
                 }
             }
             summary
         })
-        .collect()
+        .collect();
+    diags.extend(folder.finish());
+    summaries
 }
 
 /// 填写 out 的形状与尺寸；返回是否有尺寸因超出 JSON 安全整数而为 null。

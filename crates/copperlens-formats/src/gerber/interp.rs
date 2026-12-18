@@ -722,18 +722,8 @@ impl Interp<'_> {
     /// 文件结束时为每个被截断的 code 输出一条 gerber_diagnostics_suppressed（不再经截断器）。
     fn suppressed_diagnostics(&mut self) {
         for group in std::mem::take(&mut self.cap).suppressed() {
-            let mut diag = Diagnostic::new(
-                GerberCode::DiagnosticsSuppressed,
-                format!(
-                    "{} more {} diagnostic(s) in this file are not listed; only the first {DIAG_PER_CODE_MAX} are kept",
-                    group.count,
-                    group.code.as_str()
-                ),
-            );
-            if let Some(span) = group.first {
-                diag = diag.with_span(span);
-            }
-            self.diags.push(diag);
+            self.diags
+                .push(group.to_diagnostic(GerberCode::DiagnosticsSuppressed));
         }
     }
 

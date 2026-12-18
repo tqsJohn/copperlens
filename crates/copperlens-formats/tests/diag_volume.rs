@@ -1,12 +1,17 @@
 //! SEC-005：诊断按 (file, code) 截断。Gerber 解释器与 Excellon 解析器每个 (file, code) 只保留前
 //! DIAG_PER_CODE_MAX 条并输出一条 *_diagnostics_suppressed；阻断诊断只在其输出已被保留者覆盖时截断。
+//! Excellon 中输出各不相同的阻断诊断在前 DIAG_PER_CODE_MAX 条之后折叠为一条汇总阻断诊断（SEC2-006），
+//! tool 数很大时解析保持线性。
 
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
+use copperlens_formats::excellon::plating::unknown_plating_diagnostic;
 use copperlens_formats::{excellon, gerber};
-use copperlens_model::diag::{Diagnostic, DIAG_PER_CODE_MAX};
+use copperlens_model::diag::{Diagnostic, DIAG_OUTPUTS_LISTED_MAX, DIAG_PER_CODE_MAX};
+use copperlens_model::drill::Plating;
 use copperlens_model::result::ResultValue;
-use copperlens_model::source::{FormatKind, NameEncoding, SourceFile, SourceFileId};
+use copperlens_model::source::{FormatKind, NameEncoding, Source, SourceFile, SourceFileId};
 
 const HEAD: &str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.2*%\nD10*\n";
 
@@ -141,24 +146,118 @@ fn excellon_unknown_kinds_are_capped() {
     assert!(d.message.contains("50 more"), "{}", d.message);
 }
 
-#[test]
-fn excellon_distinct_blocking_outputs_are_kept() {
+/// M48 METRIC T1C0.5 头 + T2..=T(n+1) 各选用一次（未定义）打一个孔。
+fn undefined_tools(n: u32) -> String {
     let mut text = "M48\nMETRIC\nT1C0.5\n%\n".to_owned();
-    for n in 2..=UNDEFINED_TOOLS + 1 {
-        writeln!(text, "T{n}\nX1.0Y1.0").expect("write to String");
+    for k in 2..=n + 1 {
+        writeln!(text, "T{k}\nX1.0Y1.0").expect("write to String");
     }
     text.push_str("M30\n");
-    let (doc, diags) = drill_mem(&text);
-    // 每条 excellon_tool_undefined 阻断不同的 tool 孔径，一条都不截断（修改前同一输入也是 150 条）
+    text
+}
+
+#[test]
+fn excellon_distinct_blocking_outputs_fold_after_cap() {
+    let (doc, diags) = drill_mem(&undefined_tools(UNDEFINED_TOOLS));
+    // 前 100 条 excellon_tool_undefined 逐条保留，其余 50 条折叠为一条汇总阻断诊断
     let undefined = with_code(&diags, "excellon_tool_undefined");
-    assert_eq!(
-        undefined.len(),
-        usize::try_from(UNDEFINED_TOOLS).expect("count")
-    );
+    assert_eq!(undefined.len(), DIAG_PER_CODE_MAX + 1);
+    let summaries: Vec<&&Diagnostic> = undefined
+        .iter()
+        .filter(|d| {
+            d.message
+                .contains("50 more excellon_tool_undefined diagnostic(s) in this file are folded into this one")
+        })
+        .collect();
+    assert_eq!(summaries.len(), 1, "{:?}", codes(&diags));
+    let summary = summaries[0];
+    assert_eq!(summary.affected_outputs.len(), 50);
     assert!(with_code(&diags, "excellon_diagnostics_suppressed").is_empty());
     for n in 2..=UNDEFINED_TOOLS + 1 {
         let tool = doc.tools.get(&n).unwrap_or_else(|| panic!("T{n} missing"));
         assert!(tool.diameter.is_blocked(), "T{n}");
         assert_ids_resolve(&tool.diameter, &diags);
+        if n >= 102 {
+            assert_eq!(
+                tool.diameter,
+                ResultValue::Blocked(vec![summary.id.clone()]),
+                "T{n}"
+            );
+        }
     }
+}
+
+#[test]
+fn excellon_many_undefined_tools_is_linear() {
+    let text = undefined_tools(60_000);
+    let t = Instant::now();
+    let (doc, diags) = drill_mem(&text);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert_eq!(
+        with_code(&diags, "excellon_tool_undefined").len(),
+        DIAG_PER_CODE_MAX + 1
+    );
+    for n in [2, 60_001] {
+        let tool = doc.tools.get(&n).unwrap_or_else(|| panic!("T{n} missing"));
+        assert_ids_resolve(&tool.diameter, &diags);
+    }
+}
+
+#[test]
+fn excellon_per_tool_plating_claims_is_linear() {
+    let mut text = "M48\nMETRIC\n".to_owned();
+    for n in 1..=60_000 {
+        writeln!(
+            text,
+            "; #@! TA.AperFunction,Plated,PTH,ComponentDrill\nT{n}C0.5"
+        )
+        .expect("write to String");
+    }
+    text.push_str("%\nT1\nX1.0Y1.0\nM30\n");
+    let t = Instant::now();
+    let (doc, _) = drill_mem(&text);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    for n in [1, 60_000] {
+        let tool = doc.tools.get(&n).unwrap_or_else(|| panic!("T{n} missing"));
+        assert_eq!(tool.plating.value, Plating::Plated, "T{n}");
+        assert_eq!(tool.plating.source, Some(Source::XncAttribute), "T{n}");
+    }
+}
+
+/// 改动前的消息：逐个列出全部 tool。
+fn unlimited_plating_message(tools: &[u32]) -> String {
+    let list: Vec<String> = tools.iter().map(|t| format!("T{t}")).collect();
+    format!(
+        "plating of {} is unknown (no X2 / XNC attribute, generator comment or file name rule); \
+         set drill_plating if it matters",
+        list.join(", ")
+    )
+}
+
+#[test]
+fn ec114_plating_unknown_lists_at_most_100_tools() {
+    // ≤ 100 个 tool：与改动前逐字节相同
+    for n in [1, 2, 100] {
+        let tools: Vec<u32> = (1..=n).collect();
+        let d = unknown_plating_diagnostic("a.drl", &tools);
+        assert_eq!(d.message, unlimited_plating_message(&tools), "{n} tools");
+    }
+    // 超过 100 个：只列前 100 个，注明省略数量
+    let tools: Vec<u32> = (1..=120_001).collect();
+    let d = unknown_plating_diagnostic("a.drl", &tools);
+    let listed: Vec<String> = tools[..DIAG_OUTPUTS_LISTED_MAX]
+        .iter()
+        .map(|t| format!("T{t}"))
+        .collect();
+    assert_eq!(
+        d.message,
+        format!(
+            "plating of {} and 119901 more tool(s) is unknown (no X2 / XNC attribute, generator \
+             comment or file name rule); set drill_plating if it matters",
+            listed.join(", ")
+        )
+    );
+    assert!(!d.message.contains("T101,"), "{}", d.message);
+    assert!(d.affected_outputs.is_empty());
+    assert_eq!(d.resolve_with.len(), 2);
 }
