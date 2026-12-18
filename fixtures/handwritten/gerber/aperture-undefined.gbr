@@ -1,0 +1,7 @@
+G04 handwritten sample: flash with an aperture that was never defined*
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.5*%
+D11*
+X1000000Y1000000D03*
+M02*

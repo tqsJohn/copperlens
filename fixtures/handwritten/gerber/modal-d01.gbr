@@ -1,0 +1,11 @@
+G04 handwritten sample: coordinates without an operation code after D01*
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.2*%
+D10*
+G01*
+X0Y0D02*
+X5000000Y0D01*
+X5000000Y5000000*
+X0Y5000000*
+M02*

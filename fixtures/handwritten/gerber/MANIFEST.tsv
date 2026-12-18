@@ -1,0 +1,23 @@
+path	origin	license	sha256	generator	notes
+aperture-undefined.gbr	handwritten	MIT	2c369eb15f30b72711ebd14b5356708d7c68ca9c90c52668f326abb383e0f7dd	-	PITFALLS G7: flash outside a region with an undefined aperture -> gerber_aperture_undefined
+arc-no-quadrant-mode.gbr	handwritten	MIT	f25392119989d04b57d25c4a08269e9dd22b22422f446f7a72ce4cf55e372992	-	PITFALLS G4: arc with negative I before any G74/G75 -> gerber_quadrant_mode_missing
+arc-radius-deviation.gbr	handwritten	MIT	f8c60b6ed02fe360069845391f5d12203fb6db72645dcc66931885e0e470fa9a	-	PITFALLS G5: start radius 5 mm, end radius 5.005 mm -> gerber_arc_radius_mismatch
+arc-tiny-chord.gbr	handwritten	MIT	02479b9f9e1dcd91731df0ec5ae19009bb254393fa9d09262f9a68d42257dc1b	-	PITFALLS G5: G75 arc endpoints 500 nm apart -> gerber_arc_tiny_chord
+attr-snapshot.gbr	handwritten	MIT	d555398300b8fe74753b5ed2d3165ea776feded674085e35fbd8c3a8456bbb4c	-	PITFALLS G19: TA, AD, TA changed, AD, TO, TD sequence for attribute snapshots
+comment-x2.gbr	handwritten	MIT	0f52d23707738fbdb064ad83da86c99d194d58bb51e180322400134da4cc12e9	-	PITFALLS G20: G04 #@! comment attributes, including the unpaired % written by Eagle 9
+deprecated-defaults.gbr	handwritten	MIT	6845b44885ca735376ca72d09b93772fd2df30fbaaef847c31407c5b693bc1d0	-	PITFALLS G1 and G3: Allegro-like combined %FS*MO% block, IR/IP/OF/MI/SF defaults, G54 prefix and G70
+deprecated-nondefault.gbr	handwritten	MIT	b059a860708e95bfbdcd77a97f299b8d2713eab4172a02ce3072ca102c024da6	-	PITFALLS G1: %MIA1B0*% non-default mirroring -> gerber_deprecated_nondefault
+first-axis-missing.gbr	handwritten	MIT	284ac20333145dfdc5dd9b3ce23dd3fd1799ec737d0df1c529fbd6930f9b50eb	-	PITFALLS G16: first coordinate without Y -> gerber_first_coordinate_axis_missing
+fs-conflict.gbr	handwritten	MIT	b88e81dee2b90b2eb1b22efe1650bf9d4c776be6dfc75cfaf44989d17e3abe9a	-	PITFALLS G15: two different %FS declarations -> gerber_fs_conflict, geometry blocked
+fs-trailing-zero.gbr	handwritten	MIT	b90c4205f62cd44dccb73c3310696c152aa2d793b1d10a14f4c67e4d5048ab3d	-	PITFALLS G15: deprecated trailing zero omission FSTAX46Y46; X0015Y0025 is 15 mm, 25 mm
+fs-xy-mismatch.gbr	handwritten	MIT	ca93bd9c0fdaa08d9b83730affc1b7a1dbd40af08ea96775a795c5ee71d9222f	-	PITFALLS G15: %FS with X and Y digit counts that differ -> gerber_fs_invalid
+g71-mo-conflict.gbr	handwritten	MIT	92b1c65135631f44f7fcd84af2d3926e8333a4477e198cd59dfaae63a3df0efb	-	PITFALLS G3: MOIN contradicted by G71 -> gerber_units_conflict
+g74-single-quadrant.gbr	handwritten	MIT	3a2af05022230bc16d90c9a5f92e63433c9a0c885a0e42ac32b2acd4302e793f	-	PITFALLS G4: G74 CCW and CW quarter arcs with unsigned I/J, then a 0 degree arc
+g75-full-circle.gbr	handwritten	MIT	741a81e135951bc70ac8d14c74358516eb5ad0dc65994f2b75b9ce8feada3483	-	PITFALLS G4: G75 arc with start equal to end is a full circle
+g91-incremental.gbr	handwritten	MIT	a3b14d9069589e91ee9e23f0014e7131affb926ae9993028972b15c78fe684ed	-	PITFALLS G3: G91 incremental notation -> gerber_incremental_unsupported
+macro-eagle-oc8.gbr	handwritten	MIT	91f59a729a5434c053a965d49d25260ef0a043dac2c102a416109855edcd1cb4	-	PITFALLS G8: Eagle style OC8 macro using uppercase X for multiplication
+macro-kicad-roundrect.gbr	handwritten	MIT	74985338311f3f8e0af87a1f12acf6cb442797a50208919045f8aafcf1d4e44d	-	PITFALLS G8: self-written rounded box macro with 0 comments, $1+$1 and division
+modal-d01.gbr	handwritten	MIT	c3abac124c0cad6af7ad9eef5b37e0f5334692e1ecc6c92f311485be1abb2e02	-	PITFALLS G16: coordinates without D code after D01 -> gerber_modal_d01
+operation-missing.gbr	handwritten	MIT	b9b996c512f58f596659ad409fbcdd5994ebd57a08b8ea82f8c09203f71a5796	-	PITFALLS G16: coordinates without D code after D02 -> gerber_operation_missing
+region-undefined-aperture.gbr	handwritten	MIT	01cd04f5eb07f3ae7d14ead536a745a54e6670085cb3cf562704cf2cc644dd46	-	PITFALLS G7: region drawn while an undefined D10 is selected (Zuken style)
+syntax-variants.gbr	handwritten	MIT	63c71ccfc749be9139f833e0e30bc4e1056e396c4068a899d4bd713cfbd80d5c	-	PITFALLS G17: G1, G001, D3, G01X..Y..D01 and D02M02, one syntax variant each

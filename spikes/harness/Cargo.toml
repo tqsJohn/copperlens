@@ -1,0 +1,26 @@
+[package]
+name = "spike-harness"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+i_overlay = { workspace = true }
+spike-corpus = { path = "../corpus" }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[features]
+# Counting build (repair rounds K, marks per round, D_obs); never used for timing.
+instrument = ["i_overlay/spike-instrument"]
+# Multithreading; enabled explicitly only by TASK-003 (S-B).
+mt = ["i_overlay/allow_multithreading", "dep:rayon"]
+
+[[bench]]
+name = "sa"
+harness = false

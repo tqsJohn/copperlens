@@ -1,0 +1,187 @@
+name: ci
+
+on:
+  push:
+    # spike 分支只触发各自的 spike workflow
+    branches-ignore: ["spike/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+# 每个作业的 name 与作业 id 相同；矩阵作业显示为 `<id> (<os>)`
+jobs:
+  fmt-clippy:
+    name: fmt-clippy
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      COPPERLENS_GOLDEN_FILTER: '!render-'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: cargo test --workspace --locked
+
+  # AC2：三平台 measure / inspect golden，每例 3 次运行逐字节一致并与已提交的 expected 相同
+  golden-core:
+    name: golden-core
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      COPPERLENS_GOLDEN_FILTER: '!render-'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: cargo test -p copperlens --test golden --locked
+
+  # render：ubuntu-latest 严格比较 expected；macOS / Windows 只断言 3 次运行一致并输出 GOLDEN-XPLAT 行
+  golden-render:
+    name: golden-render
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      COPPERLENS_GOLDEN_FILTER: 'render-'
+      COPPERLENS_GOLDEN_SELF_ONLY: ${{ matrix.os != 'ubuntu-latest' && 'render-' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: golden render cases
+        if: hashFiles('crates/copperlens/tests/golden/cases/render-*.args') != ''
+        run: cargo test -p copperlens --test golden --locked -- --nocapture
+
+  msrv:
+    name: msrv
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: rustup toolchain install 1.92.0 --profile minimal
+      - run: cargo +1.92.0 check --workspace --locked
+
+  gates:
+    name: gates
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: i_overlay feature gate (D10)
+        run: |
+          tree="$(cargo tree --workspace --locked -e features -i i_overlay)"
+          printf '%s\n' "$tree"
+          rc=0
+          grep -n allow_multithreading <<<"$tree" || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::i_overlay allow_multithreading must stay disabled (D10), grep rc=$rc"
+            exit 1
+          fi
+      - name: release dependency gate (no tokio / schemars)
+        run: |
+          tree="$(cargo tree --locked -p copperlens -e normal --prefix none)"
+          rc=0
+          grep -nE '^(tokio|schemars) ' <<<"$tree" || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::tokio / schemars must not be normal dependencies of copperlens, grep rc=$rc"
+            exit 1
+          fi
+      - name: no f32 / f64 in model / formats / geom / engine (non-render)
+        run: |
+          rc=0
+          grep -rnwE "f32|f64" crates/copperlens-model/src crates/copperlens-formats/src crates/copperlens-geom/src crates/copperlens-engine/src --exclude-dir=render --exclude=render.rs || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::f32 / f64 found in model / formats / geom / engine (non-render) sources, grep rc=$rc"
+            exit 1
+          fi
+      # cargo-deny 自身需要 rustc >= 1.95：用预编译二进制，不改 MSRV
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-about
+      - run: cargo deny check licenses bans advisories sources
+      - run: cargo about generate about.hbs > /dev/null
+
+  clippy-ban-probe:
+    name: clippy-ban-probe
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - name: disallowed i_overlay paths must be rejected
+        run: |
+          rc=0
+          CLIPPY_CONF_DIR="$GITHUB_WORKSPACE" cargo clippy --manifest-path tools/clippy-ban-probe/Cargo.toml -- -D warnings > probe.log 2>&1 || rc=$?
+          cat probe.log
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::clippy accepted the probe; clippy.toml bans are not effective"
+            exit 1
+          fi
+          for needle in "disallowed method" "disallowed type"; do
+            if ! grep -q "$needle" probe.log; then
+              echo "::error::probe output lacks \"$needle\""
+              exit 1
+            fi
+          done
+
+  mcp-smoke:
+    name: mcp-smoke
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: bash scripts/ci/mcp-inspector-smoke.sh
+
+  # GAP-1（决策 2）：证书端到端延迟守护，参考机 ubuntu-latest，不做降级与并行
+  perf-c4:
+    name: perf-c4
+    timeout-minutes: 40
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - run: cargo build --release --locked -p copperlens
+      - run: |
+          bash scripts/ci/gen-c4-scale.sh > "$RUNNER_TEMP/c4-scale.gbr"
+          echo "af1b2928a6541a8e1f4b056bc8b86e62896f4fb75adab673e4e5a7b197380314  $RUNNER_TEMP/c4-scale.gbr" | sha256sum -c -
+      - run: bash scripts/ci/perf-c4.sh target/release/copperlens "$RUNNER_TEMP/c4-scale.gbr" 5000
+      # SEC2-R1 / SEC2-007：measure 对抗守护（预检阻断、时间与峰值 RSS 上限）
+      - run: test -x /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)
+      - run: bash scripts/ci/measure-adversarial.sh target/release/copperlens

@@ -1,0 +1,37 @@
+i_overlay 9.3.0 -- instrumented copy for the copperlens S-A / S-B / S-C / S-D spikes
+
+Upstream crate : i_overlay 9.3.0 (https://crates.io/crates/i_overlay)
+Repository     : https://github.com/iShape-Rust/iOverlay (path iOverlay, git 5fc87dfa69706b65dadb3779c2a78cedd1ce762b)
+Author         : Nail Sharipov <nailxsharipov@gmail.com>
+License        : MIT OR Apache-2.0 (this copy is redistributed under Apache-2.0; see LICENSE-APACHE)
+
+This directory is the unmodified content of the published i_overlay 9.3.0 crate,
+except for the changes listed below. It is used only through
+[patch.crates-io] in spikes/Cargo.toml and never becomes a product dependency.
+Nothing here is sent upstream (copperlens plan constraint C4).
+
+Modifications (all instrumentation is compiled only with the new feature
+`spike-instrument`; with the feature off the crate is identical to upstream):
+
+1. Cargo.toml: new feature `spike-instrument = []`.
+2. src/lib.rs: `extern crate std;` and `pub mod spike_counters;`, both under
+   #[cfg(feature = "spike-instrument")].
+3. src/spike_counters.rs (new file): thread-local counters with
+   `reset()` / `take() -> Counters` (repair rounds K, iterations per split
+   call, marks per round, observed split displacement D_obs as an exact
+   squared rational, snap events).
+4. src/split/solver.rs: count split calls.
+5. src/split/solver_list.rs, src/split/solver_tree.rs, src/split/solver_fragment.rs:
+   in each `while need_to_fix` loop, mark the start of an iteration and record
+   the number of marks found in it.
+6. src/split/cross_solver.rs: in both `is_round: true` branches of
+   `middle_cross`, record the distance from the split point to the line of the
+   segment that is split (rounded crossing point, or snapped segment end).
+7. src/split/snap_radius.rs: record snap-radius increments and the largest
+   squared radius reached.
+8. LICENSE-APACHE (copied from serde_json 1.0.157, the Apache License 2.0 text)
+   and this NOTICE file.
+
+Verify with:
+  diff -r ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i_overlay-9.3.0 \
+          spikes/vendor/i_overlay-9.3.0-instrumented

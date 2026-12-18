@@ -1,0 +1,931 @@
+//! Excellon：SUMMARY §7 / PITFALLS §2 的 Excellon 行（去头、LZ 映射、二次缩放与 000.000 冲突、槽孔、
+//! PTH / NPTH 三值）与 D4 + C3 的格式判定规则（chosen 只来自声明与用户覆盖）。所有者：TASK-011
+
+use std::fs;
+use std::path::PathBuf;
+
+use copperlens_formats::excellon::plating::unknown_plating_diagnostic;
+use copperlens_formats::excellon::sidecar::hints_from_package;
+use copperlens_formats::excellon::{apply_hints, parse, rerank_with_geometry};
+use copperlens_model::attrs::FileAttribute;
+use copperlens_model::decimal::LengthUnit;
+use copperlens_model::diag::{
+    Candidate, Confidence, ConsequenceValue, Diagnostic, Severity, Stance,
+};
+use copperlens_model::drill::{
+    DrillDoc, DrillSlot, ExcellonFormat, FormatHint, NumberFormat, Plating, SlotPath, ToolCounts,
+    ZeroMode,
+};
+use copperlens_model::graphics::{ArcDir, BBox, Segment};
+use copperlens_model::nm::{Nm, Point};
+use copperlens_model::result::ResultValue;
+use copperlens_model::source::{
+    FileOverride, FormatKind, NameEncoding, Source, SourceFile, SourceFileId,
+};
+
+const HEADLESS: &str = "handwritten/negative/excellon-headless.drl";
+
+fn source(path: &str, bytes: &[u8]) -> SourceFile {
+    SourceFile {
+        id: SourceFileId(0),
+        path: path.to_owned(),
+        raw_name: path.as_bytes().to_vec(),
+        name_encoding: NameEncoding::FileSystem,
+        archive_chain: Vec::new(),
+        sha256: [0; 32],
+        bytes: bytes.to_vec(),
+        format: Some(FormatKind::Excellon),
+    }
+}
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+fn fixture(rel: &str) -> SourceFile {
+    let path = fixture_dir().join(rel);
+    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    source(rel, &bytes)
+}
+
+fn excellon(name: &str) -> SourceFile {
+    fixture(&format!("handwritten/excellon/{name}"))
+}
+
+fn run(file: &SourceFile, overrides: &[FileOverride]) -> (DrillDoc, Vec<Diagnostic>) {
+    let (doc, diags) = parse(file, overrides);
+    (doc.expect("parse always returns a DrillDoc"), diags)
+}
+
+fn codes(diags: &[Diagnostic]) -> Vec<&'static str> {
+    diags.iter().map(|d| d.code.as_str()).collect()
+}
+
+/// 恰好一条 code 诊断。
+fn only<'a>(diags: &'a [Diagnostic], code: &str) -> &'a Diagnostic {
+    let found: Vec<&Diagnostic> = diags.iter().filter(|d| d.code.as_str() == code).collect();
+    assert_eq!(found.len(), 1, "expected one {code} in {:?}", codes(diags));
+    found[0]
+}
+
+fn known<T>(value: &ResultValue<T>) -> &T {
+    value.known().expect("value is Known")
+}
+
+fn pt(x: i64, y: i64) -> Point {
+    Point { x: Nm(x), y: Nm(y) }
+}
+
+fn points(doc: &DrillDoc) -> Vec<Point> {
+    known(&doc.hits).iter().map(|h| h.at).collect()
+}
+
+fn file_override(arg: &str, file: &str, value: &str) -> FileOverride {
+    FileOverride {
+        file: file.to_owned(),
+        arg: arg.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+/// 候选 interpretation 的覆盖值写法 `<unit>,<zeros>,<digits>`。
+fn reading(candidate: &Candidate) -> String {
+    ["unit", "zeros", "digits"]
+        .iter()
+        .filter_map(|key| candidate.interpretation.get(*key).map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn candidate<'a>(diag: &'a Diagnostic, value: &str) -> &'a Candidate {
+    diag.candidates
+        .iter()
+        .find(|c| reading(c) == value)
+        .unwrap_or_else(|| panic!("no candidate {value} in {:?}", diag.candidates))
+}
+
+fn usize_of(n: u64) -> usize {
+    usize::try_from(n).expect("offset fits usize")
+}
+
+#[test]
+fn headless_outputs_diagnostic_not_numbers() {
+    let file = fixture(HEADLESS);
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert_eq!(diag.severity, Severity::Ambiguous);
+    assert!(diag.chosen.is_none());
+    assert!(diag.candidates.len() >= 2, "{:?}", diag.candidates);
+    for c in &diag.candidates {
+        for key in ["unit", "zeros", "digits"] {
+            assert!(c.interpretation.contains_key(key), "{c:?}");
+        }
+    }
+    assert!(diag.resolve_with.iter().any(|r| r.arg == "excellon_format"));
+    assert_eq!(
+        diag.resolve_with.len(),
+        diag.candidates.len(),
+        "one resolve_with per candidate"
+    );
+
+    assert_eq!(doc.format, ResultValue::Blocked(vec![diag.id.clone()]));
+    assert_eq!(doc.hits, ResultValue::Blocked(vec![diag.id.clone()]));
+    assert_eq!(doc.slots, ResultValue::Blocked(vec![diag.id.clone()]));
+    assert!(doc.tools.values().all(|t| t.diameter.is_blocked()));
+    // DrillHit 不实现 Serialize：用孔位序列化同一个 ResultValue，Blocked 输出 null
+    let hits: ResultValue<Vec<Point>> = match &doc.hits {
+        ResultValue::Known(hits) => ResultValue::Known(hits.iter().map(|h| h.at).collect()),
+        ResultValue::Blocked(ids) => ResultValue::Blocked(ids.clone()),
+    };
+    assert_eq!(serde_json::to_string(&hits).expect("serialize"), "null");
+    assert!(doc.counts[&1].hits > 0 && doc.counts[&2].hits > 0);
+    assert_eq!(doc.counts[&1].hits, 3);
+    assert_eq!(doc.counts[&2].hits, 2);
+
+    // 候选的后果预览按该候选重新解码：T01C0.035
+    assert_eq!(
+        candidate(diag, "inch,tz,2:4").consequence["min_tool_diameter_nm"],
+        ConsequenceValue::Int(889_000)
+    );
+    assert_eq!(
+        candidate(diag, "metric,tz,3:3").consequence["min_tool_diameter_nm"],
+        ConsequenceValue::Int(35_000)
+    );
+    // 没有几何印证时不推荐任何候选
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
+}
+
+#[test]
+fn headless_override_resolves() {
+    let file = fixture(HEADLESS);
+    let overrides = [file_override("excellon_format", HEADLESS, "inch,tz,2:4")];
+    let (doc, diags) = run(&file, &overrides);
+    assert_eq!(
+        points(&doc)[..2],
+        [pt(31_750_000, 44_450_000), pt(38_100_000, 44_450_000)]
+    );
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(889_000)));
+    let diag = only(&diags, "excellon_format_undeclared");
+    let chosen = diag.chosen.as_ref().expect("chosen");
+    assert_eq!(chosen.source, Source::UserOverride);
+    assert_eq!(reading(&diag.candidates[chosen.index]), "inch,tz,2:4");
+    assert!(diag.affected_outputs.is_empty());
+    // resolve_with 中的值可以原样回传
+    assert!(diag
+        .resolve_with
+        .iter()
+        .any(|r| r.value == format!("{HEADLESS}=inch,tz,2:4")));
+    assert!(doc
+        .format_provenance
+        .iter()
+        .all(|p| p.source == Source::UserOverride));
+}
+
+#[test]
+fn inch_only_header_is_ambiguous_no_implicit_2_4() {
+    let (doc, diags) = run(&excellon("inch-only-header.drl"), &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(diag.chosen.is_none());
+    assert!(!diag.candidates.is_empty());
+    assert!(
+        diag.candidates
+            .iter()
+            .all(|c| c.interpretation["unit"] == "inch"),
+        "{:?}",
+        diag.candidates
+    );
+    assert!(doc.format.is_blocked());
+    assert!(doc.hits.is_blocked());
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn generator_comment_file_format_fills_format() {
+    let (doc, diags) = run(&excellon("altium-lz-file-format.drl"), &[]);
+    assert!(
+        diags
+            .iter()
+            .all(|d| !d.code.as_str().starts_with("excellon_format")),
+        "{:?}",
+        codes(&diags)
+    );
+    assert_eq!(
+        *known(&doc.format),
+        ExcellonFormat {
+            unit: LengthUnit::Mm,
+            number: NumberFormat::Fixed {
+                zeros: ZeroMode::Lz,
+                int_digits: 4,
+                dec_digits: 4,
+            },
+        }
+    );
+    let sources: Vec<Source> = doc.format_provenance.iter().map(|p| p.source).collect();
+    assert!(sources.contains(&Source::GeneratorComment), "{sources:?}");
+    assert!(sources.contains(&Source::StandardHeader), "{sources:?}");
+    assert!(
+        doc.format_provenance
+            .iter()
+            .any(|p| p.source == Source::GeneratorComment
+                && p.detail.as_deref() == Some("digits=4:4"))
+    );
+}
+
+#[test]
+fn lz_mapping_altium_exact() {
+    let (doc, _) = run(&excellon("altium-lz-file-format.drl"), &[]);
+    assert_eq!(
+        points(&doc),
+        [pt(185_225_000, 100_000_000), pt(200_000_000, 100_000_000)]
+    );
+}
+
+#[test]
+fn tz_suffix_000_000_eagle() {
+    let (doc, diags) = run(&excellon("eagle-tz-suffix.drl"), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(
+        known(&doc.format).number,
+        NumberFormat::Fixed {
+            zeros: ZeroMode::Tz,
+            int_digits: 3,
+            dec_digits: 3,
+        }
+    );
+    assert_eq!(
+        points(&doc),
+        [pt(185_225_000, 12_500_000), pt(200_000_000, 12_500_000)]
+    );
+}
+
+#[test]
+fn suffix_conflicts_with_file_format_is_error() {
+    let file = excellon("suffix-file-format-conflict.drl");
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_conflict");
+    assert_eq!(diag.severity, Severity::Error);
+    assert!(diag.chosen.is_none());
+    assert!(doc.hits.is_blocked());
+    assert!(doc.format.is_blocked());
+    // 两条声明（;FILE_FORMAT=4:4 与 000.000 后缀）都在 span 中
+    assert_eq!(
+        diag.spans.iter().map(|s| s.line).collect::<Vec<_>>(),
+        [2, 3]
+    );
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        ["metric,tz,3:3", "metric,tz,4:4"]
+    );
+
+    // 覆盖消除冲突：诊断仍输出，chosen 为 user_override，并提示覆盖了文件声明
+    let overrides = [file_override(
+        "excellon_format",
+        &file.path,
+        "metric,tz,3:3",
+    )];
+    let (doc, diags) = run(&file, &overrides);
+    let diag = only(&diags, "excellon_format_conflict");
+    assert_eq!(
+        diag.chosen.as_ref().map(|c| c.source),
+        Some(Source::UserOverride)
+    );
+    assert!(diag.affected_outputs.is_empty());
+    assert_eq!(
+        only(&diags, "excellon_override_applied").severity,
+        Severity::Info
+    );
+    assert_eq!(points(&doc), [pt(185_225_000, 12_500_000)]);
+}
+
+#[test]
+fn kicad_format_comment_decimal() {
+    let (doc, diags) = run(
+        &fixture("generated/excellon/kicad-style-x2comment.drl"),
+        &[],
+    );
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    let format = known(&doc.format);
+    assert_eq!(format.number, NumberFormat::Decimal);
+    assert_eq!(format.unit, LengthUnit::Mm);
+    assert!(!doc.format_provenance.is_empty());
+    assert!(doc
+        .format_provenance
+        .iter()
+        .all(|p| p.source == Source::GeneratorComment));
+    assert_eq!(points(&doc)[0], pt(12_500_000, -20_000_000));
+}
+
+#[test]
+fn decimal_point_overrides_zero_mode() {
+    let (doc, diags) = run(&excellon("kicad4-tz-decimal.drl"), &[]);
+    // INCH,TZ 与 FORMAT 注释的 decimal 不冲突
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(
+        points(&doc),
+        [pt(38_100_000, 6_350_000), pt(50_800_000, 6_350_000)]
+    );
+}
+
+#[test]
+fn target3001_double_zero() {
+    let (doc, diags) = run(&excellon("target3001-zeros.drl"), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(
+        *known(&doc.format),
+        ExcellonFormat {
+            unit: LengthUnit::Mm,
+            number: NumberFormat::Decimal,
+        }
+    );
+    assert_eq!(points(&doc), [pt(0, 0), pt(2_540_000, 0), pt(0, 2_540_000)]);
+}
+
+#[test]
+fn ici_incremental_accumulates_on_file_grid() {
+    let (doc, diags) = run(&excellon("ici-incremental.drl"), &[]);
+    let xs: Vec<i64> = points(&doc).iter().map(|p| p.x.0).collect();
+    assert_eq!(xs, [25, 51, 76, 102, 127]);
+    // 逐步换算再累加会得到 25、50、75、100、125
+    assert_ne!(xs, [25, 50, 75, 100, 125]);
+    assert_eq!(
+        only(&diags, "excellon_incremental_mode").severity,
+        Severity::Info
+    );
+}
+
+#[test]
+fn g85_slot_counted_per_tool() {
+    let (doc, diags) = run(&fixture("generated/excellon/slots-g85.drl"), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    let slots = known(&doc.slots);
+    assert_eq!(
+        slots.iter().map(|s| (s.tool, &s.path)).collect::<Vec<_>>(),
+        [
+            (
+                2,
+                &SlotPath::Line {
+                    from: pt(15_000_000, 5_000_000),
+                    to: pt(20_000_000, 5_000_000),
+                }
+            ),
+            (
+                2,
+                &SlotPath::Line {
+                    from: pt(15_000_000, 10_000_000),
+                    to: pt(15_000_000, 15_000_000),
+                }
+            ),
+        ]
+    );
+    assert_eq!(doc.counts[&1], ToolCounts { hits: 2, slots: 0 });
+    assert_eq!(doc.counts[&2], ToolCounts { hits: 1, slots: 2 });
+    assert!(doc.counts_trusted);
+}
+
+#[test]
+fn route_m15_m16_slot_with_arc_radius() {
+    let (doc, diags) = run(&excellon("route-slot.drl"), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    let routes: Vec<&DrillSlot> = known(&doc.slots)
+        .iter()
+        .filter(|s| matches!(s.path, SlotPath::Route { .. }))
+        .collect();
+    assert_eq!(routes.len(), 1);
+    let SlotPath::Route { start, segments } = &routes[0].path else {
+        unreachable!("filtered on Route");
+    };
+    assert_eq!(*start, pt(10_000_000, 10_000_000));
+    assert_eq!(segments.len(), 2);
+    assert_eq!(
+        segments[0],
+        Segment::Line {
+            to: pt(12_000_000, 10_000_000)
+        }
+    );
+    let Segment::Arc(arc) = segments[1] else {
+        panic!("second segment is an arc: {segments:?}");
+    };
+    assert_eq!(arc.dir, ArcDir::Cw);
+    assert_eq!(arc.start, pt(12_000_000, 10_000_000));
+    assert_eq!(arc.end, pt(14_000_000, 12_000_000));
+    assert_eq!(arc.center, pt(14_000_000, 10_000_000));
+    assert!(!arc.full_circle);
+    // 半径 2 mm，顺时针扫角 ≤ 180°：(start − center) × (end − center) ≤ 0
+    let rel = |p: Point| {
+        (
+            i128::from(p.x.0 - arc.center.x.0),
+            i128::from(p.y.0 - arc.center.y.0),
+        )
+    };
+    let ((sx, sy), (ex, ey)) = (rel(arc.start), rel(arc.end));
+    assert_eq!(sx * sx + sy * sy, 2_000_000i128 * 2_000_000);
+    assert_eq!(ex * ex + ey * ey, 2_000_000i128 * 2_000_000);
+    assert!(sx * ey - sy * ex <= 0);
+    // G85 槽与路由槽都按 tool 计入 slots
+    assert_eq!(doc.counts[&1], ToolCounts { hits: 0, slots: 2 });
+}
+
+#[test]
+fn route_bare_coordinates_continue_motion_siemens() {
+    let text = "M48\nMETRIC,LZ\n;FILE_FORMAT=3:3\nT01C1.000\n%\nT01\nG00X0.000Y0.000\nM15\n\
+                G01X1.000Y0.000\nX2.000Y0.000\nX2.000Y1.000\nM16\nM30\n";
+    let (doc, diags) = run(&source("siemens.drl", text.as_bytes()), &[]);
+    assert!(
+        !codes(&diags).contains(&"excellon_slot_unsupported"),
+        "{:?}",
+        codes(&diags)
+    );
+    assert!(doc.counts_trusted);
+    let slots = known(&doc.slots);
+    assert_eq!(slots.len(), 1);
+    let SlotPath::Route { start, segments } = &slots[0].path else {
+        panic!("route expected: {:?}", slots[0].path);
+    };
+    assert_eq!(*start, pt(0, 0));
+    assert_eq!(
+        segments,
+        &[
+            Segment::Line {
+                to: pt(1_000_000, 0)
+            },
+            Segment::Line {
+                to: pt(2_000_000, 0)
+            },
+            Segment::Line {
+                to: pt(2_000_000, 1_000_000)
+            },
+        ]
+    );
+    assert_eq!(doc.counts[&1], ToolCounts { hits: 0, slots: 1 });
+}
+
+#[test]
+fn plating_from_xnc_attribute() {
+    let (doc, diags) = run(&excellon("xnc-npth.drl"), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(doc.tools.len(), 2);
+    for tool in doc.tools.values() {
+        assert_eq!(tool.plating.value, Plating::NonPlated);
+        assert_eq!(tool.plating.source, Some(Source::XncAttribute));
+    }
+    assert!(doc.file_attrs.iter().any(|a| a.name == ".FileFunction"
+        && a.fields == ["NonPlated", "1", "2", "NPTH"]
+        && a.source == Source::XncAttribute));
+}
+
+#[test]
+fn plating_type_sections_altium() {
+    let (doc, diags) = run(&excellon("altium-type-sections.drl"), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    let expected = [
+        (1, Plating::Plated),
+        (2, Plating::Plated),
+        (3, Plating::NonPlated),
+    ];
+    for (number, value) in expected {
+        let plating = &doc.tools[&number].plating;
+        assert_eq!(plating.value, value, "T{number}");
+        assert_eq!(plating.source, Some(Source::GeneratorComment));
+        assert_eq!(plating.detail.as_deref(), Some("altium:TYPE"));
+    }
+    // INCH,LZ + ;FILE_FORMAT=2:4：X0125 → 1.25 inch
+    assert_eq!(points(&doc)[0], pt(31_750_000, 44_450_000));
+}
+
+#[test]
+fn plating_conflict_warning() {
+    let (doc, diags) = run(&excellon("plating-conflict.drl"), &[]);
+    let diag = only(&diags, "excellon_plating_conflict");
+    assert_eq!(diag.severity, Severity::Warning);
+    let tool = &doc.tools[&2];
+    assert_eq!(tool.plating.value, Plating::Plated);
+    assert_eq!(tool.plating.source, Some(Source::XncAttribute));
+    let chosen = diag.chosen.as_ref().expect("chosen");
+    assert_eq!(chosen.source, Source::XncAttribute);
+    assert_eq!(
+        diag.candidates[chosen.index].interpretation["drill_plating"],
+        "plated"
+    );
+    // candidates 列出全部来源
+    for c in &diag.candidates {
+        let sources: Vec<Source> = c.evidence.iter().map(|e| e.provenance.source).collect();
+        assert!(sources.contains(&Source::XncAttribute), "{sources:?}");
+        assert!(sources.contains(&Source::GeneratorComment), "{sources:?}");
+    }
+    // T1 只有 XNC 线索，没有冲突
+    assert_eq!(doc.tools[&1].plating.value, Plating::Plated);
+}
+
+#[test]
+fn plating_override() {
+    let file = excellon("plating-conflict.drl");
+    let overrides = [file_override("drill_plating", &file.path, "non_plated")];
+    let (doc, diags) = run(&file, &overrides);
+    assert!(!doc.tools.is_empty());
+    for tool in doc.tools.values() {
+        assert_eq!(tool.plating.value, Plating::NonPlated);
+        assert_eq!(tool.plating.source, Some(Source::UserOverride));
+    }
+    assert_eq!(
+        only(&diags, "excellon_override_applied").severity,
+        Severity::Info
+    );
+    let conflict = only(&diags, "excellon_plating_conflict");
+    assert_eq!(
+        conflict.chosen.as_ref().map(|c| c.source),
+        Some(Source::UserOverride)
+    );
+}
+
+#[test]
+fn unknown_plating_diagnostic_helper() {
+    let diag = unknown_plating_diagnostic("a.drl", &[1, 2]);
+    assert_eq!(diag.code.as_str(), "excellon_plating_unknown");
+    assert_eq!(diag.severity, Severity::Info);
+    let values: Vec<&str> = diag
+        .resolve_with
+        .iter()
+        .filter(|r| r.arg == "drill_plating")
+        .map(|r| r.value.as_str())
+        .collect();
+    assert_eq!(values, ["a.drl=plated", "a.drl=non_plated"]);
+    assert!(diag.message.contains("T1, T2"), "{}", diag.message);
+    assert_eq!(diag.id.0, "excellon_plating_unknown@a.drl:0");
+    assert!(diag.affected_outputs.is_empty());
+}
+
+#[test]
+fn tool_number_normalization_and_redefinition() {
+    let (doc, diags) = run(&excellon("tool-numbering.drl"), &[]);
+    assert_eq!(doc.tools.keys().copied().collect::<Vec<_>>(), [1, 4, 7]);
+    // T001 与 T01 都是 tool 1
+    assert_eq!(doc.counts[&1].hits, 2);
+    assert_eq!(known(&doc.hits).iter().filter(|h| h.tool == 1).count(), 2);
+    assert_eq!(
+        only(&diags, "excellon_tool_redefined").severity,
+        Severity::Warning
+    );
+    // 以最后一次定义为准
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(900_000)));
+}
+
+#[test]
+fn tool_undefined_is_degraded() {
+    let file = excellon("tool-numbering.drl");
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_undefined");
+    assert_eq!(diag.severity, Severity::Degraded);
+    assert_eq!(
+        diag.affected_outputs,
+        [format!("file:{}/tools/T7/diameter", file.path)]
+    );
+    assert_eq!(
+        doc.tools[&7].diameter,
+        ResultValue::Blocked(vec![diag.id.clone()])
+    );
+    // 孔仍然计数，其他 tool 的孔径不受影响
+    assert_eq!(doc.counts[&7].hits, 1);
+    assert!(doc.hits.known().is_some());
+}
+
+#[test]
+fn tool_diameter_suspicious_no_autoconvert() {
+    let (doc, diags) = run(&excellon("tool-numbering.drl"), &[]);
+    let diag = only(&diags, "excellon_tool_diameter_suspicious");
+    assert_eq!(diag.severity, Severity::Warning);
+    assert_eq!(diag.spans[0].line, 5);
+    assert_eq!(doc.tools[&4].diameter, ResultValue::Known(Nm(139_700_000)));
+}
+
+#[test]
+fn repeat_code_marks_counts_untrusted() {
+    let file = excellon("repeat-code.drl");
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_hit_count_untrusted");
+    assert_eq!(diag.severity, Severity::Degraded);
+    assert_eq!(
+        diag.affected_outputs,
+        [
+            format!("file:{}/hits", file.path),
+            format!("file:{}/counts", file.path)
+        ]
+    );
+    assert!(!doc.counts_trusted);
+    assert_eq!(doc.hits, ResultValue::Blocked(vec![diag.id.clone()]));
+}
+
+#[test]
+fn m71_m72_unit_switch() {
+    let (doc, diags) = run(&excellon("unit-switch.drl"), &[]);
+    let switches: Vec<&Diagnostic> = diags
+        .iter()
+        .filter(|d| d.code.as_str() == "excellon_unit_switch")
+        .collect();
+    assert_eq!(switches.len(), 2);
+    assert!(switches.iter().all(|d| d.severity == Severity::Warning));
+    // M72 之后按 inch、M71 之后按 mm 解码
+    assert_eq!(
+        points(&doc),
+        [
+            pt(1_000_000, 1_000_000),
+            pt(25_400_000, 25_400_000),
+            pt(2_000_000, 2_000_000)
+        ]
+    );
+}
+
+#[test]
+fn tool_change_missing_is_ambiguous() {
+    let (doc, diags) = run(&excellon("allegro-m00-no-toolchange.drl"), &[]);
+    let diag = only(&diags, "excellon_tool_change_missing");
+    assert_eq!(diag.severity, Severity::Ambiguous);
+    assert!(diag.chosen.is_none());
+    assert_eq!(doc.hits, ResultValue::Blocked(vec![diag.id.clone()]));
+    assert!(!doc.counts_trusted);
+    // 格式本身已由 M48 头声明
+    assert!(doc.format.known().is_some());
+}
+
+#[test]
+fn sidecar_hint_is_evidence_only() {
+    let nc_param = source(
+        "pkg/nc_param.txt",
+        b"INTEGER-PLACES 2\nDECIMAL-PLACES 4\nSUPPRESS-LEAD-ZEROES\nENGLISH\n",
+    );
+    let drill = fixture(HEADLESS);
+    let found = hints_from_package(&[&nc_param, &drill]);
+    let hints: Vec<FormatHint> = found.iter().map(|(_, hint)| hint.clone()).collect();
+    assert_eq!(
+        found
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        ["pkg/nc_param.txt"]
+    );
+    assert_eq!(
+        hints,
+        [FormatHint {
+            source: Source::Sidecar,
+            detail: "sidecar:pkg/nc_param.txt".to_owned(),
+            unit: Some(LengthUnit::Inch),
+            zeros: Some(ZeroMode::Tz),
+            digits: Some((2, 4)),
+        }]
+    );
+
+    let (mut doc, mut diags) = run(&drill, &[]);
+    apply_hints(&mut doc, &mut diags, &hints);
+    assert_eq!(doc.hints, hints);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(diag.chosen.is_none());
+    assert!(!diag.affected_outputs.is_empty());
+    assert!(doc.hits.is_blocked());
+    assert!(doc.format.is_blocked());
+    let supported = candidate(diag, "inch,tz,2:4");
+    assert!(supported
+        .evidence
+        .iter()
+        .any(|e| e.provenance.source == Source::Sidecar && e.stance == Stance::Supports));
+    let contradicted = candidate(diag, "metric,tz,3:3");
+    assert!(contradicted
+        .evidence
+        .iter()
+        .any(|e| e.provenance.source == Source::Sidecar && e.stance == Stance::Contradicts));
+    assert!(supported.confidence < contradicted.confidence);
+}
+
+#[test]
+fn geometry_rerank_changes_confidence_only() {
+    let file = fixture(HEADLESS);
+    let (doc, mut diags) = run(&file, &[]);
+    // inch,tz,2:4 解码出的 5 个孔位
+    let pads = [
+        pt(31_750_000, 44_450_000),
+        pt(38_100_000, 44_450_000),
+        pt(44_450_000, 44_450_000),
+        pt(50_800_000, 25_400_000),
+        pt(50_800_000, 31_750_000),
+    ];
+    let outline = BBox {
+        min: pt(0, 0),
+        max: pt(60_000_000, 50_000_000),
+    };
+    let before = diags.clone();
+    rerank_with_geometry(&file, &[], &mut diags, None, &pads);
+    assert_eq!(diags, before, "no outline, no change");
+    rerank_with_geometry(&file, &[], &mut diags, Some(outline), &pads);
+
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(diag.chosen.is_none());
+    assert_eq!(diag.affected_outputs, before[0].affected_outputs);
+    let best = candidate(diag, "inch,tz,2:4");
+    assert_eq!(best.confidence, Confidence::High);
+    assert!(best.recommended);
+    assert_eq!(diag.candidates.iter().filter(|c| c.recommended).count(), 1);
+    assert!(best.evidence.iter().any(|e| {
+        e.provenance.source == Source::GeometryEvidence
+            && e.provenance.detail.as_deref() == Some("inside_outline=1000‰ on_pad=1000‰")
+    }));
+    // 只改候选：interpretation、consequence、DrillDoc 都不变
+    assert_eq!(
+        diag.candidates
+            .iter()
+            .map(|c| (&c.interpretation, &c.consequence))
+            .collect::<Vec<_>>(),
+        before[0]
+            .candidates
+            .iter()
+            .map(|c| (&c.interpretation, &c.consequence))
+            .collect::<Vec<_>>()
+    );
+    assert!(doc.hits.is_blocked());
+}
+
+#[test]
+fn chosen_never_from_hint_or_geometry() {
+    let dir = fixture_dir().join("handwritten/excellon");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .expect("fixture dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".drl"))
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 15);
+    let mut files: Vec<SourceFile> = names.iter().map(|name| excellon(name)).collect();
+    files.push(fixture(HEADLESS));
+    let nc_param = source(
+        "nc_param.txt",
+        b"INTEGER-PLACES 2\nDECIMAL-PLACES 4\nSUPPRESS-LEAD-ZEROES\nENGLISH\n",
+    );
+    let hints: Vec<FormatHint> = hints_from_package(&[&nc_param])
+        .into_iter()
+        .map(|(_, hint)| hint)
+        .collect();
+    let outline = BBox {
+        min: pt(-1_000_000_000, -1_000_000_000),
+        max: pt(1_000_000_000, 1_000_000_000),
+    };
+    let declared = [
+        Source::StandardHeader,
+        Source::XncAttribute,
+        Source::GeneratorComment,
+        Source::UserOverride,
+    ];
+    let mut checked = 0;
+    for file in &files {
+        let (mut doc, mut diags) = run(file, &[]);
+        // 旁路提示与几何印证都不能填 chosen
+        apply_hints(&mut doc, &mut diags, &hints);
+        rerank_with_geometry(file, &[], &mut diags, Some(outline), &[]);
+        for diag in &diags {
+            if let Some(chosen) = &diag.chosen {
+                assert!(
+                    declared.contains(&chosen.source),
+                    "{}: {} chosen from {:?}",
+                    file.path,
+                    diag.code.as_str(),
+                    chosen.source
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn comment_structured_extraction() {
+    let text = "M48\n\
+                ; #@! TF.FileFunction,MixedPlating,1,2\n\
+                ;FILE_FORMAT=3:3\n\
+                ;Layer_Color=9474304\n\
+                ;T01 Holesize 1. = 0.800000 Tolerance = +0.050000/-0.050000 NON_PLATED MM Quantity = 1\n\
+                METRIC,TZ\n\
+                T01C0.800\n\
+                ;TYPE=PLATED\n\
+                T02C1.000\n\
+                ;free text with Gerber-like tail *%\n\
+                %\n\
+                T01\n\
+                X10000Y10000\n\
+                T02\n\
+                X20000Y10000\n\
+                M30\n";
+    let file = source("mixed.drl", text.as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    // 其他 `;` 注释不产生诊断
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(
+        doc.file_attrs,
+        [FileAttribute {
+            name: ".FileFunction".to_owned(),
+            fields: vec!["MixedPlating".to_owned(), "1".to_owned(), "2".to_owned()],
+            source: Source::XncAttribute,
+            pos: doc.file_attrs[0].pos,
+        }]
+    );
+    assert_eq!(doc.file_attrs[0].pos.line, 2);
+    assert!(doc.format_provenance.iter().any(|p| {
+        p.source == Source::GeneratorComment
+            && p.detail.as_deref() == Some("digits=3:3")
+            && p.span.as_ref().map(|s| s.line) == Some(3)
+    }));
+    let t1 = &doc.tools[&1].plating;
+    assert_eq!(
+        (t1.value, t1.source, t1.detail.as_deref()),
+        (
+            Plating::NonPlated,
+            Some(Source::GeneratorComment),
+            Some("allegro:Holesize")
+        )
+    );
+    let t2 = &doc.tools[&2].plating;
+    assert_eq!(
+        (t2.value, t2.source, t2.detail.as_deref()),
+        (
+            Plating::Plated,
+            Some(Source::GeneratorComment),
+            Some("altium:TYPE")
+        )
+    );
+    assert_eq!(
+        points(&doc),
+        [pt(10_000_000, 10_000_000), pt(20_000_000, 10_000_000)]
+    );
+}
+
+#[test]
+fn coordinates_and_spans_exact() {
+    let mut files: Vec<SourceFile> = [
+        "altium-lz-file-format.drl",
+        "eagle-tz-suffix.drl",
+        "kicad4-tz-decimal.drl",
+        "unit-switch.drl",
+    ]
+    .iter()
+    .map(|name| excellon(name))
+    .collect();
+    files.push(source(
+        "crlf.drl",
+        b"M48\r\nMETRIC\r\nT1C0.800\r\n%\r\nT1\r\n  X1.0Y2.0  \r\nX3.0Y4.0 ; note\r\nM30\r\n",
+    ));
+    for file in &files {
+        let (doc, _) = run(file, &[]);
+        let text = std::str::from_utf8(&file.bytes).expect("utf-8 fixture");
+        let lines: Vec<&str> = text.lines().collect();
+        let hits = known(&doc.hits);
+        assert!(!hits.is_empty(), "{}", file.path);
+        for hit in hits {
+            let slice = &text[usize_of(hit.pos.byte_start)..usize_of(hit.pos.byte_end)];
+            let line = lines[usize::try_from(hit.pos.line).expect("line") - 1];
+            // 坐标行本身：不含行尾换行、首尾空白与行尾注释
+            assert_eq!(slice, line.split(';').next().unwrap_or_default().trim());
+            assert!(!slice.contains(['\n', '\r']));
+            assert_eq!(
+                usize::try_from(hit.pos.col).expect("col"),
+                line.find(slice).expect("slice in line") + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn end_missing_warning() {
+    let file = source("no-m30.drl", b"M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n");
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_end_missing");
+    assert_eq!(diag.severity, Severity::Warning);
+    assert_eq!(usize_of(diag.spans[0].byte_start), file.bytes.len());
+    assert_eq!(points(&doc), [pt(1_000_000, 1_000_000)]);
+}
+
+#[test]
+fn format_comment_with_space_after_semicolon() {
+    // KiCad 源码写 `; FORMAT={`（分号后有空格），fixture 写 `;FORMAT=`，两种都识别
+    let text = "M48\n; FORMAT={3:3/ absolute / metric / suppress leading zeros}\nT1C0.800\n%\nT1\n\
+                X12500Y5000\nM30\n";
+    let (doc, diags) = run(&source("kicad-space.drl", text.as_bytes()), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(
+        *known(&doc.format),
+        ExcellonFormat {
+            unit: LengthUnit::Mm,
+            number: NumberFormat::Fixed {
+                zeros: ZeroMode::Tz,
+                int_digits: 3,
+                dec_digits: 3,
+            },
+        }
+    );
+    assert!(doc
+        .format_provenance
+        .iter()
+        .all(|p| p.source == Source::GeneratorComment));
+    assert_eq!(points(&doc), [pt(12_500_000, 5_000_000)]);
+}

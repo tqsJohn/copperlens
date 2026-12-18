@@ -1,0 +1,32 @@
+//! 所有者：TASK-009（L2 / 层识别；TASK-014 追加 inspect 类变体）
+//!
+//! 层识别与 inspect 诊断码：code 以 "layer_" 开头，变体只由所有者任务追加。
+
+crate::diag_codes! {
+    pub enum LayerCode {
+        /// 不同优先级的来源不一致：采用最高优先级来源的结论，列出全部来源。
+        RoleConflict => ("layer_role_conflict", Warning, ["layer_role"]),
+        /// 同一优先级的来源不一致：层角色被阻断。
+        RoleAmbiguous => ("layer_role_ambiguous", Ambiguous, ["layer_role"]),
+        /// 没有任何来源能识别层角色。
+        RoleUnknown => ("layer_role_unknown", Warning, ["layer_role"]),
+        /// `.FileFunction`、gbrjob FileFunction 或 layer_role 覆盖值不合法。
+        FileFunctionInvalid => ("layer_file_function_invalid", Warning, ["layer_role"]),
+        /// 铜层叠层顺序无法确定（内层缺序号或铜层位置重复）。
+        StackupOrderUnknown => ("layer_stackup_order_unknown", Warning, ["layer_role"]),
+        /// gbrjob 声明的铜层数与识别出的铜层数不一致。
+        JobLayerCountMismatch => ("layer_job_layer_count_mismatch", Warning, []),
+        /// 多个文件的层功能相同（PITFALLS Z3）。
+        RoleDuplicate => ("layer_role_duplicate", Warning, ["layer_role"]),
+        /// 没有 Profile 层，gbrjob 也没有声明 Size：板框未知。
+        OutlineMissing => ("layer_outline_missing", Degraded, ["layer_role"]),
+        /// 多个层被识别为 Profile：板框有歧义。
+        OutlineMultiple => ("layer_outline_multiple", Ambiguous, ["layer_role"]),
+        /// Profile 层的线段端点存在奇数度点：板框没有闭合。
+        OutlineOpen => ("layer_outline_open", Warning, []),
+        /// 输入中有多个 job 文件：只采用 path 字节序最前者。
+        JobMultiple => ("layer_job_multiple", Warning, []),
+        /// 输出中疑似个人信息的值被替换为 `"<redacted>"`。
+        PiiRedacted => ("layer_pii_redacted", Info, []),
+    }
+}

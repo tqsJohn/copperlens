@@ -1,0 +1,8 @@
+G04 handwritten sample: inch unit contradicted by G71*
+%FSLAX46Y46*%
+%MOIN*%
+G71*
+%ADD10C,0.02*%
+D10*
+X1000000Y1000000D03*
+M02*

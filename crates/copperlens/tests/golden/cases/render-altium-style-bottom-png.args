@@ -1,0 +1,9 @@
+render
+{fixtures}/generated/packages/altium-style
+--out
+{tmp}/board.png
+--dpi
+254
+--side
+bottom
+--json

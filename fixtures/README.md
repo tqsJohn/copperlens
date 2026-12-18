@@ -1,0 +1,145 @@
+# fixtures 约定
+
+测试样例以自生成为主（D8 / D13）。入库的每个文件都必须有来源、许可和校验和记录，并通过许可与 PII 门禁。
+
+## 目录
+
+| 路径 | 内容 | 由谁产生 |
+|------|------|----------|
+| `generated/<set>/` | 生成物（入库，禁止手改） | 生成测试；`generated/{gerber,excellon,packages}` 只由 `crates/copperlens/tests/fixture_codegen.rs` 生成 |
+| `handwritten/<set>/` | 手写最小样例（每个文件 5–20 行） | 手写；二进制字节（如 0xE9、0x1A、BOM）用 `printf` 写入 |
+| `kicad-frozen/<set>/` | 冻结的 kicad-cli 导出物 | `scripts/fixtures/freeze-kicad-export.sh` |
+| `vendored/<set>/` | 许可白名单内的第三方样例 | 原样复制，附 `NOTICE`（CC-BY 必需） |
+| `external/sources.tsv` | copyleft / 未声明许可语料的登记表（入库） | 手工登记 |
+| `external/.cache/` | opt-in 下载的外部语料（已在 `.gitignore` 中忽略，永不入库） | `scripts/fixtures/fetch-external.sh` |
+
+`fixtures/` 顶层只允许本文件、`external/` 与 4 个类别目录；类别目录下只允许 set 目录。
+
+## 归属
+
+- 新增样例的任务新建自己的 set 目录和 `MANIFEST.tsv`，不修改其他任务的 set，以免同 wave 冲突。
+- `fixture_codegen.rs` 的漂移检查只覆盖 `generated/{gerber,excellon,packages}`。其他任务需要生成样例时，新建 `generated/<新 set>/` 和自己的生成测试（例如 `crates/<crate>/tests/fixtures_<set>.rs`），不修改 `fixture_codegen.rs`。
+- 需要手写样例时，新建 `handwritten/<新 set>/`。
+
+## MANIFEST.tsv
+
+每个 set 目录一个，用 TAB 分隔，只用 LF，表头固定：
+
+```
+path	origin	license	sha256	generator	notes
+```
+
+- `path`：相对 set 目录的 `/` 分隔路径；set 下每个文件恰好登记一行。根目录的 `MANIFEST.tsv` 与 `NOTICE` 不登记。
+- `origin`：必须等于类别目录名（`generated`、`handwritten`、`kicad-frozen` 或 `vendored`）。
+- `license`：只允许 `MIT`、`BSD-2-Clause`、`BSD-3-Clause`、`CC0-1.0`、`CC-BY-3.0`、`CC-BY-4.0`。`CC-BY-*` 条目要求同 set 的 `NOTICE` 写出该路径及署名。
+- `sha256`：文件内容的 SHA-256，64 位小写十六进制（如 `sha256sum <文件>`）。
+- `generator`：例如 `fixture_codegen`、`kicad-cli 9.0.9`；手写样例填 `-`。
+- `notes`：样例用途；用 f64 传参的生成物在这里注明（见下文 codegen）。
+
+## 许可与来源（PITFALLS L1–L6）
+
+- 只 vendor 白名单许可的样例。CC-BY-SA、GPL、CERN-OHL 以及未声明许可的样例一律不入库，只能登记到 `external/sources.tsv`，走 opt-in 下载（L1）。
+- 禁止提交客户文件。
+- 手写样例按语义重写，不逐字复制 Ucamco 规范中的示例；规范 PDF 不入库（L4）。
+- gerbv 只作为外部可执行 oracle 运行，不复制它的测试文件或代码（L3）。
+- 公开样例只有在逐个追溯到上游许可之后才能 vendor（L2）。
+
+## PII 规则（PITFALLS J5 / L5）
+
+`fixture_policy` 对 set 内的全部文件（含 `MANIFEST.tsv` 与 `NOTICE`）做字节级扫描，命中下列任一项即失败：
+
+- 邮箱（`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`）；
+- `TJ.B_Owner`、`C:/Users/`、`C:\Users\`、`/home/`、`/Users/`、`Layout Name:`；
+- `CreationDate` 之后的值不是冻结值 `2000-01-01T00:00:00+00:00`。
+
+## 门禁
+
+```sh
+cargo test -p copperlens --test fixture_policy --locked
+```
+
+检查全部 set：文件逐一登记、sha256 一致、许可在白名单内、PII 扫描通过，`fixtures/` 下没有 set 之外的文件。
+随 `cargo test` 在三平台 CI 运行。
+
+设置 `COPPERLENS_FIXTURE_SETS=<set>[,<set>…]`（相对 `fixtures/`，如 `handwritten/negative`）时只检查列出的 set，
+扫描器单元测试照常运行；列出的 set 不存在即失败。并行任务只检查自己的 set：
+
+```sh
+COPPERLENS_FIXTURE_SETS=handwritten/negative cargo test -p copperlens --test fixture_policy --locked
+```
+
+## codegen 与 BLESS
+
+`fixture_codegen.rs` 生成 `generated/{gerber,excellon,packages}` 的全部文件和 `MANIFEST.tsv`：
+
+- Gerber 用 gerber-types 0.7（dev-dependency）构建命令再序列化；Excellon 与 gbrjob 用测试内的字符串模板。
+- 坐标以整数 nm 计算，不用 f64 计算坐标。gerber-types 的 aperture、宏与 SR 参数只能传 f64，因此只传打印结果与十进制字面量完全一致的值，并在 `notes` 中注明。
+- gerber-types 0.7 把 `ApertureBlock::Open` 写成 `%AB<n>*%`（缺 `D`），`block-aperture.gbr` 的开块行改用字符串模板 `%ABD100*%`。
+- zip 条目按名称排序，Deflated 压缩，时间戳固定为 1980-01-01 00:00:00，权限 0644。
+
+不带 BLESS 运行时逐字节比较磁盘与生成结果，并要求这 3 个 set 下没有多余文件。修改生成代码后重新生成：
+
+```sh
+COPPERLENS_BLESS=1 cargo test -p copperlens --test fixture_codegen --locked
+cargo test -p copperlens --test fixture_codegen --locked
+```
+
+然后检查 `git diff`。zip 字节依赖 zip / flate2 的版本，依赖升级后漂移检查会失败，需要 BLESS 并复核。
+
+### 下游依赖的样例特征
+
+下面这些特征由 `sample_features` 测试固定，TASK-009 / TASK-014 的断言和 TASK-014 / TASK-015 / TASK-016 的 golden 都依赖它们。修改时必须同步更新引用方，并重新 BLESS 对应的 golden：
+
+- `packages/kicad-style/board-Edge_Cuts.gbr`：`%TF.FileFunction,Profile,NP*%`，闭合的 100 × 80 mm 矩形外形（首个 D02 点等于最后一个 D01 终点）；
+- `packages/kicad-style/board-PTH.drl`：M48 头中定义 `T01C…`，体内有 `T01` 选刀与钻孔；
+- `packages/altium-style/board.TXT`：头部有 `METRIC,LZ` 与 `;FILE_FORMAT=4:4`；
+- `packages/eagle-style/`：没有含 `FileFunction,Profile` 的文件（无板框层），Gerber 语法的 `board.gbrjob` 不含 `Size`；
+- 三个 zip 的条目数：kicad-style 9 个、altium-style 8 个、eagle-style 6 个，条目名与目录中的文件名相同。
+
+`handwritten/negative/` 下 4 个 Gerber 负例都在缺陷之前声明 `%TF.FileFunction,Copper,L1,Top*%`，让层识别落在铜层上。
+
+## 冻结 kicad-cli 导出
+
+只导出为本仓库编写的 MIT 设计。脚本固定使用 kicad-cli 9.0.9，版本不符时直接退出：
+
+```sh
+scripts/fixtures/freeze-kicad-export.sh path/to/board.kicad_pcb fixtures/kicad-frozen/<set>
+COPPERLENS_FIXTURE_SETS=kicad-frozen/<set> cargo test -p copperlens --test fixture_policy --locked
+```
+
+- kicad-cli 不在 `PATH` 中时，用 `KICAD_CLI` 指定可执行文件路径。
+- 输出目录必须不存在或为空。
+- 导出参数写死在脚本中，执行前再按 `kicad-cli pcb export gerbers|drill --help` 核对一遍。
+- `TF.CreationDate`、G04 与 `; DRILL` 头注释中的日期、gbrjob 的 `"CreationDate"` 都统一替换为 `2000-01-01T00:00:00+00:00`；归一化后仍有时间戳残留时脚本失败。
+- 脚本生成的 `MANIFEST.tsv` 为 `origin = kicad-frozen`、`license = MIT`、`generator = kicad-cli 9.0.9`。
+- 提交前检查导出物中的项目名等元数据，不得含 PII。
+
+`--self-test` 用内嵌样本和 kicad-cli 替身检查归一化、残留检查、MANIFEST 生成和完整流程，不需要安装 KiCad：
+
+```sh
+bash scripts/fixtures/freeze-kicad-export.sh --self-test
+```
+
+升级 KiCad 时，先改脚本中的 `KICAD_CLI_VERSION`，按新版本的 `--help` 核对参数，再重新冻结全部 `kicad-frozen` set。
+
+## copyleft 外部语料（opt-in）
+
+1. 在 `external/sources.tsv` 登记一行：`name<TAB>url<TAB>sha256<TAB>spdx<TAB>license_url`。
+   - `name` 只含 `[A-Za-z0-9._-]`，以字母或数字开头；
+   - `url` 与 `license_url` 只接受 `https://` 或 `file://`。
+2. 下载并校验：
+
+   ```sh
+   scripts/fixtures/fetch-external.sh [--sources <tsv>] [--dest <dir>]
+   ```
+
+   默认下载到 `external/.cache/<name>`，SHA-256 不符时删除下载并以非 0 退出。许可文本保存为 `<name>.LICENSE`。
+3. 运行 opt-in 测试：
+
+   ```sh
+   cargo test -p copperlens --features external-corpus --test external_corpus --locked
+   ```
+
+   测试对每个文件校验 SHA-256 与 LICENSE，再运行 `copperlens inspect <file> --json`。要求退出码为 0 或 1（101 = panic），且 stdout 是合法 JSON。登记为空或缓存缺文件时失败。
+
+默认 CI 不运行下载脚本和这个测试目标。

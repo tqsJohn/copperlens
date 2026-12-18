@@ -1,0 +1,10 @@
+G04 handwritten sample: deprecated commands that only confirm defaults*
+%FSLAX25Y25*MOIN*%
+%IR0*IPPOS*OFA0B0*MIA0B0*SFA1B1*%
+G70*
+%ADD10C,0.01*%
+G54D10*
+G01*
+X10000Y10000D02*
+X50000Y10000D01*
+M02*

@@ -1,0 +1,7 @@
+query
+{fixtures}/generated/packages/kicad-style.zip
+--tool
+T01
+--limit
+5
+--json

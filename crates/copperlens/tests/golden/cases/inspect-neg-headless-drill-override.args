@@ -1,0 +1,5 @@
+inspect
+{fixtures}/handwritten/negative/excellon-headless.drl
+--excellon-format
+excellon-headless.drl=inch,tz,2:4
+--json

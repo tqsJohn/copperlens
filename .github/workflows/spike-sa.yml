@@ -1,0 +1,52 @@
+# S-A spike measurements on the reference machine (GitHub Actions ubuntu-latest).
+# Timing and counting run as two separate builds (PC-009): the timing build has
+# no instrumentation; the count build enables `--features instrument`.
+# The rule-3 stroke comparison runs at 1e4 and 1e5 strokes: 1e6 strokes of E6
+# capsules (about 7.6e7 input edges, about 19 GB peak RSS) do not fit in the
+# 16 GB of an ubuntu-latest runner (see docs/spikes/S-A.md).
+name: spike-sa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["spike/s-a"]
+
+permissions:
+  contents: read
+
+jobs:
+  s-a:
+    name: S-A measurements
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      SPIKE_RUNNER: github-ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Environment
+        run: |
+          mkdir -p spikes/results/S-A/ci
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "runner=${SPIKE_RUNNER}"
+            echo "rustc=$(rustc -V)"
+            echo "cargo=$(cargo -V)"
+            echo "nproc=$(nproc)"
+            echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
+            echo "mem_total_kb=$(grep MemTotal /proc/meminfo | tr -s ' ' | cut -d' ' -f2)"
+            echo "kernel=$(uname -sr)"
+          } | tee spikes/results/S-A/ci/env.txt
+      - name: Unit tests
+        run: cargo test --locked --manifest-path spikes/Cargo.toml --workspace
+      - name: Timing (no instrumentation)
+        run: cargo run --locked --release --manifest-path spikes/Cargo.toml -p spike-harness -- sa --mode timing --stroke-scales 1e4,1e5 --out spikes/results/S-A/ci
+      - name: Count (instrumented build)
+        if: ${{ !cancelled() }}
+        run: cargo run --locked --release --manifest-path spikes/Cargo.toml -p spike-harness --features instrument -- sa --mode count --stroke-scales 1e4,1e5 --out spikes/results/S-A/ci
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: spike-sa-results
+          path: spikes/results/S-A/ci
+          if-no-files-found: error

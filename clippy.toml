@@ -1,0 +1,31 @@
+msrv = "1.92"
+
+# i_overlay 只允许整数 API + 显式 Solver 的布尔（REC-04 / REC-07 / E6E2）；
+# tools/clippy-ban-probe 是反向探针，CI 用它证明这些路径可以解析并且生效。
+disallowed-methods = [
+    { path = "i_overlay::core::overlay::Overlay::new", reason = "默认 Solver 带 multithreading：用 Overlay::new_custom 并显式传 Solver { multithreading: None, .. }" },
+    { path = "i_overlay::core::overlay::Overlay::from_subj_and_clip", reason = "默认 Solver：用 from_subj_and_clip_custom" },
+    { path = "i_overlay::core::overlay::Overlay::from_subj", reason = "默认 Solver：用 from_subj_custom" },
+    { path = "i_overlay::core::simplify::Simplify::simplify", reason = "写死默认 Solver（REC-07）" },
+    { path = "i_overlay::core::single::SingleIntOverlay::overlay", reason = "写死默认 Solver（REC-07）" },
+    { path = "i_overlay::mesh::int::stroke::offset::IntStrokeOffset::stroke", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::stroke::offset::IntStrokeOffset::stroke_into", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::stroke::offset::IntStrokeOffset::stroke_custom", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::stroke::offset::IntStrokeOffset::stroke_custom_into", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::outline::offset::IntOutlineOffset::outline", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::outline::offset::IntOutlineOffset::outline_into", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::outline::offset::IntOutlineOffset::outline_custom", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::outline::offset::IntOutlineOffset::outline_custom_into", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::variable_stroke::offset::IntVariableStrokeOffset::variable_stroke", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::variable_stroke::offset::IntVariableStrokeOffset::variable_stroke_into", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::variable_stroke::offset::IntVariableStrokeOffset::variable_stroke_custom", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::variable_stroke::offset::IntVariableStrokeOffset::variable_stroke_custom_into", reason = "E6E2：禁止 mesh" },
+]
+
+disallowed-types = [
+    { path = "i_overlay::mesh::int::style::IntStrokeStyle", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::int::style::IntOutlineStyle", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::float::style::StrokeStyle", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::mesh::float::style::OutlineStyle", reason = "E6E2：禁止 mesh" },
+    { path = "i_overlay::float::overlay::FloatOverlay", reason = "只用整数 API" },
+]

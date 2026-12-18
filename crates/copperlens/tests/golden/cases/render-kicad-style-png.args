@@ -1,0 +1,7 @@
+render
+{fixtures}/generated/packages/kicad-style
+--out
+{tmp}/board.png
+--dpi
+254
+--json

@@ -1,0 +1,3 @@
+inspect
+{fixtures}/handwritten/negative/gerber-ipneg.gbr
+--json
