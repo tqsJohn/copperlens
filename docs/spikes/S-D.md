@@ -1,6 +1,24 @@
 # S-D spike：2^20 放大参照下的面积误差界 |ΔA| ≤ ΣL_e·D_e、拓扑变化阈值与事后证书（G13）
 
-TASK-002。判定规则原文取自 findings.json#spike_scope.S-D.decision_rules（逐字见“判定”段）。全部数据在本地生成：S-D 只做整数运算，不计时，结果与机器无关（同一命令两次运行写出的 5 个结果文件逐字节相同）。原始数据和 `## Decision` 段可以用下面两条命令复算：
+TASK-002。判定规则原文取自 findings.json#spike_scope.S-D.decision_rules（逐字见“判定”段）。全部数据在本地生成：S-D 只做整数运算，不计时，结果与机器无关（同一命令两次运行写出的 5 个结果文件逐字节相同）。原始数据和 `## measure 工作量计量（plan 登记）
+
+1. **来源。** 本节由 S1 第三轮 gap-fix 计划（run-plan-gaps-3）的 TASK-007 / TASK-009 登记，不是 sd-decide 的输出。证书两项权重与 CERT_WORK_MAX 由用户在 RT-B1 (a′) 续跑时裁定，按 spike 消费规则登记到 ## Decision 段（`crates/copperlens-engine/src/measure/config.rs` 中有对应的 `// spike:` 记录行，由 `tests/measure_spike_constants.rs` 校验）；其余常量为计划决策值，只在本节登记。原始数据在 execute Run 的 evidence（t007-r2、t009）。
+2. **单位。** tick = 参考机（本机 release，lto = fat，热点包 opt-level 3）上的预测 ns；overlay 单位 = E + F + 2X（输入边、i_overlay 扫描分段、合成交点）；证书 = CE·(E + X_cert) + WV·(W_self + W_cross)；证书闸门计数 = winding_visits + leaf_checks + seg_hits（CertStats::work）。
+3. **证书两项权重（TASK-007，用户裁定 800 / 26）。** 按模型计价口径 cert_ns = CE·(E + X_cert) + WV·work 拟合 6 个语料（`scripts/perf/gen-measure-cost.sh`，证书耗时为空闲机 3 次中位数）：
+
+   | 语料 | E + X_cert | work | 证书 ms（实测） | 800 / 26 预测 ms | 残差 |
+   |---|---|---|---|---|---|
+   | zig 12000 3000 | 2,015,520 | 130,870,680 | 5171 | 5015 | −3% |
+   | zig 24000 3000 | 3,647,040 | 249,213,360 | 8904 | 9397 | +6% |
+   | zig 50000 3000 | 7,182,000 | 505,622,500 | 15909 | 18892 | +19% |
+   | stripes 10000 | 660,000 | 138,640,000 | 3888 | 4133 | +6% |
+   | stripes 20000 | 1,320,000 | 277,280,000 | 9227 | 8265 | −10% |
+   | stripes 60000 | 3,960,000 | 831,840,000 | 32876 | 24796 | −25% |
+
+   无约束最小二乘得 CE ≈ −611、WV ≈ 41.5（CE 为负，不可用）；在 CE ∈ [800, 4000]、WV ∈ [5, 35] 内按相对误差约束拟合得 CE = 800、WV = 26。早先按计划口径（V = 输出顶点）拟合的 3218 / 23 被套到 4–5 倍大的 E + X_cert 上，使真实语料 z50k 在预检被阻断，已弃用。
+4. **CERT_WORK_MAX（TASK-007 步骤 2 (h)，path=b）。** `CERT_FEASIBILITY a4_work=831840000 real_max_work=505622500 ratio=1.65 conv_cap=1442307692 verdict=ok lo=1011245000 hi=1442307692 pick=1200000000 cert_work_max=1200000000 in_range=1`。RT-B1 按 (a′)：stripes 类对抗输入由标定后的合成预检单独阻断，证书闸门只作安全网，超限时 copper_area 为 Blocked，不降级为 empirical。
+
+## Decision` 段可以用下面两条命令复算：
 
 ```
 cargo run --release --manifest-path spikes/Cargo.toml -p spike-harness --features instrument -- sd --out spikes/results/S-D
@@ -357,3 +375,6 @@ AREA_BOUND_KIND=certified
 UNCERTAIN_D_FACTOR=2
 CERT_D_MAX_NM=4
 ANALYTIC_COORD_BOUND_NM=536870912
+MEASURE_TICKS_PER_CERT_EDGE=800
+MEASURE_TICKS_PER_WINDING_VISIT=26
+CERT_WORK_MAX=1200000000

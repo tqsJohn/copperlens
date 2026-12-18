@@ -25,6 +25,7 @@
 //! - C4 只保留距离 ≤ CAP2 且小于当前最优的候选线段，按 (距离, 编号) 排序后两两检测：一对的值为
 //!   二者距离的较大者，排序后为内层距离，≥ 当前最优即可 break；所需距离一旦超过 CAP2 立即返回 None。
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use copperlens_geom::boolean::compose::RegionFill;
@@ -78,7 +79,8 @@ struct Program {
     index: ItemIndex,
 }
 
-/// 证书 C4 段的确定性计数器（性能回归断言用，不依赖计时）。
+/// 证书的确定性计数器（性能回归断言与工作量闸门用，不依赖计时）。只在调用粒度累加，不进入逐边
+/// 内层循环。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CertStats {
     /// C4 检查过的输出顶点数。
@@ -87,6 +89,47 @@ pub struct CertStats {
     pub seg_hits: u64,
     /// C4 中 crosses 的调用次数。
     pub cross_tests: u64,
+    /// C3 精确边界判定（on_boundary）的调用次数。
+    pub samples: u64,
+    /// 环绕访问：每次 Leaf::winding 所遍历的边数（行桶或全部边）之和。
+    pub winding_visits: u64,
+    /// 叶检查：每次 fill 所检查的候选叶数之和。
+    pub leaf_checks: u64,
+}
+
+impl CertStats {
+    /// 证书实际访问型工作量：环绕访问 + 叶检查 + C4 候选命中（工作量闸门的计数单位）。
+    pub fn work(&self) -> u64 {
+        self.winding_visits
+            .saturating_add(self.leaf_checks)
+            .saturating_add(self.seg_hits)
+    }
+}
+
+/// [`certify_budgeted`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertOutcome {
+    /// C4 在 d（nm）内成立。
+    Holds(i64),
+    /// 证书不成立（d 超过 CERT_D_MAX_NM、坐标超限或输入无法还原）。
+    Fails,
+    /// 实际工作量超过 work_max，证书在中途停止（不是证书失败）。
+    WorkExceeded,
+}
+
+/// 证书计数器与工作量上限。
+struct Meter {
+    stats: CertStats,
+    work_max: u64,
+    exceeded: bool,
+}
+
+impl Meter {
+    /// 工作量已超过上限（记下，供调用方区分“超限”与“证书失败”）。
+    fn over(&mut self) -> bool {
+        self.exceeded = self.stats.work() > self.work_max;
+        self.exceeded
+    }
 }
 
 /// 求 C4 成立的最小 d（nm）。items 为 compose 的输入（按文件顺序），region_fill 为该层的
@@ -105,16 +148,40 @@ pub fn certify_stats(
     region_fill: Option<RegionFill>,
     shapes: &[ScaledShape],
 ) -> (Option<i64>, CertStats) {
-    let mut stats = CertStats::default();
-    let d = certify_counted(items, region_fill, shapes, &mut stats);
-    (d, stats)
+    let (outcome, stats) = certify_budgeted(items, region_fill, shapes, u64::MAX);
+    match outcome {
+        CertOutcome::Holds(d) => (Some(d), stats),
+        CertOutcome::Fails | CertOutcome::WorkExceeded => (None, stats),
+    }
+}
+
+/// 与 [`certify_stats`] 相同，但实际工作量（[`CertStats::work`]）超过 work_max 时立即停止并返回
+/// [`CertOutcome::WorkExceeded`]（每次 on_boundary 之后与 C4 每个输出顶点之后检查）。
+pub fn certify_budgeted(
+    items: &[Item],
+    region_fill: Option<RegionFill>,
+    shapes: &[ScaledShape],
+    work_max: u64,
+) -> (CertOutcome, CertStats) {
+    let mut meter = Meter {
+        stats: CertStats::default(),
+        work_max,
+        exceeded: false,
+    };
+    let d = certify_counted(items, region_fill, shapes, &mut meter);
+    let outcome = match d {
+        _ if meter.exceeded => CertOutcome::WorkExceeded,
+        Some(d) => CertOutcome::Holds(d),
+        None => CertOutcome::Fails,
+    };
+    (outcome, meter.stats)
 }
 
 fn certify_counted(
     items: &[Item],
     region_fill: Option<RegionFill>,
     shapes: &[ScaledShape],
-    stats: &mut CertStats,
+    meter: &mut Meter,
 ) -> Option<i64> {
     let program = Program::new(items, region_fill)?;
     let output = output_segments(shapes)?;
@@ -136,7 +203,11 @@ fn certify_counted(
             let back = (-e.0, -e.1);
             let mid = ((a.0 + b.0) / 2, (a.1 + b.1) / 2);
             for (q, v, vertex) in [(a, e, true), (b, back, true), (mid, e, false)] {
-                if !program.on_boundary(&near, q, v)? {
+                let edge = program.on_boundary(&near, q, v, &mut meter.stats)?;
+                if meter.over() {
+                    return None;
+                }
+                if !edge {
                     continue;
                 }
                 if vertex {
@@ -170,6 +241,7 @@ fn certify_counted(
     let seg_index = SegIndex::new(input)?;
     let mut near: Vec<(u128, usize)> = Vec::new();
     for &(v, _) in &output {
+        let stats = &mut meter.stats;
         stats.output_vertices += 1;
         let mut best: Option<u128> = None;
         for i in corner_index.near(v) {
@@ -201,6 +273,9 @@ fn certify_counted(
                     break;
                 }
             }
+        }
+        if meter.over() {
+            return None;
         }
         need = need.max(best?);
         if need > CAP2 as u128 {
@@ -260,14 +335,15 @@ impl Program {
     }
 
     /// 精确结果在 q + εu + ε²w（ε → 0+）处是否为铜。near 为包围盒可能含 q 的叶子。
-    fn fill(&self, near: &[u32], q: Pt, u: Pt, w: Pt) -> Option<bool> {
+    fn fill(&self, near: &[u32], q: Pt, u: Pt, w: Pt, stats: &mut CertStats) -> Option<bool> {
+        stats.leaf_checks += near.len() as u64;
         let mut covering: Vec<(u32, Option<(u32, Exposure)>)> = Vec::new();
         for &li in near {
             let leaf = &self.leaves[li as usize];
             if !contains(leaf.bbox, q) {
                 continue;
             }
-            let wn = leaf.winding(q, u, w)?;
+            let wn = leaf.winding(q, u, w, &mut stats.winding_visits)?;
             let inside = if leaf.even_odd { wn % 2 != 0 } else { wn != 0 };
             if inside {
                 covering.push((leaf.item, leaf.part));
@@ -292,17 +368,54 @@ impl Program {
 
     /// q 在方向 v 的边上，且该边两侧紧邻 q 处的填充不同。near 为包围盒与 q 所在叶子相交的叶子
     /// （较多时改为按点查询，结果相同：fill 只看包围盒含 q 的叶子）。
-    fn on_boundary(&self, near: &[u32], q: Pt, v: Pt) -> Option<bool> {
+    fn on_boundary(&self, near: &[u32], q: Pt, v: Pt, stats: &mut CertStats) -> Option<bool> {
+        stats.samples += 1;
         let n = (-v.1, v.0);
-        let own;
-        let near = if near.len() > 64 {
-            own = self.index.intersecting(point_box(q));
-            &own
-        } else {
-            near
-        };
-        Some(self.fill(near, q, v, n)? != self.fill(near, q, v, (-n.0, -n.1))?)
+        let near = sample_near(&self.index, near, q);
+        Some(self.fill(&near, q, v, n, stats)? != self.fill(&near, q, v, (-n.0, -n.1), stats)?)
     }
+}
+
+/// on_boundary 的候选叶：near（与 q 所在叶包围盒相交的叶）较多（> 64）时改为按点查询，结果相同
+/// （fill 只看包围盒含 q 的叶子）。
+fn sample_near<'a>(index: &ItemIndex, near: &'a [u32], q: Pt) -> Cow<'a, [u32]> {
+    if near.len() > 64 {
+        Cow::Owned(index.intersecting(point_box(q)))
+    } else {
+        Cow::Borrowed(near)
+    }
+}
+
+/// 把一个模板（单个图元的轮廓，或一个 Group 全部部件各自的轮廓）当作孤立的一次 flash，模拟证书
+/// C3 对其每个采样点（每条边的 a、b、中点，坐标加倍）调用 on_boundary 时两次 fill 的工作量：
+/// 叶检查数（候选叶数）+ 环绕访问数（包围盒含采样点的各叶在该点行桶中的边数），返回二者之和 × 2。
+/// 与证书共用 Leaf::new、Buckets 与候选叶规则（单一来源）；成本预检按 flash 次数累加。坐标超限时
+/// None。
+pub(super) fn template_winding_visits(parts: &[Vec<Vec<ScaledPoint>>]) -> Option<u64> {
+    let mut leaves = Vec::new();
+    for contours in parts {
+        leaves.extend(Leaf::new(0, None, false, contours, (0, 0))?);
+    }
+    let boxes: Vec<BBox> = leaves.iter().map(|l| l.bbox).collect();
+    let index = ItemIndex::new(&boxes);
+    let mut work = 0u64;
+    for leaf in &leaves {
+        let near = index.intersecting(leaf.bbox);
+        for &(a, b) in &leaf.edges {
+            let mid = ((a.0 + b.0) / 2, (a.1 + b.1) / 2);
+            for q in [a, b, mid] {
+                let near = sample_near(&index, &near, q);
+                work = work.saturating_add(near.len() as u64);
+                for &li in near.iter() {
+                    let other = &leaves[li as usize];
+                    if contains(other.bbox, q) {
+                        work = work.saturating_add(other.visits(q.1));
+                    }
+                }
+            }
+        }
+    }
+    Some(work.saturating_mul(2))
 }
 
 impl Leaf {
@@ -352,8 +465,9 @@ impl Leaf {
         }))
     }
 
-    /// q + εu + ε²w 处的环绕数（向右的水平射线，向上穿过记 +1、向下穿过记 −1）。
-    fn winding(&self, q: Pt, u: Pt, w: Pt) -> Option<i64> {
+    /// q + εu + ε²w 处的环绕数（向右的水平射线，向上穿过记 +1、向下穿过记 −1）。visits 加上
+    /// 本次遍历的边数。
+    fn winding(&self, q: Pt, u: Pt, w: Pt, visits: &mut u64) -> Option<i64> {
         let mut wn = 0i64;
         let mut visit = |&(a, b): &Seg| -> Option<()> {
             let (ab, bb) = (below(a.1, q, u, w), below(b.1, q, u, w));
@@ -367,9 +481,10 @@ impl Leaf {
             }
             Some(())
         };
-        match &self.rows {
-            Some(rows) => {
-                for &i in rows.at(q.1) {
+        *visits += self.visits(q.1);
+        match self.rows.as_ref().map(|rows| rows.at(q.1)) {
+            Some(row) => {
+                for &i in row {
                     visit(&self.edges[i as usize])?;
                 }
             }
@@ -380,6 +495,13 @@ impl Leaf {
             }
         }
         Some(wn)
+    }
+
+    /// 纵坐标 y 处 winding 要遍历的边数（所在行桶的长度；不分桶时为全部边）。
+    fn visits(&self, y: i64) -> u64 {
+        self.rows
+            .as_ref()
+            .map_or(self.edges.len(), |rows| rows.at(y).len()) as u64
     }
 }
 
@@ -662,7 +784,7 @@ fn collinear_runs(segs: &[Seg]) -> Vec<Seg> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -763,6 +885,71 @@ mod tests {
         assert!(len > SEG_CHUNK2);
         let extra: u64 = segs.iter().map(|&s| chunk_count(s, len) - 1).sum();
         assert!(extra <= CHUNKS_EXTRA_MAX, "{extra}");
+    }
+
+    /// 两个相交的 C1.0 flash 与一条 C0.25 走线：(图元, compose 输出)。
+    pub(in crate::measure) fn small_layer() -> (Vec<Item>, Vec<ScaledShape>) {
+        use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions};
+        use copperlens_geom::expand::ItemOrigin;
+        use copperlens_model::graphics::SrcPos;
+
+        let item = |shape: Shape| Item {
+            polarity: Polarity::Dark,
+            shape,
+            origin: ItemOrigin {
+                object: 0,
+                instance: 0,
+                pos: SrcPos {
+                    byte_start: 0,
+                    byte_end: 0,
+                    line: 1,
+                    col: 1,
+                },
+                aperture: None,
+            },
+        };
+        let p = |x: i64, y: i64| Point { x: Nm(x), y: Nm(y) };
+        let items = vec![
+            item(Shape::Circle {
+                center: p(0, 0),
+                diameter: Nm(1_000_000),
+            }),
+            item(Shape::Circle {
+                center: p(400_000, 0),
+                diameter: Nm(1_000_000),
+            }),
+            item(Shape::Stroke {
+                from: p(0, 0),
+                to: p(3_000_000, 1_000_000),
+                width: Nm(250_000),
+            }),
+        ];
+        let composed = compose_layer(
+            &items,
+            &ComposeOptions {
+                layer_path: "t.gbr".to_owned(),
+                region_fill: None,
+            },
+        );
+        let shapes = composed.shapes.known().expect("shapes").clone();
+        (items, shapes)
+    }
+
+    #[test]
+    fn certify_budgeted_reports_work_exceeded() {
+        let (items, shapes) = small_layer();
+        let (outcome, stats) = certify_budgeted(&items, None, &shapes, 10);
+        assert_eq!(outcome, CertOutcome::WorkExceeded);
+        assert!(stats.work() > 10);
+
+        let (d, full) = certify_stats(&items, None, &shapes);
+        let (outcome, unbounded) = certify_budgeted(&items, None, &shapes, u64::MAX);
+        let d = d.expect("certificate holds");
+        assert_eq!(outcome, CertOutcome::Holds(d));
+        assert_eq!(certify(&items, None, &shapes), Some(d));
+        assert_eq!(unbounded, full);
+        assert_eq!(unbounded.work(), full.work());
+        assert!(full.samples > 0 && full.winding_visits > 0 && full.leaf_checks > 0);
     }
 
     #[test]

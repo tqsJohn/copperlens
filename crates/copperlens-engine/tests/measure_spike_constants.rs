@@ -2,10 +2,13 @@
 //!
 //! - S-D.md 的 ## Decision 段：AREA_BOUND_KIND、UNCERTAIN_D_FACTOR、CERT_D_MAX_NM、
 //!   ANALYTIC_COORD_BOUND_NM（后两个由 S1 gap-fix 计划登记，见 S-D.md）；
+//!   MEASURE_TICKS_PER_CERT_EDGE、MEASURE_TICKS_PER_WINDING_VISIT、CERT_WORK_MAX（第三轮 gap-fix 的
+//!   用户裁定，见 S-D.md 的 measure 工作量计量（plan 登记））；
 //! - S-A.md 的 ## Measurements 段：D_OBS_PER_S_NM_CEIL，D_EMP_NM = max(1, D_OBS_PER_S_NM_CEIL)。
 
 use copperlens_engine::measure::config::{
-    ANALYTIC_COORD_BOUND_NM, AREA_BOUND_KIND, CERT_D_MAX_NM, D_EMP_NM, UNCERTAIN_D_FACTOR,
+    ANALYTIC_COORD_BOUND_NM, AREA_BOUND_KIND, CERT_D_MAX_NM, CERT_WORK_MAX, D_EMP_NM,
+    MEASURE_TICKS_PER_CERT_EDGE, MEASURE_TICKS_PER_WINDING_VISIT, UNCERTAIN_D_FACTOR,
 };
 use copperlens_model::decimal::parse_decimal;
 use copperlens_model::interval::BoundKind;
@@ -78,6 +81,25 @@ fn analytic_coord_bound_nm_matches_s_d_decision() {
         .expect("ANALYTIC_COORD_BOUND_NM is an integer");
     assert_eq!(ANALYTIC_COORD_BOUND_NM, value);
     assert_eq!(value, 1i64 << 29);
+}
+
+#[test]
+fn measure_work_weights_match_s_d_decision() {
+    let decision = section(S_D, "Decision", false);
+    let u64_of = |key: &str| -> u64 {
+        value_of(&decision, key)
+            .parse()
+            .unwrap_or_else(|_| panic!("{key} is an unsigned integer"))
+    };
+    assert_eq!(
+        MEASURE_TICKS_PER_CERT_EDGE,
+        u64_of("MEASURE_TICKS_PER_CERT_EDGE")
+    );
+    assert_eq!(
+        MEASURE_TICKS_PER_WINDING_VISIT,
+        u64_of("MEASURE_TICKS_PER_WINDING_VISIT")
+    );
+    assert_eq!(CERT_WORK_MAX, u64_of("CERT_WORK_MAX"));
 }
 
 #[test]
