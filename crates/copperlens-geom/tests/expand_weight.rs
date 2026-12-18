@@ -348,8 +348,11 @@ fn expand_layer_equals_metered_with_fresh_meter() {
         let metered = expand_layer_metered(PATH, &stream, &budget, &mut meter);
         assert_eq!(plain, metered);
         if expect_known {
+            // 宏求值成本另计（每个不同 GroupKey 一次，见 expand_macro_cost）：宏 M 只在恒等变换下
+            // 求值一次，成本 = 4 条语句 + 表达式节点 8 + 7 + 6 + 原语 21 旋转 30° 的 4 个角 × 8 = 57
+            let eval_cost = if stream.macros.is_empty() { 0 } else { 57 };
             let total: u64 = known(&metered).iter().map(item_weight).sum();
-            assert_eq!(meter.used(), total);
+            assert_eq!(meter.used(), total + eval_cost);
         } else {
             assert_eq!(codes(&metered), ["geom_expand_budget_exceeded"]);
         }

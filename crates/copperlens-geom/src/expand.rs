@@ -48,11 +48,12 @@ use aperture::{
     compose_transform, draw_shape, rect_sweep, standard_flash, GeomFail, Lin, Local, Pen,
 };
 use block::{expand_block_flash, Ctx};
-use macro_eval::{eval_macro, MacroEnv};
+use macro_eval::{eval_cost, eval_macro, is_quarter_turn, MacroEnv};
 use step_repeat::{expand_step_repeat, repeat_extra_weight, RepeatError};
 
 pub use budget::{
-    item_weight, shape_weight, BudgetExhausted, WorkMeter, MACRO_PRIMITIVES_MAX, PACKAGE_WEIGHT_MAX,
+    contours_weight, item_weight, parts_weight, shape_weight, BudgetExhausted, WorkMeter,
+    MACRO_PRIMITIVES_MAX, MACRO_ROTATED_POINT_WEIGHT, PACKAGE_WEIGHT_MAX,
 };
 pub use item::{Exposure, GroupKey, Item, ItemOrigin, Shape};
 
@@ -118,6 +119,7 @@ pub fn expand_layer_metered(
         seen: HashSet::new(),
         visits: 0,
         flashes: HashMap::new(),
+        macro_costs: HashMap::new(),
         pens: HashMap::new(),
         stopped: false,
     };
@@ -198,6 +200,8 @@ struct Expander<'a, 'm> {
     visits: u64,
     /// flash 的局部几何与每次 flash 的权重，None 表示计算失败（诊断已输出）。只查找、不迭代。
     flashes: HashMap<GroupKey, Option<(Local, u64)>>,
+    /// (宏名, LR 是否为 90° 整数倍) → 一次求值的成本（[`eval_cost`]），宏名借用自 stream.macros。
+    macro_costs: HashMap<(&'a str, bool), u64>,
     /// draw 的笔形，None 表示计算失败。
     pens: HashMap<GroupKey, Option<Pen>>,
     /// 超出预算：立即停止。
@@ -263,7 +267,7 @@ impl<'a> Expander<'a, '_> {
         self.report(Issue::new(
             GeomCode::ExpandBudgetExceeded,
             format!(
-                "expansion exceeds the budget of {} items or visited objects, or {} weight units (1 + vertices / segments per item; a macro flash counts all its parts)",
+                "expansion exceeds the budget of {} items or visited objects, or {} weight units (1 + vertices / segments per item; a macro flash counts all its parts; each distinct macro evaluation counts its statements and expression nodes)",
                 self.budget.max_items, self.budget.max_weight
             ),
             vec![pos],
@@ -428,7 +432,8 @@ impl<'a> Expander<'a, '_> {
         }
         let w = match self.flashes.get(&key) {
             Some(Some((Local::Shape(_) | Local::Group(_), w))) => *w,
-            // 零尺寸（已输出 info）或计算失败（已输出诊断）：不产生图元，不计费
+            // 求值成本已在 flash_local 中计费；零尺寸（已输出 info）或计算失败（已输出诊断）时
+            // 不产生图元，不再计部件权重
             _ => return,
         };
         let at = match ctx.map_point(at, unit) {
@@ -462,7 +467,7 @@ impl<'a> Expander<'a, '_> {
     fn flash_local(
         &mut self,
         key: &GroupKey,
-        entry: &ApertureEntry,
+        entry: &'a ApertureEntry,
         pos: SrcPos,
     ) -> Option<(Local, u64)> {
         let unit = self.stream.unit;
@@ -477,6 +482,13 @@ impl<'a> Expander<'a, '_> {
         };
         let local = match &entry.def {
             ApertureDef::Macro { name, params } => {
+                // 求值之前计费：成功与失败都计，同一 GroupKey 的后续 flash 命中缓存
+                let quarter = is_quarter_turn(key.transform.rotation_deg);
+                if let Some(cost) = self.macro_cost(name, quarter) {
+                    if !self.charge(cost, pos) {
+                        return None;
+                    }
+                }
                 self.macro_local(name, params, &lin, entry.pos, pos)?
             }
             def => match standard_flash(def, &lin, unit) {
@@ -508,12 +520,22 @@ impl<'a> Expander<'a, '_> {
         let w = match &local {
             Local::Empty => 0,
             Local::Shape(shape) => shape_weight(shape),
-            Local::Group(parts) => parts
-                .iter()
-                .map(|(_, part)| shape_weight(part))
-                .fold(1, u64::saturating_add),
+            Local::Group(parts) => parts_weight(parts),
         };
         Some((local, w))
+    }
+
+    /// 宏 name 在 LR 是否为 90° 整数倍（quarter）下一次求值的成本（按二者缓存）；模板不存在时返回
+    /// None（由 macro_local 报 geom_aperture_undefined）。
+    fn macro_cost(&mut self, name: &'a str, quarter: bool) -> Option<u64> {
+        if let Some(cost) = self.macro_costs.get(&(name, quarter)) {
+            return Some(*cost);
+        }
+        let stream = self.stream;
+        let (key, template) = stream.macros.get_key_value(name)?;
+        let cost = eval_cost(template, quarter);
+        self.macro_costs.insert((key.as_str(), quarter), cost);
+        Some(cost)
     }
 
     fn macro_local(
@@ -637,11 +659,7 @@ impl<'a> Expander<'a, '_> {
         top: u32,
     ) {
         // 重映射之前按输入轮廓计费（与结果 Region 的 shape_weight 相同）
-        let w = contours
-            .iter()
-            .map(|c| 1u64.saturating_add(u64::try_from(c.segments.len()).unwrap_or(u64::MAX)))
-            .fold(1, u64::saturating_add);
-        if !self.charge(w, obj.pos) {
+        if !self.charge(contours_weight(contours), obj.pos) {
             return;
         }
         let unit = self.stream.unit;

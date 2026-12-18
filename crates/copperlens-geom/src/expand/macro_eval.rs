@@ -14,7 +14,7 @@ use copperlens_model::nm::{Nm, Point};
 use copperlens_model::num::div_round_half_even;
 
 use super::aperture::{apply_transform, ccw_polygon, GeomFail, Lin};
-use super::budget::MACRO_PRIMITIVES_MAX;
+use super::budget::{MACRO_PRIMITIVES_MAX, MACRO_ROTATED_POINT_WEIGHT};
 use super::item::{Exposure, Shape};
 use super::rational::{RatError, RatPoint, Rational};
 use super::Issue;
@@ -77,6 +77,95 @@ pub(super) fn eval_macro(
         }
     }
     Ok(eval.parts)
+}
+
+/// 一次求值模板 template 的工作量上界（权重单位）：每条语句 1，加上全部表达式（赋值右侧与原语参数）
+/// 的节点数，再加上原语经变换放置的点：
+///
+/// - flash 的 LR（quarter_lr）与原语自身的旋转参数都是 90° 的整数倍时（含无旋转），只计 outline
+///   （原语 4）的顶点数（参数个数 / 2），其余原语的点不另计；
+/// - 否则每个放置的点计 [`MACRO_ROTATED_POINT_WEIGHT`]：非 90° 旋转走 Q62 有理乘法（原语旋转非
+///   90° 时每点还要算一次 CORDIC），实测每点耗时约为 90° 旋转下一个顶点的 8 倍（见该常量）。
+///
+/// 每个原语放置的点数取上界：圆 1、矢量线 2、矩形 4、outline 参数个数 / 2、正多边形 13（圆心 +
+/// 至多 12 个顶点，顶点角度 rot + i·360/n 一律按非 90° 计）、thermal 9（圆心 + 两条缝各 4 个角）。
+/// 原语旋转参数只有是 90° 整数倍的数字字面量（或缺省）时才按 90° 计。只依赖模板与 quarter_lr，与
+/// 参数无关；显式栈遍历表达式树，不递归（表达式可嵌套到解析器允许的任意深度）。
+pub(super) fn eval_cost(template: &MacroTemplate, quarter_lr: bool) -> u64 {
+    let mut cost = 0u64;
+    let mut stack: Vec<&MacroExpr> = Vec::new();
+    for statement in &template.statements {
+        cost = cost.saturating_add(1);
+        match statement {
+            MacroStatement::Comment { .. } => {}
+            MacroStatement::Assign { expr, .. } => stack.push(expr),
+            MacroStatement::Primitive { code, params, .. } => {
+                let points = placed_points(*code, params);
+                let w = if quarter_lr && rotation_is_quarter(*code, params) {
+                    if *code == 4 {
+                        points
+                    } else {
+                        0
+                    }
+                } else {
+                    points.saturating_mul(MACRO_ROTATED_POINT_WEIGHT)
+                };
+                cost = cost.saturating_add(w);
+                stack.extend(params);
+            }
+        }
+        while let Some(e) = stack.pop() {
+            cost = cost.saturating_add(1);
+            match e {
+                MacroExpr::Num(_) | MacroExpr::Var(_) => {}
+                MacroExpr::Neg(a) => stack.push(a),
+                MacroExpr::Add(a, b)
+                | MacroExpr::Sub(a, b)
+                | MacroExpr::Mul(a, b)
+                | MacroExpr::Div(a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+            }
+        }
+    }
+    cost
+}
+
+/// 原语经变换放置的点数上界（见 [`eval_cost`]）。
+fn placed_points(code: u32, params: &[MacroExpr]) -> u64 {
+    match code {
+        1 => 1,
+        2 | 20 => 2,
+        21 | 22 => 4,
+        4 => u64::try_from(params.len() / 2).unwrap_or(u64::MAX),
+        5 => 13,
+        7 => 9,
+        _ => 0,
+    }
+}
+
+/// 原语的旋转参数是否为 90° 整数倍的数字字面量（缺省按 0）；正多边形按非 90° 计。
+fn rotation_is_quarter(code: u32, params: &[MacroExpr]) -> bool {
+    let index = match code {
+        1 => 4,
+        2 | 20 => 6,
+        21 | 22 | 7 => 5,
+        4 => params.len().saturating_sub(1),
+        _ => return false,
+    };
+    match params.get(index) {
+        None => true,
+        Some(MacroExpr::Num(d)) => is_quarter_turn(*d),
+        Some(_) => false,
+    }
+}
+
+/// 角度 d（度）是否为 90° 的整数倍（这时旋转不进入三角函数）。
+pub(super) fn is_quarter_turn(d: Decimal) -> bool {
+    10i128
+        .checked_pow(d.scale)
+        .is_some_and(|p| d.mantissa % p == 0 && (d.mantissa / p) % 90 == 0)
 }
 
 struct Eval<'a, 'w> {
@@ -524,4 +613,51 @@ fn unit_q62(x: i128, y: i128) -> Option<(i128, i128)> {
         div_round_half_even(x << 62, len)?,
         div_round_half_even(y << 62, len)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use copperlens_model::aperture::{MacroExpr, MacroStatement, MacroTemplate};
+    use copperlens_model::decimal::Decimal;
+    use copperlens_model::graphics::SrcPos;
+
+    use super::eval_cost;
+
+    const LEVELS: u64 = 100_000;
+
+    #[test]
+    fn deep_expression_cost_does_not_recurse() {
+        // 在 256 KiB 栈的线程中构造并计算 1e5 层 Neg 链：递归遍历必然爆栈
+        let worker = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let pos = SrcPos {
+                    byte_start: 0,
+                    byte_end: 1,
+                    line: 1,
+                    col: 1,
+                };
+                let mut expr = MacroExpr::Num(Decimal {
+                    mantissa: 1,
+                    scale: 0,
+                });
+                for _ in 0..LEVELS {
+                    expr = MacroExpr::Neg(Box::new(expr));
+                }
+                let template = MacroTemplate {
+                    name: "DEEP".to_owned(),
+                    statements: vec![MacroStatement::Assign { var: 1, expr, pos }],
+                    pos,
+                };
+                eval_cost(&template, true)
+            })
+            .expect("spawn worker thread");
+        let cost = worker
+            .join()
+            .expect("eval_cost must not overflow the stack");
+        // 1 条语句 + 1e5 个 Neg 节点 + 1 个叶子
+        assert_eq!(cost, LEVELS + 1 + 1);
+    }
 }
