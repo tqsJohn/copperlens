@@ -72,8 +72,8 @@ esac
 awk -v kind="$kind" -v n="$n" -v m="$m" -v k="$k" '
 # pour：孔 h 追加一个点
 function pt(h, x, y) {
-  px[h, np[h]] = x
-  py[h, np[h]] = y
+  hpx[h, np[h]] = x
+  hpy[h, np[h]] = y
   np[h]++
 }
 function out(x, y) {
@@ -246,10 +246,10 @@ BEGIN {
       }
       out(0, cy)
       for (i = 0; i < nh; i++)
-        for (j = 0; j <= ri[i]; j++) out(px[i, j], py[i, j])
+        for (j = 0; j <= ri[i]; j++) out(hpx[i, j], hpy[i, j])
       for (i = nh - 1; i >= 0; i--) {
-        for (j = ri[i]; j < np[i]; j++) out(px[i, j], py[i, j])
-        out(px[i, 0], py[i, 0])
+        for (j = ri[i]; j < np[i]; j++) out(hpx[i, j], hpy[i, j])
+        out(hpx[i, 0], hpy[i, 0])
       }
       out(0, cy)
     }
