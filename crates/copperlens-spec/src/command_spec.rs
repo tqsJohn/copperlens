@@ -232,7 +232,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   files, directories and .zip archives): files and formats, layer roles and \
                   stackup, board outline, holes and apertures. Ambiguities are reported as \
                   diagnostics with candidates and copyable resolve arguments; affected fields \
-                  are null and status is \"blocked\".",
+                  are null and status is \"blocked\". affected_outputs entries may contain a \
+                  \"*\" segment that matches exactly one path segment; the fields actually \
+                  blocked are those that are null in data.",
         args: &[
             INPUTS,
             EXCELLON_FORMAT,
@@ -326,7 +328,10 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   interval {value, lower, upper, bound_kind} with an uncertain flag; a result \
                   that does not apply is {\"not_applicable\": \"<reason>\"} (no_round_draws, \
                   fewer_than_two_islands, no_measured_holes); a result that cannot be \
-                  determined is null and a diagnostic lists it in affected_outputs.",
+                  determined is null and a diagnostic lists it in affected_outputs. Work is \
+                  budgeted before computing: a layer whose estimated composition or \
+                  area-certificate work exceeds the budget yields null for the affected fields \
+                  with measure_work_budget_exceeded.",
         args: &[
             INPUTS,
             ArgSpec {

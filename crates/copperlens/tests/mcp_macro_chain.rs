@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -89,7 +90,7 @@ fn mcp_inspect_long_macro_chain_replies_and_session_continues() {
     let mut child = cmd.spawn().expect("spawn copperlens mcp");
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let output = child.wait_with_output().expect("wait for copperlens mcp");
+    let output = support::wait_with_deadline(child, Duration::from_secs(60), "copperlens mcp");
     writer.join().expect("stdin writer").expect("write stdin");
 
     let stdout = String::from_utf8(output.stdout).expect("responses are UTF-8");
