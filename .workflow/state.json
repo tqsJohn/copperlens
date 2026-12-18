@@ -7,12 +7,43 @@
   "milestones": [],
   "_milestone_schema": "{ id, name, type: 'standard'|'adhoc', status, phases[], phase_slugs{}, roadmap_ref, created_at }",
   "artifacts": [],
-  "last_updated": "2026-12-16T03:11:23Z",
+  "last_updated": "2026-12-16T03:41:50Z",
   "accumulated_context": {
     "key_decisions": [],
     "blockers": [],
     "deferred": []
   },
   "transition_history": [],
-  "milestone_history": []
+  "milestone_history": [],
+  "sessions": [
+    {
+      "session_id": "20261216-core-parse-measure",
+      "intent": "建立基础骨架与解析内核，通过 CLI + MCP 端到端交付 inspect / render / measure（含基础 query）",
+      "status": "planned",
+      "depends_on": [],
+      "roadmap_artifact_id": "ART-cdf6648d4739b249fa7c",
+      "seed_ref": ".workflow/sessions/20261216-roadmap-mvp/runs/run-2085be4a3634/outputs/roadmap.json#/sessions/0/seed"
+    },
+    {
+      "session_id": "20261216-audit-annotate",
+      "intent": "基于 profile 的 DFM audit，并在渲染图上标注问题位置",
+      "status": "planned",
+      "depends_on": [
+        "20261216-core-parse-measure"
+      ],
+      "roadmap_artifact_id": "ART-cdf6648d4739b249fa7c",
+      "seed_ref": ".workflow/sessions/20261216-roadmap-mvp/runs/run-2085be4a3634/outputs/roadmap.json#/sessions/1/seed"
+    },
+    {
+      "session_id": "20261216-diff-x2-query",
+      "intent": "X2 语义查询（net / 元件 / 焊盘 / 孔）与新旧版本 diff（ECO）",
+      "status": "planned",
+      "depends_on": [
+        "20261216-core-parse-measure"
+      ],
+      "roadmap_artifact_id": "ART-cdf6648d4739b249fa7c",
+      "seed_ref": ".workflow/sessions/20261216-roadmap-mvp/runs/run-2085be4a3634/outputs/roadmap.json#/sessions/2/seed"
+    }
+  ],
+  "active_session_id": "20261216-core-parse-measure"
 }
