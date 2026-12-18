@@ -386,16 +386,105 @@ fn sample_near<'a>(index: &ItemIndex, near: &'a [u32], q: Pt) -> Cow<'a, [u32]> 
     }
 }
 
+/// 模板的行剖面：纵坐标 y 处证书 winding 在该模板各叶上要遍历的边数（[`Leaf::visits`]）沿 y 的
+/// 分布，供成本预检估计跨叶环绕访问（[`RowProfile::mean`]）。坐标为模板相对（减去锚点）、加倍后的
+/// 缩放坐标。
+#[derive(Debug, Clone)]
+pub(super) enum RowProfile {
+    /// 每一行都是同一个值：只有 1 个不分桶（≤ 32 边）的叶时为其边数；没有边时为 0。
+    Flat(u64),
+    /// 均匀分箱：第 k 箱为 [lo + k·width, lo + (k + 1)·width)，箱值取箱中心处各叶 visits 之和；
+    /// prefix[k] 为前 k 箱之和（饱和），prefix.len() = 箱数 + 1。
+    Binned {
+        lo: i64,
+        width: i64,
+        prefix: Vec<u64>,
+    },
+}
+
+impl RowProfile {
+    /// 模板相对 y ∈ [y0_nm, y1_nm]（nm，越出剖面时夹到首 / 末箱）上的平均行长，向上取整。
+    pub(super) fn mean(&self, y0_nm: i64, y1_nm: i64) -> u64 {
+        match self {
+            RowProfile::Flat(e) => *e,
+            RowProfile::Binned { lo, width, prefix } => {
+                let n = prefix.len().saturating_sub(1).max(1);
+                let bin = |y: i64| {
+                    let v = y.saturating_mul(SCALE_S).saturating_mul(2);
+                    let k = (i128::from(v) - i128::from(*lo)).div_euclid(i128::from(*width));
+                    usize::try_from(k.max(0)).map_or(n - 1, |k| k.min(n - 1))
+                };
+                let (k0, k1) = (bin(y0_nm), bin(y1_nm));
+                let (k0, k1) = (k0.min(k1), k0.max(k1));
+                let sum = prefix[k1 + 1].saturating_sub(prefix[k0]);
+                sum.div_ceil(count(k1 - k0 + 1))
+            }
+        }
+    }
+}
+
+/// 叶子集合的行剖面（[`RowProfile`]）：箱数 n = clamp(Σ 叶边数, 1, BUCKETS_MAX)，lo / hi 为全部叶
+/// 包围盒的 y 最小 / 最大，width 与 [`Buckets::new`] 同一公式；第 k 箱的值为箱中心 c 落在其包围盒
+/// y 范围内的各叶的 visits(c) 之和。存储的 lo 平移 −2·origin_y（模板相对）。
+fn row_profile(leaves: &[Leaf], origin_y: i64) -> RowProfile {
+    match leaves {
+        [] => return RowProfile::Flat(0),
+        [leaf] if leaf.rows.is_none() => return RowProfile::Flat(count(leaf.edges.len())),
+        _ => {}
+    }
+    let edges: usize = leaves.iter().map(|l| l.edges.len()).sum();
+    let n = edges.clamp(1, BUCKETS_MAX);
+    let lo = leaves.iter().map(|l| l.bbox.min.y.0).min().unwrap_or(0);
+    let hi = leaves.iter().map(|l| l.bbox.max.y.0).max().unwrap_or(0);
+    let (lo128, n128) = (i128::from(lo), n as i128);
+    let width = (i128::from(hi) - lo128 + n128).div_euclid(n128).max(1);
+    // 第 k 箱中心 = lo + k·width + width / 2；叶覆盖的箱为中心落在 [min.y, max.y] 内的连续一段
+    let first = |y: i64| (i128::from(y) - lo128 - width / 2 + width - 1).div_euclid(width);
+    let last = |y: i64| (i128::from(y) - lo128 - width / 2).div_euclid(width);
+    let mut bins = vec![0u64; n];
+    for leaf in leaves {
+        let k0 = first(leaf.bbox.min.y.0).max(0);
+        let k1 = last(leaf.bbox.max.y.0).min(n128 - 1);
+        for k in k0..=k1 {
+            let c = lo128 + k * width + width / 2;
+            // c ∈ [min.y, max.y] ⊂ i64
+            let v = leaf.visits(i64::try_from(c).unwrap_or(i64::MAX));
+            bins[k as usize] = bins[k as usize].saturating_add(v);
+        }
+    }
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0u64);
+    let mut sum = 0u64;
+    for v in bins {
+        sum = sum.saturating_add(v);
+        prefix.push(sum);
+    }
+    RowProfile::Binned {
+        lo: lo.saturating_sub(origin_y.saturating_mul(2)),
+        width: i64::try_from(width).unwrap_or(i64::MAX),
+        prefix,
+    }
+}
+
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
 /// 把一个模板（单个图元的轮廓，或一个 Group 全部部件各自的轮廓）当作孤立的一次 flash，模拟证书
 /// C3 对其每个采样点（每条边的 a、b、中点，坐标加倍）调用 on_boundary 时两次 fill 的工作量：
-/// 叶检查数（候选叶数）+ 环绕访问数（包围盒含采样点的各叶在该点行桶中的边数），返回二者之和 × 2。
+/// 叶检查数（候选叶数）+ 环绕访问数（包围盒含采样点的各叶在该点行桶中的边数），返回二者之和 × 2，
+/// 以及在同一组叶上建的模板行剖面（[`RowProfile`]，origin 为模板锚点的缩放坐标，剖面坐标减去它）。
 /// 与证书共用 Leaf::new、Buckets 与候选叶规则（单一来源）；成本预检按 flash 次数累加。坐标超限时
-/// None。
-pub(super) fn template_winding_visits(parts: &[Vec<Vec<ScaledPoint>>]) -> Option<u64> {
+/// None；没有非零长度边时为 Some((0, Flat(0)))。
+pub(super) fn template_winding_visits(
+    parts: &[Vec<Vec<ScaledPoint>>],
+    origin: (i64, i64),
+) -> Option<(u64, RowProfile)> {
     let mut leaves = Vec::new();
     for contours in parts {
         leaves.extend(Leaf::new(0, None, false, contours, (0, 0))?);
     }
+    let profile = row_profile(&leaves, origin.1);
     let boxes: Vec<BBox> = leaves.iter().map(|l| l.bbox).collect();
     let index = ItemIndex::new(&boxes);
     let mut work = 0u64;
@@ -415,7 +504,7 @@ pub(super) fn template_winding_visits(parts: &[Vec<Vec<ScaledPoint>>]) -> Option
             }
         }
     }
-    Some(work.saturating_mul(2))
+    Some((work.saturating_mul(2), profile))
 }
 
 impl Leaf {
@@ -950,6 +1039,105 @@ pub(super) mod tests {
         assert_eq!(unbounded, full);
         assert_eq!(unbounded.work(), full.work());
         assert!(full.samples > 0 && full.winding_visits > 0 && full.leaf_checks > 0);
+    }
+
+    /// 0..w × 0..h 的矩形，顶边换成 teeth 个高 d 的锯齿（逆时针）。
+    fn comb(w: i64, h: i64, d: i64, teeth: i64) -> Vec<ScaledPoint> {
+        let step = w / teeth;
+        let mut pts = vec![
+            ScaledPoint { x: 0, y: 0 },
+            ScaledPoint { x: w, y: 0 },
+            ScaledPoint { x: w, y: h },
+        ];
+        for j in 0..teeth {
+            let x = w - j * step;
+            pts.push(ScaledPoint {
+                x: x - step / 2,
+                y: h + d,
+            });
+            pts.push(ScaledPoint { x: x - step, y: h });
+        }
+        pts
+    }
+
+    #[test]
+    fn row_profile_mean_equals_bucket_average() {
+        // 103 条边、y 跨度 2·10.2 mm：width ≫ 2n（PC2-06）
+        let contour = comb(10_000_000, 10_000_000, 200_000, 50);
+        let leaf = Leaf::new(0, None, false, std::slice::from_ref(&contour), (0, 0))
+            .expect("in range")
+            .expect("edges");
+        let rows = leaf.rows.as_ref().expect("bucketed");
+        let n = rows.lists.len();
+        assert!(n > 32, "{n}");
+        let (_, profile) = template_winding_visits(&[vec![contour]], (0, 0)).expect("in range");
+        let RowProfile::Binned { lo, width, prefix } = &profile else {
+            panic!("{profile:?}");
+        };
+        assert_eq!(prefix.len(), n + 1);
+        assert!(*width >= 2 * n as i64, "{width}");
+        let visits: u64 = (0..n as i64)
+            .map(|k| leaf.visits(lo + k * width + width / 2))
+            .sum();
+        let lengths: u64 = rows.lists.iter().map(|l| l.len() as u64).sum();
+        let (y0, y1) = (leaf.bbox.min.y.0 / 2, leaf.bbox.max.y.0 / 2);
+        let mean = profile.mean(y0, y1);
+        assert_eq!(mean, visits.div_ceil(n as u64));
+        assert_eq!(mean, lengths.div_ceil(n as u64));
+        // 区间越出剖面时夹到首 / 末箱；顺序无关
+        assert_eq!(profile.mean(i64::MIN, i64::MAX), mean);
+        assert_eq!(profile.mean(y1, y0), mean);
+        // 锯齿带（顶部）的平均行长远大于下方只有两条竖边的部分
+        assert_eq!(profile.mean(1_000_000, 2_000_000), 2);
+        assert!(profile.mean(10_050_000, 10_150_000) >= 100);
+        // 锚点平移：剖面为模板相对坐标
+        let moved = contour_shift(&comb(10_000_000, 10_000_000, 200_000, 50), 3_000_000);
+        let (_, shifted) =
+            template_winding_visits(&[vec![moved]], (0, 3_000_000)).expect("in range");
+        assert_eq!(shifted.mean(1_000_000, 2_000_000), 2);
+        assert_eq!(
+            shifted.mean(10_050_000, 10_150_000),
+            profile.mean(10_050_000, 10_150_000)
+        );
+    }
+
+    fn contour_shift(c: &[ScaledPoint], dy: i64) -> Vec<ScaledPoint> {
+        c.iter()
+            .map(|p| ScaledPoint {
+                x: p.x,
+                y: p.y + dy,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn row_profile_flat_for_small_leaf() {
+        let square = vec![
+            ScaledPoint { x: 0, y: 0 },
+            ScaledPoint { x: 1_000, y: 0 },
+            ScaledPoint { x: 1_000, y: 1_000 },
+            ScaledPoint { x: 0, y: 1_000 },
+        ];
+        let (_, profile) = template_winding_visits(&[vec![square]], (0, 0)).expect("in range");
+        assert!(matches!(profile, RowProfile::Flat(4)), "{profile:?}");
+        for (y0, y1) in [
+            (0, 1_000),
+            (-5_000, 5_000),
+            (300, 300),
+            (i64::MIN, i64::MAX),
+        ] {
+            assert_eq!(profile.mean(y0, y1), 4);
+        }
+    }
+
+    #[test]
+    fn row_profile_flat_zero_without_edges() {
+        let p = ScaledPoint { x: 7, y: 9 };
+        let (work, profile) =
+            template_winding_visits(&[vec![vec![p, p, p]], vec![]], (0, 0)).expect("in range");
+        assert_eq!(work, 0);
+        assert!(matches!(profile, RowProfile::Flat(0)), "{profile:?}");
+        assert_eq!(profile.mean(0, 10), 0);
     }
 
     #[test]

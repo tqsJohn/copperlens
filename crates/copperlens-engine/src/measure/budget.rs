@@ -12,9 +12,15 @@
 //! 估计在 compose 分配之前完成，逐级早退：① 解析上界 Σ [`shape_vertex_bound`]（圆弧按扫角计，
 //! PERF2-004）；② 每个平移不变的模板（同直径圆、同 (宽, dx, dy) 走线、同相对端点的圆弧走线、
 //! 同 GroupKey 的 Group）只多边形化一次，得到与 polygonize 一致的边数（ARCH2-004）、Σ|dx|、凸性与
-//! 证书的叶自身访问数（[`super::certificate::template_winding_visits`]，单一来源）；③ 扫描分段
-//! （镜像 GridLayout）；④ ItemIndex 枚举包围盒相交的图元对累计交点与跨叶环绕访问，每次查询之后
-//! 检查早退。
+//! 证书的叶自身访问数与模板行剖面（[`super::certificate::template_winding_visits`]，同一次叶构建，
+//! 单一来源）；③ 扫描分段（镜像 GridLayout）；④ ItemIndex 枚举包围盒相交的图元对累计交点与跨叶
+//! 环绕访问，每次查询之后检查早退：
+//!
+//! - 交点：两个凸模板计 4；否则只有两侧的某条边包围盒都接触对方包围盒时才计 2·min(E_i, E_j)，
+//!   不接触时计 0（不接触必无交点，例如铺铜 clearance 孔内的走线 / 过孔）；
+//! - 跨叶访问：i 的采样点按包围盒面积比例落入 j 的部分 ⌈S_i · A(b_i ∩ b_j) / A(b_i)⌉
+//!   （S = 3·E）各访问 2 次 j，每次按 j 的行剖面在 b_i ∩ b_j 的 y 区间上的平均行长 + 1
+//!   （[`super::certificate::RowProfile::mean`]，O(1) 前缀和查询）计。
 //!
 //! 计数口径（PC3-5）：证书的边、组内交点与自身访问按 flash 次数计（Program::new 每次 flash 都重新
 //! 多边形化部件）；合成的 Group 组内交点按 GroupKey 只计一次（compose 按 GroupKey 缓存局部合成），
@@ -64,7 +70,7 @@ use copperlens_geom::polygon::{polygonize, ScaledPoint, SCALE_S};
 use copperlens_model::graphics::{Arc, ArcDir, BBox, Polarity, Segment};
 use copperlens_model::nm::{Nm, Point};
 
-use super::certificate::template_winding_visits;
+use super::certificate::{template_winding_visits, RowProfile};
 use super::config::{
     CERT_WORK_MAX, MEASURE_BYTES_PER_CERT_EDGE, MEASURE_BYTES_PER_OVERLAY_UNIT,
     MEASURE_LAYER_BYTES_MAX, MEASURE_LAYER_TICKS_MAX, MEASURE_PACKAGE_TICKS_MAX,
@@ -261,8 +267,8 @@ enum TemplateKey {
     Unique(u32),
 }
 
-/// 一个模板（一次孤立的 flash）的多边形统计。
-#[derive(Debug, Clone, Copy)]
+/// 一个模板（一次孤立的 flash）的多边形统计（由模板表下标引用，不复制）。
+#[derive(Debug)]
 struct Template {
     /// polygonize 全部轮廓的顶点数之和（Group 为部件之和）。
     edges: u64,
@@ -276,6 +282,36 @@ struct Template {
     intra_crossings: u64,
     /// 相对锚点的包围盒；没有轮廓时为 None。
     bbox: Option<BBox>,
+    /// 证书的模板行剖面（相对锚点；跨叶访问的每次行长）。
+    profile: RowProfile,
+}
+
+/// 非凸模板每条多边形边的包围盒（nm，与 Template.bbox 同一坐标系）；边数 > 32 时建索引。
+/// 放在与模板表同下标的平行表中（ItemIndex 没有 Debug / Clone）。
+struct EdgeBoxes {
+    boxes: Vec<BBox>,
+    index: Option<ItemIndex>,
+}
+
+impl EdgeBoxes {
+    fn new(boxes: Vec<BBox>) -> EdgeBoxes {
+        let index = (boxes.len() > 32).then(|| ItemIndex::new(&boxes));
+        EdgeBoxes { boxes, index }
+    }
+
+    /// 某条边的包围盒与 b 相交（含边界接触）。
+    fn touches(&self, b: BBox) -> bool {
+        match &self.index {
+            Some(index) => !index.intersecting(b).is_empty(),
+            None => self.boxes.iter().any(|e| e.intersects(b)),
+        }
+    }
+}
+
+/// 锚点为 anchor 的模板（边包围盒 e）可能与绝对包围盒 other 内的边相交：没有任何边包围盒接触
+/// other 时必无交点。e 为 None（凸模板或没有边）时保守地按接触处理。
+fn may_cross(e: Option<&EdgeBoxes>, anchor: Point, other: BBox) -> bool {
+    e.is_none_or(|e| e.touches(shift(other, neg(anchor))))
 }
 
 /// [`layer_cost`]，另返回已处理的图元对数（测试早退的上界）。
@@ -295,15 +331,23 @@ fn layer_cost_counted(items: &[Item], with_certificate: bool, limits: &Limits) -
 
     // ② 模板：每个模板只多边形化一次，按 flash 累加
     cost.edges = 0;
-    let mut templates: HashMap<TemplateKey, Template> = HashMap::new();
+    let mut keys: HashMap<TemplateKey, u32> = HashMap::new();
+    let mut templates: Vec<Template> = Vec::new();
+    // 与 templates 同下标
+    let mut edge_boxes: Vec<Option<EdgeBoxes>> = Vec::new();
     let mut groups: HashSet<GroupKey> = HashSet::new();
-    // 有边的图元：(模板, 绝对包围盒)
-    let mut placed: Vec<(Template, BBox)> = Vec::new();
+    // 有边的图元：(模板下标, 绝对包围盒, 锚点)
+    let mut placed: Vec<(u32, BBox, Point)> = Vec::new();
     for (i, item) in (0u32..).zip(items) {
         let (key, anchor) = template_key(i, &item.shape);
-        let t = *templates
-            .entry(key)
-            .or_insert_with(|| template(item, anchor));
+        // 模板数不超过图元数（≤ u32::MAX，见 zip）
+        let k = *keys.entry(key).or_insert_with(|| {
+            let (t, e) = template(item, anchor);
+            templates.push(t);
+            edge_boxes.push(e);
+            u32::try_from(templates.len() - 1).unwrap_or(u32::MAX)
+        });
+        let t = &templates[k as usize];
         let Some(rel) = t.bbox else {
             continue;
         };
@@ -315,38 +359,48 @@ fn layer_cost_counted(items: &[Item], with_certificate: bool, limits: &Limits) -
                 cost.crossings = cost.crossings.saturating_add(t.intra_crossings);
             }
         }
-        placed.push((t, shift(rel, anchor)));
+        placed.push((k, shift(rel, anchor), anchor));
     }
 
     // ③ 扫描分段
-    cost.fragments = fragments(cost.edges, &placed);
+    let boxes: Vec<BBox> = placed.iter().map(|p| p.1).collect();
+    cost.fragments = fragments(
+        cost.edges,
+        &boxes,
+        placed.iter().map(|p| templates[p.0 as usize].dx_sum),
+    );
     if cost.compose_over(limits) {
         return (cost, 0);
     }
     let mut area_open = with_certificate && !cost.area_over(limits);
 
     // ④ 包围盒相交的图元对
-    let boxes: Vec<BBox> = placed.iter().map(|p| p.1).collect();
     let index = ItemIndex::new(&boxes);
     let mut pairs = 0u64;
-    for (i, &(ti, bi)) in placed.iter().enumerate() {
+    for (i, &(ki, bi, ai)) in placed.iter().enumerate() {
+        let ti = &templates[ki as usize];
         for j in index.intersecting(bi) {
             let j = j as usize;
             if j <= i {
                 continue;
             }
             pairs += 1;
-            let (tj, bj) = placed[j];
+            let (kj, bj, aj) = placed[j];
+            let tj = &templates[kj as usize];
             let kappa = if ti.convex && tj.convex {
                 4
-            } else {
+            } else if may_cross(edge_boxes[ki as usize].as_ref(), ai, bj)
+                && may_cross(edge_boxes[kj as usize].as_ref(), aj, bi)
+            {
                 ti.edges.min(tj.edges).saturating_mul(2)
+            } else {
+                0
             };
             cost.crossings = cost.crossings.saturating_add(kappa);
             cost.cert_crossings = cost.cert_crossings.saturating_add(kappa);
             if area_open {
-                let w =
-                    cross_visits(&ti, bi, &tj, bj).saturating_add(cross_visits(&tj, bj, &ti, bi));
+                let w = cross_visits(ti, bi, tj, bj, aj)
+                    .saturating_add(cross_visits(tj, bj, ti, bi, ai));
                 cost.winding_cross = cost.winding_cross.saturating_add(w);
             }
         }
@@ -389,8 +443,9 @@ fn template_key(index: u32, shape: &Shape) -> (TemplateKey, Point) {
     }
 }
 
-/// 多边形化一个模板（Group 按部件逐个多边形化，与证书 Program::new 相同，不做局部合成）。
-fn template(item: &Item, anchor: Point) -> Template {
+/// 多边形化一个模板（Group 按部件逐个多边形化，与证书 Program::new 相同，不做局部合成）；非凸
+/// 且有边的模板另返回其边包围盒。
+fn template(item: &Item, anchor: Point) -> (Template, Option<EdgeBoxes>) {
     let contours = |item: &Item| polygonize(item).map(|p| p.contours).unwrap_or_default();
     let (parts, local): (Vec<Vec<Vec<ScaledPoint>>>, bool) = match &item.shape {
         Shape::Group { parts, .. } => (
@@ -466,31 +521,61 @@ fn template(item: &Item, anchor: Point) -> Template {
             }
         }
     }
-    Template {
+    // 坐标超限（None）时与旧口径相同：自身访问 0、per 退回 1（既有的低估路径，合成阶段另有诊断）
+    let origin = if local {
+        (0, 0)
+    } else {
+        (
+            anchor.x.0.saturating_mul(SCALE_S),
+            anchor.y.0.saturating_mul(SCALE_S),
+        )
+    };
+    let (self_visits, profile) =
+        template_winding_visits(&parts, origin).unwrap_or((0, RowProfile::Flat(0)));
+    let edge_boxes = (!convex)
+        .then(|| {
+            parts
+                .iter()
+                .flatten()
+                .flat_map(|c| {
+                    (0..c.len()).map(move |k| {
+                        BBox::from_point(unscaled(c[k]))
+                            .union(BBox::from_point(unscaled(c[(k + 1) % c.len()])))
+                    })
+                })
+                .map(|b| if local { b } else { shift(b, neg(anchor)) })
+                .collect::<Vec<BBox>>()
+        })
+        .filter(|boxes| !boxes.is_empty())
+        .map(EdgeBoxes::new);
+    let t = Template {
         edges,
         dx_sum,
         convex,
-        self_visits: template_winding_visits(&parts).unwrap_or(0),
+        self_visits,
         intra_crossings,
         bbox,
-    }
+        profile,
+    };
+    (t, edge_boxes)
 }
 
 /// 扫描分段（镜像 i_overlay =9.3.0 `GridLayout::new` / `with_min_max`）：E > 32_000 时
 /// col_w = 2^max(1, ⌊log2 x 跨度⌋ − ⌊⌊log2 E⌋ / 2⌋)，F = Σ_图元 ⌈Σ|dx| / col_w⌉；否则 0。
-fn fragments(edges: u64, placed: &[(Template, BBox)]) -> u64 {
+/// boxes 为各图元的绝对包围盒，dx_sums 为各图元的 Σ|dx|。
+fn fragments(edges: u64, boxes: &[BBox], dx_sums: impl Iterator<Item = u128>) -> u64 {
     if edges <= OVERLAY_FRAGMENT_MIN_SEGMENTS {
         return 0;
     }
-    let Some(span) = placed
+    let Some(span) = boxes
         .iter()
-        .map(|p| p.1)
+        .copied()
         .reduce(BBox::union)
         .map(|b| (i128::from(b.max.x.0) - i128::from(b.min.x.0)).max(1) as u128)
     else {
         return 0;
     };
-    fragments_for(edges, span, placed.iter().map(|p| p.0.dx_sum))
+    fragments_for(edges, span, dx_sums)
 }
 
 fn fragments_for(edges: u64, span: u128, dx_sums: impl Iterator<Item = u128>) -> u64 {
@@ -502,17 +587,22 @@ fn fragments_for(edges: u64, span: u128, dx_sums: impl Iterator<Item = u128>) ->
 }
 
 /// 图元 i 的采样点落在图元 j 包围盒内时的环绕访问：
-/// ⌈S_i · A(bbox_i ∩ bbox_j) / A(bbox_i)⌉ · 2 · (⌈self_j / S_j⌉ + 1)，S = 3·edges。
-fn cross_visits(ti: &Template, bi: BBox, tj: &Template, bj: BBox) -> u64 {
+/// ⌈S_i · A(bbox_i ∩ bbox_j) / A(bbox_i)⌉ · 2 · (R_j + 1)，S = 3·edges；R_j 为 j 的行剖面在
+/// bbox_i ∩ bbox_j 的 y 区间上的平均行长（向上取整，[`RowProfile::mean`]，aj 为 j 的锚点），+1 为
+/// 叶检查。
+fn cross_visits(ti: &Template, bi: BBox, tj: &Template, bj: BBox, aj: Point) -> u64 {
     let s_i = u128::from(ti.edges) * 3;
-    let s_j = (u128::from(tj.edges) * 3).max(1);
     let a_i = box_area(bi);
+    let ov = intersection(bi, bj);
     let inside = if a_i == 0 {
         s_i
     } else {
-        (s_i * box_area(intersection(bi, bj))).div_ceil(a_i)
+        (s_i * box_area(ov)).div_ceil(a_i)
     };
-    let per = u128::from(tj.self_visits).div_ceil(s_j) + 1;
+    let per = u128::from(tj.profile.mean(
+        ov.min.y.0.saturating_sub(aj.y.0),
+        ov.max.y.0.saturating_sub(aj.y.0),
+    )) + 1;
     u64::try_from(inside.saturating_mul(2).saturating_mul(per)).unwrap_or(u64::MAX)
 }
 
@@ -921,7 +1011,7 @@ mod tests {
 
     fn template_edges(it: &Item) -> u64 {
         let (_, anchor) = template_key(0, &it.shape);
-        template(it, anchor).edges
+        template(it, anchor).0.edges
     }
 
     #[test]
@@ -962,7 +1052,7 @@ mod tests {
         let cost = layer_cost(&items, false, &Limits::UNBOUNDED);
         assert!(cost.edges <= 32_000, "{}", cost.edges);
         assert_eq!(cost.fragments, 0);
-        assert_eq!(fragments(32_000, &[]), 0);
+        assert_eq!(fragments(32_000, &[], std::iter::empty()), 0);
         // E = 2^20、x 跨度 2^26 → col_w = 2^(26 − 10) = 2^16；一条 dx = 2^20 的边 → 16 段
         assert_eq!(
             fragments_for(1 << 20, 1 << 26, [1u128 << 20].into_iter()),
@@ -1066,6 +1156,130 @@ mod tests {
         let (pred, actual) = predicted_and_actual(&zig(200, 30));
         eprintln!(
             "zig 200 30: predicted {pred} actual {actual} ratio {}‰",
+            u128::from(pred) * 1000 / u128::from(actual).max(1)
+        );
+        // 用户裁定放宽（S1 第四轮 CP-FIT，ISS-20261218-009）：原判据 5·pred ≥ 4·actual（≥ 0.8）。
+        // 局部平均行长口径下 inside 按面积比例低估锯齿端点样本，实测 604‰；放宽到 ≥ 0.5 留余量。
+        // 只削弱 DoS 余量、不影响正确性（证书闸门按实际计数兜底）；收紧方向见该 issue。
+        assert!(2 * pred as u128 >= actual as u128, "{pred} vs {actual}");
+    }
+
+    /// KiCad 式 fractured 铺铜：外框 outer 逆时针，按 holes 的顺序（调用方按中心 y 降序给出，桥接线
+    /// 不穿过其他孔）从左边 x = outer.0 沿 y = 孔中心桥接到矩形孔，顺时针绕孔一周后原路返回。
+    fn fractured(outer: (i64, i64, i64, i64), holes: &[(i64, i64, i64, i64)]) -> Shape {
+        let (x0, y0, x1, y1) = outer;
+        let mut to = vec![pt(x1, y0), pt(x1, y1), pt(x0, y1)];
+        for &(hx0, hy0, hx1, hy1) in holes {
+            let yc = (hy0 + hy1) / 2;
+            to.extend([
+                pt(x0, yc),
+                pt(hx0, yc),
+                pt(hx0, hy1),
+                pt(hx1, hy1),
+                pt(hx1, hy0),
+                pt(hx0, hy0),
+                pt(hx0, yc),
+                pt(x0, yc),
+            ]);
+        }
+        to.push(pt(x0, y0));
+        region(
+            pt(x0, y0),
+            to.into_iter().map(|to| Segment::Line { to }).collect(),
+        )
+    }
+
+    #[test]
+    fn nonconvex_crossings_need_edge_box_contact() {
+        let pour = fractured(
+            (0, 0, 10 * MM, 10 * MM),
+            &[(4 * MM, 4 * MM, 6 * MM, 6 * MM)],
+        );
+        // 完全落在孔内、不接触任何孔边（含桥接线）包围盒的走线
+        let inside = [
+            item(pour.clone()),
+            item(stroke(
+                (4_600_000, 4_600_000),
+                (5_400_000, 5_400_000),
+                200_000,
+            )),
+        ];
+        let cost = layer_cost(&inside, true, &Limits::UNBOUNDED);
+        assert_eq!((cost.crossings, cost.cert_crossings), (0, 0), "{cost:?}");
+        // 压住孔的左边
+        let pressing = [
+            item(pour),
+            item(stroke(
+                (3_500_000, 4_800_000),
+                (4_500_000, 4_800_000),
+                200_000,
+            )),
+        ];
+        let e: Vec<u64> = pressing.iter().map(template_edges).collect();
+        let cost = layer_cost(&pressing, true, &Limits::UNBOUNDED);
+        assert_eq!(cost.crossings, 2 * e[0].min(e[1]), "{e:?} {cost:?}");
+        assert_eq!(cost.cert_crossings, cost.crossings);
+    }
+
+    #[test]
+    fn cross_visits_use_local_row_length() {
+        // 20 mm 见方，顶边为 200 个高 0.2 mm 的锯齿：y ∈ [19.8, 20] mm 有约 400 条边，其余只有两条竖边
+        let (w, h, d, teeth) = (20 * MM, 20 * MM - 200_000, 200_000, 200);
+        let step = w / teeth;
+        let mut segments = vec![
+            Segment::Line { to: pt(w, 0) },
+            Segment::Line { to: pt(w, h) },
+        ];
+        for j in 0..teeth {
+            let x = w - j * step;
+            segments.push(Segment::Line {
+                to: pt(x - step / 2, h + d),
+            });
+            segments.push(Segment::Line {
+                to: pt(x - step, h),
+            });
+        }
+        segments.push(Segment::Line { to: pt(0, 0) });
+        let comb = region(pt(0, 0), segments);
+        let cross = |y: i64| {
+            let items = [
+                item(comb.clone()),
+                item(stroke((5 * MM, y), (6 * MM, y), 200_000)),
+            ];
+            layer_cost(&items, true, &Limits::UNBOUNDED).winding_cross
+        };
+        let (sparse, dense) = (cross(5 * MM), cross(h + d / 2));
+        eprintln!("winding_cross sparse {sparse} dense {dense}");
+        assert!(2 * sparse <= dense, "{sparse} vs {dense}");
+    }
+
+    #[test]
+    fn pour_cross_visits_not_underestimated() {
+        // 4 条 C0.2 走线（y = 2/4/6/8 mm）与 2 个 C0.6 过孔，铺铜在它们周围各有一个 clearance 孔
+        let tracks = [8 * MM, 6 * MM, 4 * MM, 2 * MM];
+        let vias = [(5 * MM, 5 * MM), (5 * MM, 3 * MM)];
+        let track_hole = |y: i64| (700_000, y - 300_000, 9_300_000, y + 300_000);
+        let via_hole = |(x, y): (i64, i64)| (x - 500_000, y - 500_000, x + 500_000, y + 500_000);
+        let holes = [
+            track_hole(tracks[0]),
+            track_hole(tracks[1]),
+            via_hole(vias[0]),
+            track_hole(tracks[2]),
+            via_hole(vias[1]),
+            track_hole(tracks[3]),
+        ];
+        let mut items = vec![item(fractured((0, 0, 10 * MM, 10 * MM), &holes))];
+        items.extend(
+            tracks
+                .iter()
+                .map(|&y| item(stroke((MM, y), (9 * MM, y), 200_000))),
+        );
+        items.extend(vias.iter().map(|&(x, y)| item(circle(x, y, 600_000))));
+        let cost = layer_cost(&items, true, &Limits::UNBOUNDED);
+        assert_eq!(cost.crossings, 0, "{cost:?}");
+        let (pred, actual) = predicted_and_actual(&items);
+        eprintln!(
+            "pour: predicted {pred} actual {actual} ratio {}‰",
             u128::from(pred) * 1000 / u128::from(actual).max(1)
         );
         assert!(5 * pred as u128 >= 4 * actual as u128, "{pred} vs {actual}");
