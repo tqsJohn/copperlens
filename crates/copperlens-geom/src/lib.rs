@@ -8,4 +8,5 @@ pub mod flatten;
 pub mod index;
 pub mod polygon;
 pub mod precheck;
+pub mod spacing;
 pub mod trig;
