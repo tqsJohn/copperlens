@@ -6,8 +6,6 @@
 
 crate::diag_codes! {
     pub enum AuditCode {
-        /// 检查尚未实现（过渡桩，全部检查落地后由 TASK-016 删除）：该检查的输出为 null。
-        CheckNotImplemented => ("audit_check_not_implemented", Degraded, []),
         /// 选择器（铜厚 / 阻焊颜色）的命令行取值与 gbrjob 不一致：采用命令行取值。
         SelectorConflict => ("audit_selector_conflict", Warning, ["copper_weight", "mask_color"]),
         /// gbrjob 中的铜厚 / 阻焊颜色无法映射到选择器取值：按未提供处理。

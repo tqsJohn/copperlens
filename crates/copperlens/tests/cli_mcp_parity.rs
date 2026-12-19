@@ -154,12 +154,11 @@ fn cases() -> Vec<Case> {
             json!({"old": ["a.gbr"], "new": ["b.gbr"]}),
             UNSUPPORTED,
         ),
-        // TASK-016 接线 annotate 后把期望改为 None（只断言对拍）
         case(
             &["annotate", "a.gbr", "--out", "a.png", "--profile", "jlcpcb"],
             "pcb_annotate",
             json!({"inputs": ["a.gbr"], "out": "a.png", "profile": "jlcpcb"}),
-            UNSUPPORTED,
+            None,
         ),
         case(
             &["annotate", "a.gbr", "--out", "a.png"],

@@ -13,4 +13,6 @@ pub mod measure;
 #[deny(clippy::float_arithmetic)]
 pub mod query;
 // render 的栅格化与 PDF 使用浮点（ARCH-007 例外），其余模块禁止浮点运算
+#[deny(clippy::float_arithmetic)]
+pub mod annotate;
 pub mod render;

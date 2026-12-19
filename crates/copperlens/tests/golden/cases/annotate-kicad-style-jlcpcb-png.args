@@ -1,0 +1,9 @@
+annotate
+{fixtures}/generated/packages/kicad-style
+--profile
+jlcpcb
+--out
+{tmp}/review.png
+--dpi
+254
+--json

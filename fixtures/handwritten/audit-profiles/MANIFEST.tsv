@@ -1,3 +1,4 @@
 path	origin	license	sha256	generator	notes
 bad-unit.json	handwritten	MIT	d02501f39f730acac25246afe7dc0654aacc383fc27d2cc105977105783f6816	-	audit profile whose copper_spacing threshold uses deg -> invalid_args /rules/0/threshold (golden audit-neg-bad-profile-unit)
 overlay-acid.json	handwritten	MIT	a751b94f155b7f934a2240549552b212e2893e4f205f2730aeac892fd54e0fab	-	audit overlay with a single acid_trap rule 90deg min_inclusive warning (golden audit-kicad-style-overlay-acid_trap)
+strict.json	handwritten	MIT	03481361767896e20225d20dde425e17450d121cb2f971087d41fe8324d274e0	-	audit profile with wide thresholds on five checks so kicad-style yields fail markers (golden annotate-kicad-style-strict-png / -pdf)

@@ -33,7 +33,12 @@
 //!   错误 → render_output_write_failed，sha256 为 null；
 //! - 输出只取决于输入（不读时钟、不用随机数、不并行）；envelope 的 flatten_tolerance_nm 回显
 //!   25_400_000 / (4 · dpi)。
+//!
+//! 结构：[`run`] = load → [`prepare`]（选层、取图元、画布范围）→ [`compose`]（画布、PDF 回退规划、
+//! 像素预算、合成、写文件）→ 诊断排序并分配 id。annotate 复用 prepare / compose，并把标记作为
+//! [`overlay::Overlay`] 追加在最上层（见 overlay 模块）。
 
+pub(crate) mod overlay;
 mod palette;
 mod pdf;
 mod png;
@@ -61,6 +66,7 @@ use copperlens_spec::request::{RenderFormat, RenderRequest, Side};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use self::overlay::Overlay;
 use self::palette::{layer_style, Style};
 use self::pdf::Fallback;
 use self::raster::raster_cost;
@@ -95,9 +101,12 @@ pub const RENDER_RASTER_PX_MAX: u64 = 20_000_000_000;
 /// 画布超出上限或写文件失败时被置为 null 的输出。
 const SHA256_OUTPUT: &str = "board:board/sha256";
 
+/// 叠加层（annotate 标记）被像素预算阻断时登记的输出。
+const MARKERS_OUTPUT: &str = "board:board/markers";
+
 /// render 的 data（字段顺序即 JSON 顺序）。
 #[derive(Debug, Serialize)]
-struct RenderData {
+pub(crate) struct RenderData {
     out: String,
     format: RenderFormat,
     dpi: u32,
@@ -134,13 +143,47 @@ pub(crate) struct DrawLayer<'a> {
 /// 各层的图元（按层下标）：Ok 为可绘制的图元，Err 为阻断它的诊断。
 type Sources = BTreeMap<usize, Result<Vec<Item>, Vec<DiagId>>>;
 
-/// `copperlens render` / `pcb_render`。
+/// `copperlens render` / `pcb_render`：load → [`prepare`] → [`compose`]（无叠加层）→ 诊断排序并分配
+/// id，回显展平容差。
 pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
+    let loaded = load_board(&req.inputs, &req.overrides)?;
+    let Rendered {
+        data,
+        mut diagnostics,
+        tol_nm,
+        ..
+    } = compose(req, prepare(req, loaded)?, &[])?;
+    sort_diagnostics(&mut diagnostics);
+    assign_ids(&mut diagnostics);
+    Ok(CommandOutput::new(&data, diagnostics)?.with_flatten_tolerance_nm(tol_nm))
+}
+
+/// [`prepare`] 的结果：选中的层、各层图元、层条目与样式、画布范围（未分配画布）。
+pub(crate) struct Prepared {
+    diagnostics: Vec<Diagnostic>,
+    selected: Vec<usize>,
+    sources: Sources,
+    entries: Vec<LayerEntry>,
+    styles: Vec<Style>,
+    bbox: BBox,
+    tol_nm: i64,
+}
+
+/// [`compose`] 的结果：data、未排序未分配 id 的诊断、展平容差与画布范围（nm）。
+pub(crate) struct Rendered {
+    pub data: RenderData,
+    pub diagnostics: Vec<Diagnostic>,
+    pub tol_nm: i64,
+    pub bbox: BBox,
+}
+
+/// 选层、取各层图元（包级计费）、层条目与画布范围（见模块文档）。loaded.diagnostics 原样并入。
+pub(crate) fn prepare(req: &RenderRequest, loaded: LoadedBoard) -> Result<Prepared, CommandError> {
     let tol_nm = flatten_tolerance_nm(req.dpi);
     let LoadedBoard {
         board,
         mut diagnostics,
-    } = load_board(&req.inputs, &req.overrides)?;
+    } = loaded;
     let selected = select_layers(&board, req)?;
 
     // 每层只取一次图元：选中的层，以及（没有 req.bbox 时）决定画布的 Profile 层；这也是包级
@@ -189,12 +232,45 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
     }
 
     let bbox = canvas_bbox(req, &profiles, &selected, &sources);
+    Ok(Prepared {
+        diagnostics,
+        selected,
+        sources,
+        entries,
+        styles,
+        bbox,
+        tol_nm,
+    })
+}
+
+/// 画布、PDF 回退规划、像素预算、合成与写文件。overlays 依次追加在全部层之上（与普通层一样参与
+/// PDF 回退规划与像素预算；被像素预算阻断时登记 `board:board/markers`），不出现在 data.layers 中。
+pub(crate) fn compose(
+    req: &RenderRequest,
+    prepared: Prepared,
+    overlays: &[Overlay],
+) -> Result<Rendered, CommandError> {
+    let Prepared {
+        mut diagnostics,
+        selected,
+        sources,
+        mut entries,
+        styles,
+        bbox,
+        tol_nm,
+    } = prepared;
     let canvas = match CanvasTransform::new(bbox, req.dpi, req.side) {
         Ok(canvas) => canvas,
         Err(too_large) => {
             diagnostics.push(canvas_diag(&too_large, req.dpi));
             let size = (too_large.width_px, too_large.height_px);
-            return finish(req, bbox, size, entries, None, diagnostics, tol_nm);
+            let data = render_data(req, bbox, size, entries, None);
+            return Ok(Rendered {
+                data,
+                diagnostics,
+                tol_nm,
+                bbox,
+            });
         }
     };
 
@@ -213,6 +289,30 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
             style: *style,
         })
         .collect();
+    let mut outputs: Vec<String> = entries
+        .iter()
+        .map(|entry| format!("layer:{}/image", entry.path))
+        .collect();
+    for overlay in overlays {
+        layers.push(DrawLayer {
+            items: overlay
+                .items
+                .iter()
+                .filter(|item| item.bbox().intersects(visible))
+                .collect(),
+            style: overlay.style,
+        });
+        entries.push(LayerEntry {
+            path: overlay.name.to_owned(),
+            role: None,
+            rgb: overlay.style.rgb_array(),
+            alpha: overlay.style.alpha,
+            raster_fallback: false,
+            skipped: false,
+            blocked_by: Vec::new(),
+        });
+        outputs.push(MARKERS_OUTPUT.to_owned());
+    }
     // 先确定 PDF 中哪些层改为栅格，再只对要栅格化的层计像素
     let fallback = match req.format {
         RenderFormat::Png => vec![None; layers.len()],
@@ -225,6 +325,7 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
     charge_raster_pixels(
         &mut layers,
         &mut entries,
+        &outputs,
         &rasterized,
         &canvas,
         &mut diagnostics,
@@ -254,6 +355,8 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
                 .map_err(CommandError::internal)?
         }
     };
+    // 叠加层不出现在 data.layers 中
+    entries.truncate(selected.len());
 
     let sha256 = match write_output(&req.out, &bytes, req.force) {
         Ok(()) => Some(
@@ -269,20 +372,24 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
         }
     };
     let size = (u64::from(canvas.width_px()), u64::from(canvas.height_px()));
-    finish(req, bbox, size, entries, sha256, diagnostics, tol_nm)
+    let data = render_data(req, bbox, size, entries, sha256);
+    Ok(Rendered {
+        data,
+        diagnostics,
+        tol_nm,
+        bbox,
+    })
 }
 
-/// 组装 data，诊断排序并分配 id，回显展平容差。
-fn finish(
+/// 组装 data。
+fn render_data(
     req: &RenderRequest,
     bbox: BBox,
     (width_px, height_px): (u64, u64),
     layers: Vec<LayerEntry>,
     sha256: Option<String>,
-    mut diagnostics: Vec<Diagnostic>,
-    tol_nm: i64,
-) -> Result<CommandOutput, CommandError> {
-    let data = RenderData {
+) -> RenderData {
+    RenderData {
         out: req.out.to_string_lossy().into_owned(),
         format: req.format,
         dpi: req.dpi,
@@ -292,10 +399,7 @@ fn finish(
         height_px,
         layers,
         sha256,
-    };
-    sort_diagnostics(&mut diagnostics);
-    assign_ids(&mut diagnostics);
-    Ok(CommandOutput::new(&data, diagnostics)?.with_flatten_tolerance_nm(tol_nm))
+    }
 }
 
 /// 选层并按绘制顺序排列（见模块文档）。
@@ -478,18 +582,21 @@ fn count(n: usize) -> u64 {
 
 /// 栅格像素预算：由近及远遍历要栅格化（rasterized 为 true）的非空层，每层把全部图元的
 /// [`raster_cost`] 之和一次性向 `WorkMeter::new(RENDER_RASTER_PX_MAX)` 计费；超出的层清空图元、
-/// 不绘制（render_work_budget_exceeded 阻断 `layer:<path>/image`，再出 render_layer_skipped）。
+/// 不绘制（render_work_budget_exceeded 阻断该层的 outputs 项——普通层为 `layer:<path>/image`，
+/// 叠加层为 `board:board/markers`——再出 render_layer_skipped）。
 fn charge_raster_pixels(
     layers: &mut [DrawLayer<'_>],
     entries: &mut [LayerEntry],
+    outputs: &[String],
     rasterized: &[bool],
     canvas: &CanvasTransform,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut meter = WorkMeter::new(RENDER_RASTER_PX_MAX);
-    for ((layer, entry), _) in layers
+    for (((layer, entry), output), _) in layers
         .iter_mut()
         .zip(entries.iter_mut())
+        .zip(outputs)
         .zip(rasterized)
         .rev()
         .filter(|(_, rasterized)| **rasterized)
@@ -518,7 +625,7 @@ fn charge_raster_pixels(
             ),
         )
         .with_span(file_start(path))
-        .blocking([format!("layer:{path}/image")]);
+        .blocking([output.clone()]);
         let ids = push_blocking(diagnostics, diag);
         diagnostics.push(skipped_diag(path, &ids));
         entry.skipped = true;
@@ -774,4 +881,104 @@ fn write_output(path: &Path, bytes: &[u8], force: bool) -> Result<(), WriteError
         return Err(WriteError::Io(format!("{e}{cleanup}")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::palette::Rgb;
+
+    const MM: i64 = 1_000_000;
+
+    /// 覆盖整个画布的大圆（像素窗口 = 画布面积）。
+    fn covering_circle(index: usize) -> Item {
+        Item {
+            polarity: Polarity::Dark,
+            shape: Shape::Circle {
+                center: Point {
+                    x: Nm(50 * MM),
+                    y: Nm(50 * MM),
+                },
+                diameter: Nm(300 * MM),
+            },
+            origin: ItemOrigin {
+                object: u32::try_from(index).unwrap_or(u32::MAX),
+                instance: 0,
+                pos: SrcPos {
+                    byte_start: 0,
+                    byte_end: 0,
+                    line: 1,
+                    col: 1,
+                },
+                aperture: None,
+            },
+        }
+    }
+
+    fn entry(path: &str) -> LayerEntry {
+        LayerEntry {
+            path: path.to_owned(),
+            role: None,
+            rgb: [0, 0, 0],
+            alpha: 255,
+            raster_fallback: false,
+            skipped: false,
+            blocked_by: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn blocked_overlay_registers_markers_output() {
+        // 100 mm 见方 @ 254 dpi：1000 × 1000 像素；叠加层的估计超出全部栅格预算
+        let bbox = BBox {
+            min: Point { x: Nm(0), y: Nm(0) },
+            max: Point {
+                x: Nm(100 * MM),
+                y: Nm(100 * MM),
+            },
+        };
+        let canvas = CanvasTransform::new(bbox, 254, Side::Top).expect("canvas fits");
+        let area = u64::from(canvas.width_px()) * u64::from(canvas.height_px());
+        let count = usize::try_from(RENDER_RASTER_PX_MAX / area + 1).expect("count fits");
+        let base_items = [covering_circle(0)];
+        let marker_items: Vec<Item> = (0..count).map(covering_circle).collect();
+        let style = Style {
+            rgb: Rgb(229, 53, 44),
+            alpha: 255,
+        };
+        let mut layers = vec![
+            DrawLayer {
+                items: base_items.iter().collect(),
+                style,
+            },
+            DrawLayer {
+                items: marker_items.iter().collect(),
+                style,
+            },
+        ];
+        let mut entries = vec![entry("base.gbr"), entry("annotate_markers_fail")];
+        let outputs = ["layer:base.gbr/image".to_owned(), MARKERS_OUTPUT.to_owned()];
+        let mut diagnostics = Vec::new();
+        charge_raster_pixels(
+            &mut layers,
+            &mut entries,
+            &outputs,
+            &[true, true],
+            &canvas,
+            &mut diagnostics,
+        );
+
+        // 叠加层（最近）先计费并被阻断；底层仍在剩余预算内
+        assert!(layers[1].items.is_empty());
+        assert!(entries[1].skipped);
+        assert_eq!(layers[0].items.len(), 1);
+        assert!(!entries[0].skipped);
+        let budget: Vec<&Diagnostic> = diagnostics
+            .iter()
+            .filter(|d| d.code == RenderCode::WorkBudgetExceeded.into())
+            .collect();
+        assert_eq!(budget.len(), 1, "{diagnostics:?}");
+        assert_eq!(budget[0].affected_outputs, ["board:board/markers"]);
+        assert_eq!(entries[1].blocked_by, [budget[0].id.clone()]);
+    }
 }
