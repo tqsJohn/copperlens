@@ -1,0 +1,5 @@
+audit
+{fixtures}/generated/packages/altium-style
+--profile
+pcbway
+--json
