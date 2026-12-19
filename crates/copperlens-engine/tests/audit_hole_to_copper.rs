@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use copperlens_engine::audit::run;
 use copperlens_spec::envelope::success_json;
-use copperlens_spec::request::{AuditCheck, AuditParams, AuditRequest};
+use copperlens_spec::request::{AuditCheck, AuditParams, AuditRequest, ProfileId};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -406,4 +406,276 @@ fn audit_hole_to_copper_is_deterministic() {
     assert_eq!(first, second);
     let out = parse(&first);
     assert!(!findings(&out).is_empty(), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// 带孔焊盘的 owner 三分（COR-003）：输入逐字复制自 rv-s2 复现用例（corr/ph、dd2/{aph,small,ctl,nring}）
+
+/// rv-s2 用例共用的板框（Profile 层）。
+const RV_EDGE: &str = "%TF.FileFunction,Profile,NP*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD10C,0.1*%
+D10*
+X-2000000Y-2000000D02*
+X10000000Y-2000000D01*
+X10000000Y10000000D01*
+X-2000000Y10000000D01*
+X-2000000Y-2000000D01*
+M02*
+";
+
+/// rv-s2 用例共用的 PTH 钻孔：ComponentDrill T1C0.8，(0, 0) 与 (5, 0) 各一孔。
+const RV_PTH_DRILL: &str = "M48
+; #@! TF.FileFunction,Plated,1,2,PTH
+METRIC
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+T1C0.8
+%
+G05
+T1
+X0Y0
+X5.0Y0
+M30
+";
+
+/// corr/ph：C1.5 焊盘 + %LPC% C0.8（钻孔位 clear），与钻孔同心。
+const RV_PH_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.8*%
+D11*
+X0Y0D03*
+X5000000Y0D03*
+%LPC*%
+D12*
+X0Y0D03*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/aph：光圈自带孔（%ADD10C,1.5X0.8*% 与 %ADD11R,1.5X1.5X0.8*%）。
+const RV_APH_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD10C,1.5X0.8*%
+%ADD11R,1.5X1.5X0.8*%
+D10*
+X0Y0D03*
+D11*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/small：C1.5 焊盘 + %LPC% C0.3（孔轮廓小于钻孔）。
+const RV_SMALL_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.3*%
+D11*
+X0Y0D03*
+X5000000Y0D03*
+%LPC*%
+D12*
+X0Y0D03*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/ctl：实心 C1.5 焊盘（对照）。
+const RV_CTL_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.8*%
+D11*
+X0Y0D03*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/nring：%ADD10C,3.0X1.0*% 铜环，孔轮廓（半径 0.5 mm）与 NPTH 孔壁之间留 0.1 mm 间隙。
+const RV_NRING_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD10C,3.0X1.0*%
+D10*
+X0Y0D03*
+M02*
+";
+
+/// dd2/nring 的 NPTH 钻孔：ComponentDrill T1C0.8，(0, 0) 一孔。
+const RV_NRING_DRILL: &str = "M48
+; #@! TF.FileFunction,NonPlated,1,2,NPTH
+METRIC
+; #@! TA.AperFunction,NonPlated,NPTH,ComponentDrill
+T1C0.8
+%
+G05
+T1
+X0Y0
+M30
+";
+
+/// top.gbr、edge.gbr 与钻孔文件写入 tempdir 后 audit --checks hole_to_copper；profile_json 为 None 时用
+/// 内置 jlcpcb，否则用该 profile 文件。
+fn audit_case(top: &str, drill: (&str, &str), profile_json: Option<&str>) -> Value {
+    let dir = scratch();
+    let inputs = vec![
+        write(dir.path(), "top.gbr", top),
+        write(dir.path(), "edge.gbr", RV_EDGE),
+        write(dir.path(), drill.0, drill.1),
+    ];
+    let profile_file = profile_json.map(|text| write(dir.path(), "profile.json", text));
+    let req = AuditRequest {
+        params: AuditParams {
+            inputs,
+            overrides: Vec::new(),
+            profile: profile_file.is_none().then_some(ProfileId::Jlcpcb),
+            profile_file,
+            copper_weight: None,
+            mask_color: None,
+            edge_type: None,
+            checks: vec![AuditCheck::HoleToCopper],
+            layer: Vec::new(),
+        },
+    };
+    parse(&success_json("audit", run(&req).expect("audit runs")).expect("envelope serializes"))
+}
+
+/// 铜层结果为 pass、counts.fail 为 0。
+fn assert_layer_passes(out: &Value) {
+    let e = entry(out);
+    assert_eq!(e["scope"], "layer:top.gbr", "{out}");
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"]["fail"], 0, "{out}");
+}
+
+/// 自家焊环不当作外来铜：2 个孔都不 fail、没有 finding。clear 图元 / 带孔光圈使该层带 coverage_loss
+/// boolean_hidden_merge_possible，按既有 scope 汇总规则（coverage_loss 非空 → uncertain）该层为 uncertain。
+fn assert_owner_ring_not_foreign(out: &Value) {
+    let e = entry(out);
+    assert_eq!(e["scope"], "layer:top.gbr", "{out}");
+    assert_ne!(e["verdict"], "fail", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 0, "uncertain": 2}),
+        "{out}"
+    );
+    assert!(findings(out).is_empty(), "{out}");
+    assert_eq!(
+        e["coverage_loss"],
+        serde_json::json!(["boolean_hidden_merge_possible"]),
+        "{out}"
+    );
+    assert_eq!(e["reasons"], serde_json::json!(["coverage_loss"]), "{out}");
+}
+
+#[test]
+fn pad_clear_hole_is_owner() {
+    let out = audit_case(RV_PH_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_owner_ring_not_foreign(&out);
+}
+
+#[test]
+fn aperture_hole_pad_is_owner() {
+    let out = audit_case(RV_APH_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_owner_ring_not_foreign(&out);
+}
+
+#[test]
+fn small_clear_hole_is_owner() {
+    let out = audit_case(RV_SMALL_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_owner_ring_not_foreign(&out);
+}
+
+#[test]
+fn pad_hole_between_bounds_is_possible() {
+    // 孔轮廓半径 0.45 mm 介于孔半径区间 [0.4, 0.5] mm（放量 [0, 0.2] mm）之间：焊环可能被钻掉一部分，
+    // 只给下界
+    let top = RV_PH_TOP.replace("%ADD12C,0.8*%", "%ADD12C,0.9*%");
+    let profile = r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"params":{"pth_drill_allowance":{"min":"0mm","max":"0.2mm"}},"rules":[{"check":"hole_to_copper","when":{},"threshold":"0.1mm"}]}"#;
+    let out = audit_case(&top, ("board-PTH.drl", RV_PTH_DRILL), Some(profile));
+    let f = findings(&out);
+    assert_eq!(f.len(), 2, "{out}");
+    let mut xs: Vec<i64> = Vec::new();
+    for f in f {
+        assert_eq!(f["verdict"], "uncertain", "{f}");
+        assert!(f["measured"]["upper"].is_null(), "{f}");
+        assert_eq!(
+            f["measured"]["uncertain_reasons"],
+            serde_json::json!(["island_contact_undecided"]),
+            "{f}"
+        );
+        // 每个孔恰一条：evidence[0] 为孔的源位置
+        assert_eq!(f["evidence"][0]["path"], "board-PTH.drl", "{f}");
+        xs.push(f["location"]["x"].as_i64().unwrap());
+    }
+    xs.sort_unstable();
+    assert!(xs[0] < 2_500_000 && xs[1] > 2_500_000, "{out}");
+}
+
+#[test]
+fn npth_pad_hole_uses_pad_hole_method() {
+    let drill = RV_PTH_DRILL
+        .replace(
+            "; #@! TF.FileFunction,Plated,1,2,PTH",
+            "; #@! TF.FileFunction,NonPlated,1,2,NPTH",
+        )
+        .replace(
+            "TA.AperFunction,Plated,PTH,ComponentDrill",
+            "TA.AperFunction,NonPlated,NPTH,ComponentDrill",
+        );
+    let out = audit_case(RV_PH_TOP, ("board-NPTH.drl", &drill), None);
+    let ring: Vec<&Value> = findings(&out)
+        .iter()
+        .filter(|f| f["threshold"]["candidates"][0]["rule"] == "npth_copper_ring")
+        .collect();
+    assert_eq!(ring.len(), 2, "{out}");
+    let mut xs: Vec<i64> = Vec::new();
+    for f in ring {
+        assert_eq!(f["measured"]["method"], "pad_hole", "{f}");
+        assert_eq!(f["measured"]["lower"], 0, "{f}");
+        assert!(f["measured"]["upper"].as_i64().unwrap() >= 1, "{f}");
+        assert_eq!(f["measured"]["bound_kind"], "empirical", "{f}");
+        assert_eq!(f["basis"]["hole_class"], "npth", "{f}");
+        xs.push(f["location"]["x"].as_i64().unwrap());
+    }
+    xs.sort_unstable();
+    assert_eq!(xs, vec![0, 5_000_000], "{out}");
+}
+
+#[test]
+fn npth_gap_ring_still_fails() {
+    // NPTH 外留 0.1 mm 间隙的铜环是外来铜（不按外轮廓包含判 owner）
+    let out = audit_case(RV_NRING_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    let fails: Vec<&Value> = findings(&out)
+        .iter()
+        .filter(|f| f["verdict"] == "fail")
+        .collect();
+    assert_eq!(fails.len(), 1, "{out}");
+    let f = fails[0];
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(
+        lower <= 100_000 && 100_000 <= upper.expect("bounded"),
+        "{f}"
+    );
+    assert_eq!(f["basis"]["hole_class"], "npth", "{f}");
+}
+
+#[test]
+fn solid_pad_control_passes() {
+    let out = audit_case(RV_CTL_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_layer_passes(&out);
+    assert_eq!(entry(&out)["counts"]["pass"], 2, "{out}");
 }

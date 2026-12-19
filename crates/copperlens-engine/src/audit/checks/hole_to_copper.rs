@@ -12,22 +12,31 @@
 //!   时 [min, max]，镀铜未知时 [0, max]；profile 未给时 [0, 0]（basis.diameter_basis = "tool_diameter"）；
 //! - 铜几何为 prepare 已合成的形状（每个形状一个岛，单侧偏差 [`shape_slack`]），检查不另行合成；
 //!   孔核心由 [`build_prims`] 从孔的图元（圆 / 描边 / 圆弧描边，槽孔按胶囊）得到；
-//! - owner 岛 O = 包含孔心（槽孔取起点）的形状，不参与比较；与 O possible 同岛的其余形状只给下界
-//!   （upper = UNBOUNDED2）；
+//! - owner 三分（[`ownership`]，孔半径区间 [r_lo, r_hi] = 孔径 + 放量 [a_min, a_max] 的一半）：
+//!   - 孔心（槽孔取起点）被形状包含 → owner；
+//!   - 圆孔的孔心在形状外轮廓内、且被形状的某个孔轮廓包住（带孔焊盘：光圈自带孔或钻孔位 clear）→ 取该
+//!     孔轮廓全部顶点到孔心的最大距离 rmax：rmax ≤ r_lo + slack → owner（焊盘孔整个被钻掉）；
+//!     rmax ≤ r_hi + slack → possible owner；否则为外来铜；槽孔只认包含；
+//!   - 不按外轮廓包含判 owner：NPTH 外留有间隙的铜环（孔轮廓大于孔）是外来铜，照常比较；
+//!   - owner 不参与比较；possible owner 及与 owner / possible owner possible 同岛的其余形状只给下界
+//!     （upper = UNBOUNDED2）；
 //! - NPTH 孔心落在铜内：额外一个 warning 实体（rule = "npth_copper_ring"，阈值 0nm、min_exclusive，
-//!   measured 精确 [0, 0]），判 fail；
+//!   measured 精确 [0, 0]，method = "containment"），判 fail；孔心不在铜内但有带孔焊盘的 owner /
+//!   possible owner 时同一规则的实体 measured = [0, ⌈rmax + slack − r_lo⌉]（empirical，method =
+//!   "pad_hole"，取最大的 rmax），上界为 0 时判 fail，否则 uncertain；
 //! - 工作量按每层 SPACING_PAIR_EVAL_MAX 封顶（分岛与孔扫描合计，先计数后求值），超限该层 blocked
 //!   （measure_work_budget_exceeded），不输出部分列表。
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use copperlens_geom::distance::isqrt_floor_ceil;
 use copperlens_geom::expand::{Item, ItemOrigin, Shape};
 use copperlens_geom::index::{inflate, ItemIndex};
-use copperlens_geom::polygon::ScaledShape;
+use copperlens_geom::polygon::{ScaledShape, SCALE_S};
 use copperlens_geom::spacing::{
     boolean_possible_islands, build_prims, closest_pair, core_distance, gap_point_from,
     outward_deviation, ovf, point_box, scale, scaled, search_limit, shape_polys, Core, Deviations,
-    Overflow, PossibleScan, Prim, P, UNBOUNDED2,
+    Overflow, Poly, PossibleScan, Prim, P, UNBOUNDED2,
 };
 use copperlens_model::diag::{AuditCode, DiagId, Diagnostic, ResolveArg};
 use copperlens_model::drill::{DrillDoc, DrillFunction, Plating, SlotPath};
@@ -148,6 +157,8 @@ struct Hole<'a> {
     allowance: HoleAllowance,
     /// 本孔在 [`HoleTable::prims`] 中的基元（直径为 0 的孔没有基元）。
     prims: Vec<usize>,
+    /// 圆孔（hits）；槽孔为 false（不适用孔轮廓规则）。
+    round: bool,
 }
 
 /// 全部孔与孔核心。
@@ -372,6 +383,7 @@ fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow>
                 function: tool.function,
                 allowance: allowance(classes, plating, profile_allowance)?,
                 prims: Vec::new(),
+                round: slot.is_none(),
             });
         }
         if function_unknown > 0 {
@@ -592,6 +604,82 @@ fn inside(core: &Core, p: P) -> Result<bool, Overflow> {
     }
 }
 
+/// 孔与一个形状的 owner 关系；rmax2 为包住孔心的孔轮廓最大半径的 2 倍（缩放单位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ownership {
+    /// 孔心在形状内或边上。
+    Contains,
+    /// 孔轮廓整个在放量下端的孔内：自家焊环。
+    PadHole {
+        rmax2: i128,
+    },
+    /// 孔轮廓介于放量上下端之间：可能是自家焊环。
+    Possible {
+        rmax2: i128,
+    },
+    Foreign,
+}
+
+/// 三分 owner（见模块文档）。r_lo2 / r_hi2 为放量下端 / 上端的孔径（= 2 倍孔半径），slack2 = 2·slack，
+/// 均为 2 倍缩放单位。同一形状的孔轮廓互不嵌套，包住孔心的至多一个。
+fn ownership(
+    shape: &ScaledShape,
+    core: &Core,
+    center: P,
+    round: bool,
+    r_lo2: i128,
+    r_hi2: i128,
+    slack2: i128,
+) -> Result<Ownership, Overflow> {
+    if inside(core, center)? {
+        return Ok(Ownership::Contains);
+    }
+    if !round {
+        return Ok(Ownership::Foreign);
+    }
+    let encloses = |contour: &Vec<P>| ovf(Poly::new(vec![contour.clone()], false).contains(center));
+    if !encloses(&shape.outer)? {
+        return Ok(Ownership::Foreign);
+    }
+    let mut enclosing = None;
+    for hole in &shape.holes {
+        if encloses(hole)? {
+            enclosing = Some(hole);
+            break;
+        }
+    }
+    let Some(hole) = enclosing else {
+        return Ok(Ownership::Foreign);
+    };
+    let mut rmax_s = 0u128;
+    for p in hole {
+        let dx = i128::from(p.x) - i128::from(center.x);
+        let dy = i128::from(p.y) - i128::from(center.y);
+        let n2 = ovf(dx
+            .checked_mul(dx)
+            .and_then(|x2| dy.checked_mul(dy).and_then(|y2| x2.checked_add(y2))))?;
+        let (_, ceil) = isqrt_floor_ceil(ovf(u128::try_from(n2).ok())?);
+        rmax_s = rmax_s.max(ceil);
+    }
+    let rmax2 = ovf(i128::try_from(rmax_s).ok().and_then(|r| r.checked_mul(2)))?;
+    let within = |r2: i128| ovf(r2.checked_add(slack2)).map(|limit| rmax2 <= limit);
+    Ok(if within(r_lo2)? {
+        Ownership::PadHole { rmax2 }
+    } else if within(r_hi2)? {
+        Ownership::Possible { rmax2 }
+    } else {
+        Ownership::Foreign
+    })
+}
+
+/// pad_hole 实体的上界（nm）：⌈max(0, rmax2 + slack2 − r_lo2) / (2·SCALE_S)⌉。
+fn pad_hole_upper(rmax2: i128, slack2: i128, r_lo2: i128) -> Result<i64, Overflow> {
+    let excess = ovf(rmax2.checked_add(slack2).and_then(|v| v.checked_sub(r_lo2)))?.max(0);
+    let den = ovf(i128::from(SCALE_S).checked_mul(2))?;
+    let up = ovf(excess.checked_add(den - 1).map(|v| v / den))?;
+    ovf(i64::try_from(up).ok())
+}
+
 /// 各孔的判定（见模块文档）；溢出时返回 Err（丢弃 sink，不出部分列表）。
 fn evaluate(
     copper: &Copper<'_>,
@@ -631,15 +719,53 @@ fn evaluate(
     let ring = npth_ring_set();
     for hole in &table.holes {
         let center = ovf(scaled(hole.center))?;
-        // owner：包含孔心的形状；possible owner：与之 possible 同岛的其余形状
+        let a_min = ovf(scale(hole.allowance.min))?;
+        let a_max = ovf(scale(hole.allowance.max))?;
+        // 孔径（= 2 倍孔半径，缩放单位）；直径为 0 的孔没有基元，取 0
+        let d_h = hole
+            .prims
+            .first()
+            .map_or(0, |&k| i128::from(table.prims[k].diameter));
+        let r_lo2 = d_h + i128::from(a_min);
+        let r_hi2 = d_h + i128::from(a_max);
+        // owner 三分（见模块文档）；pad_rmax2 为带孔焊盘 owner / possible owner 中最大的 rmax2
         let mut owners = Vec::new();
+        let mut possibles = Vec::new();
+        let mut contained = false;
+        let mut pad_rmax2: Option<i128> = None;
         for j in index.intersecting(point_box(center)) {
             let j = j as usize;
-            if inside(&cores[j], center)? {
-                owners.push(j);
+            let own = ownership(
+                &copper.shapes[j],
+                &cores[j],
+                center,
+                hole.round,
+                r_lo2,
+                r_hi2,
+                slack2,
+            )?;
+            match own {
+                Ownership::Contains => {
+                    contained = true;
+                    owners.push(j);
+                }
+                Ownership::PadHole { rmax2 } => {
+                    owners.push(j);
+                    pad_rmax2 = pad_rmax2.max(Some(rmax2));
+                }
+                Ownership::Possible { rmax2 } => {
+                    possibles.push(j);
+                    pad_rmax2 = pad_rmax2.max(Some(rmax2));
+                }
+                Ownership::Foreign => {}
             }
         }
-        let roots: BTreeSet<usize> = owners.iter().map(|&o| possible.find(o)).collect();
+        // 与 owner / possible owner possible 同岛的形状只给下界
+        let roots: BTreeSet<usize> = owners
+            .iter()
+            .chain(&possibles)
+            .map(|&o| possible.find(o))
+            .collect();
         let meta = || EntityMeta {
             layers: vec![path.to_owned(), hole.path.to_owned()],
             basis: BTreeMap::from([
@@ -663,13 +789,23 @@ fn evaluate(
         };
         let hole_span = hole.pos.to_span(hole.path);
 
-        if hole.classes == NPTH && !owners.is_empty() {
+        // NPTH 铜环：孔心在铜内 → [0, 0] proven；否则带孔焊盘 → [0, ⌈rmax + slack − r_lo⌉] empirical
+        let ring_entity = match (contained, pad_rmax2) {
+            (true, _) => Some((0, BoundKind::Proven, "containment")),
+            (false, Some(rmax2)) => Some((
+                pad_hole_upper(rmax2, slack2, r_lo2)?,
+                BoundKind::Empirical,
+                "pad_hole",
+            )),
+            (false, None) => None,
+        };
+        if let (true, Some((upper, bound_kind, method))) = (hole.classes == NPTH, ring_entity) {
             let m = meta();
             let mut evidence = vec![hole_span.clone()];
             evidence.extend(evidence_at(path, copper.items, &[center])?);
             let interval = MeasuredInterval {
                 lower: Rational::from_int(0),
-                upper: Some(Rational::from_int(0)),
+                upper: Some(Rational::from_int(upper)),
                 unit: Unit::Nm,
             };
             sink.push(FindingDraft {
@@ -678,12 +814,12 @@ fn evaluate(
                 measured: MeasuredOut {
                     value: 0,
                     lower: 0,
-                    upper: Some(0),
+                    upper: Some(upper),
                     unit: Unit::Nm,
-                    bound_kind: BoundKind::Proven,
+                    bound_kind,
                     uncertain: false,
                     uncertain_reasons: Vec::new(),
-                    method: "containment",
+                    method,
                 },
                 threshold: ThresholdOut::from_set(&ring),
                 judgement: judge(&interval, &ring, false),
@@ -699,8 +835,6 @@ fn evaluate(
             // profile 对该类别没有阈值 / 直径为 0 的孔：不评估
             continue;
         }
-        let a_min = ovf(scale(hole.allowance.min))?;
-        let a_max = ovf(scale(hole.allowance.max))?;
         let mut tracker = MinTracker::default();
         for (sub, &k) in hole.prims.iter().enumerate() {
             let prim = &table.prims[k];
@@ -932,6 +1066,77 @@ mod tests {
         );
         // 只含 NPTH：[0, 0]
         assert_eq!(allowance(NPTH, Plating::NonPlated, Some(&a)), Ok(none));
+    }
+
+    #[test]
+    fn ownership_three_way() {
+        // 外轮廓：边长 2 mm 的正方形（逆时针）；孔轮廓：半径 r = 0.4 mm 的 64 边形（顺时针），顶点到圆心
+        // 的距离 ≤ r，(±r, 0) 与 (0, ±r) 恰为 r，所以 rmax2 = 2r
+        let r: i64 = 400_000;
+        let q: Vec<P> = (0..16)
+            .map(|i| {
+                let x = r * (16 - i) / 16;
+                let y2 = u128::try_from(r * r - x * x).unwrap();
+                let y = i64::try_from(isqrt_floor_ceil(y2).0).unwrap();
+                P { x, y }
+            })
+            .collect();
+        let mut hole: Vec<P> = Vec::new();
+        for turn in 0..4 {
+            hole.extend(q.iter().map(|&P { x, y }| match turn {
+                0 => P { x, y },
+                1 => P { x: -y, y: x },
+                2 => P { x: -x, y: -y },
+                _ => P { x: y, y: -x },
+            }));
+        }
+        hole.reverse();
+        let side = 1_000_000;
+        let shape = ScaledShape {
+            outer: vec![
+                P { x: -side, y: -side },
+                P { x: side, y: -side },
+                P { x: side, y: side },
+                P { x: -side, y: side },
+            ],
+            holes: vec![hole],
+        };
+        let core = Core::Poly(shape_polys(std::slice::from_ref(&shape)).remove(0));
+        let own = |center: P, round: bool, r_lo2: i128, r_hi2: i128, slack2: i128| {
+            ownership(&shape, &core, center, round, r_lo2, r_hi2, slack2).unwrap()
+        };
+        let o = P { x: 0, y: 0 };
+        let rmax2 = 2 * i128::from(r);
+        // rmax2 ≤ r_lo2 + slack2（含等号）→ PadHole
+        assert_eq!(own(o, true, rmax2, rmax2, 0), Ownership::PadHole { rmax2 });
+        assert_eq!(
+            own(o, true, rmax2 - 2, rmax2 + 100_000, 2),
+            Ownership::PadHole { rmax2 }
+        );
+        // r_lo2 + slack2 < rmax2 ≤ r_hi2 + slack2 → Possible
+        assert_eq!(
+            own(o, true, rmax2 - 100_000, rmax2 + 100_000, 2),
+            Ownership::Possible { rmax2 }
+        );
+        assert_eq!(
+            own(o, true, rmax2 - 3, rmax2 - 2, 2),
+            Ownership::Possible { rmax2 }
+        );
+        // rmax2 > r_hi2 + slack2 → Foreign（孔外留有间隙的铜环）
+        assert_eq!(
+            own(o, true, rmax2 - 200_000, rmax2 - 100_000, 2),
+            Ownership::Foreign
+        );
+        assert_eq!(own(o, true, rmax2 - 4, rmax2 - 3, 2), Ownership::Foreign);
+        // 孔心在外轮廓外 → Foreign
+        let outside = P { x: 2_000_000, y: 0 };
+        assert_eq!(own(outside, true, rmax2, rmax2, 0), Ownership::Foreign);
+        // 槽孔（round = false）不适用孔轮廓规则 → Foreign
+        assert_eq!(own(o, false, rmax2, rmax2, 0), Ownership::Foreign);
+        // 孔心在铜内 → Contains（与 round 无关）
+        let copper = P { x: 700_000, y: 0 };
+        assert_eq!(own(copper, true, 0, 0, 0), Ownership::Contains);
+        assert_eq!(own(copper, false, 0, 0, 0), Ownership::Contains);
     }
 
     #[test]
