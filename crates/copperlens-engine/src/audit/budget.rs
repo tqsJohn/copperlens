@@ -10,11 +10,15 @@
 //! 之后的合成都对主计数器准入与结算。检查本身不另行计 tick：每个检查的预测准入就是它所用层在
 //! prepare 中的合成准入，检查内的工作量由每个 scope 的配对求值计数封顶。
 //!
-//! 展开权重沿用一条命令唯一的包级 WorkMeter（PACKAGE_WEIGHT_MAX）。
+//! 展开权重沿用一条命令唯一的包级 WorkMeter（PACKAGE_WEIGHT_MAX）。annotate 把该 meter 与已展开的
+//! 图元交给 render，整条命令仍只有一个包级展开 meter。
 
+use copperlens_geom::expand::Item;
 use copperlens_geom::expand::{WorkMeter, PACKAGE_WEIGHT_MAX};
 use copperlens_model::diag::{Diagnostic, MeasureCode};
+use copperlens_model::result::ResultValue;
 
+use crate::load::ExpandedLayers;
 use crate::measure::area::file_start;
 use crate::measure::budget::{admit, settle, LayerCost, Limits, Refusal, Verdict};
 
@@ -27,6 +31,8 @@ pub struct AuditBudget {
     copper: WorkMeter,
     /// 展开权重（上限 PACKAGE_WEIGHT_MAX）。
     expand: WorkMeter,
+    /// 检查中展开、已计入 expand 的层的图元（交给后续阶段复用）。
+    kept: ExpandedLayers,
     limits: Limits,
     copper_open: bool,
 }
@@ -41,6 +47,7 @@ impl AuditBudget {
             main: WorkMeter::new(main),
             copper: WorkMeter::new(copper),
             expand: WorkMeter::new(PACKAGE_WEIGHT_MAX),
+            kept: ExpandedLayers::new(),
             limits: *limits,
             copper_open: true,
         }
@@ -63,6 +70,16 @@ impl AuditBudget {
     /// 包级展开权重计数器（一条命令唯一）。
     pub fn expand_meter(&mut self) -> &mut WorkMeter {
         &mut self.expand
+    }
+
+    /// 保留一层已展开（已计入展开 meter）的图元供后续阶段复用；同一 path 重复存入时保留第一次。
+    pub fn keep_expanded(&mut self, path: &str, items: ResultValue<Vec<Item>>) {
+        self.kept.entry(path.to_owned()).or_insert(items);
+    }
+
+    /// 交出包级展开 meter 与 [`AuditBudget::keep_expanded`] 保留的图元。
+    pub fn into_expansion(self) -> (WorkMeter, ExpandedLayers) {
+        (self.expand, self.kept)
     }
 
     /// 一次合成的准入（纯函数，不计费）：单层 tick / 字节上限，加上当前阶段计数器的已结算余量 > 0。

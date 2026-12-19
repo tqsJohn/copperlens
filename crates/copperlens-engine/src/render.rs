@@ -1,15 +1,17 @@
 //! render（PNG / PDF）。所有者：TASK-015
 //!
-//! 叠层图：[`load_board`] → 选层 → 图元（Gerber 用 [`expand_one`] 展开，Excellon 的钻孔 / 槽孔转为
-//! 圆与圆头描边）→ 画布 → PNG（tiny-skia 不抗锯齿掩膜 + 整数 alpha 合成）或 PDF（krilla 矢量 +
-//! 亮度蒙版）→ 写 req.out。只用展开结果，不做布尔与多边形化（不经 TASK-013 的 compose，region 一律按
-//! nonzero 填充）。
+//! 叠层图：[`load_board`] → 选层 → 图元（Gerber 用 [`expand_one`](crate::load::expand_one) 展开，
+//! Excellon 的钻孔 / 槽孔转为圆与圆头描边）→ 画布 → PNG（tiny-skia 不抗锯齿掩膜 + 整数 alpha
+//! 合成）或 PDF（krilla 矢量 + 亮度蒙版）→ 写 req.out。只用展开结果，不做布尔与多边形化（不经
+//! TASK-013 的 compose，region 一律按 nonzero 填充）。
 //!
 //! - 预算（都在分配 / 栅格化 / 写内容流之前计费）：
-//!   - 包级：所选层需要同时保留图元，各层（按绘制顺序，再加决定画布的 Profile 层）共用一个
-//!     `WorkMeter::new(PACKAGE_WEIGHT_MAX)`：Gerber 层的展开权重（超出时 geom_package_budget_exceeded，
-//!     由 geom 展开产生）与钻孔层的 hits + 槽孔段数（超出时 render_drill_budget_exceeded）都计入，
-//!     超出的层不绘制；
+//!   - 包级：所选层需要同时保留图元，各层（按绘制顺序，再加决定画布的 Profile 层）共用调用方传入的
+//!     一条命令唯一的包级 WorkMeter（[`run`] 新建一个容量 PACKAGE_WEIGHT_MAX 的 meter；annotate 传入
+//!     audit 用剩的同一个 meter，并把 audit 已展开的层通过 [`ExpandedLayers`] 交给 render 复用，不
+//!     重复计费、不重复出展开诊断）：Gerber 层的展开权重（超出时 geom_package_budget_exceeded，由 geom
+//!     展开产生）与钻孔层的 hits + 槽孔段数（超出时 render_drill_budget_exceeded）都计入，超出的层
+//!     不绘制；
 //!   - PDF 矢量：先由近及远确定哪些层改为栅格嵌入（蒙版嵌套过深，或展平路径点数超出
 //!     [`RENDER_PDF_VECTOR_POINTS_MAX`]，见 pdf 模块文档）；
 //!   - 栅格：要栅格化的层（PNG 的全部层、PDF 中改为栅格的层）由近及远逐层把全部图元的像素工作量
@@ -72,8 +74,8 @@ use self::pdf::Fallback;
 use self::raster::raster_cost;
 use self::transform::{CanvasTooLarge, CanvasTransform};
 use crate::load::{
-    dark_centerline_bbox, expand_one, load_board, profile_layers, push_blocking, BBoxJson,
-    LoadedBoard,
+    dark_centerline_bbox, load_board, profile_layers, push_blocking, reuse_or_expand, BBoxJson,
+    ExpandedLayers, LoadedBoard,
 };
 
 pub use self::pdf::{
@@ -152,7 +154,16 @@ pub fn run(req: &RenderRequest) -> Result<CommandOutput, CommandError> {
         mut diagnostics,
         tol_nm,
         ..
-    } = compose(req, prepare(req, loaded)?, &[])?;
+    } = compose(
+        req,
+        prepare(
+            req,
+            loaded,
+            &mut WorkMeter::new(PACKAGE_WEIGHT_MAX),
+            &mut ExpandedLayers::new(),
+        )?,
+        &[],
+    )?;
     sort_diagnostics(&mut diagnostics);
     assign_ids(&mut diagnostics);
     Ok(CommandOutput::new(&data, diagnostics)?.with_flatten_tolerance_nm(tol_nm))
@@ -177,8 +188,14 @@ pub(crate) struct Rendered {
     pub bbox: BBox,
 }
 
-/// 选层、取各层图元（包级计费）、层条目与画布范围（见模块文档）。loaded.diagnostics 原样并入。
-pub(crate) fn prepare(req: &RenderRequest, loaded: LoadedBoard) -> Result<Prepared, CommandError> {
+/// 选层、取各层图元（对 meter 包级计费；reuse 中已有的层直接复用，不再计费）、层条目与画布范围
+/// （见模块文档）。loaded.diagnostics 原样并入。
+pub(crate) fn prepare(
+    req: &RenderRequest,
+    loaded: LoadedBoard,
+    meter: &mut WorkMeter,
+    reuse: &mut ExpandedLayers,
+) -> Result<Prepared, CommandError> {
     let tol_nm = flatten_tolerance_nm(req.dpi);
     let LoadedBoard {
         board,
@@ -193,12 +210,11 @@ pub(crate) fn prepare(req: &RenderRequest, loaded: LoadedBoard) -> Result<Prepar
     } else {
         Vec::new()
     };
-    let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
     let mut sources = Sources::new();
     for &index in selected.iter().chain(&profiles) {
         sources
             .entry(index)
-            .or_insert_with(|| layer_items(&board.layers[index], &mut meter, &mut diagnostics));
+            .or_insert_with(|| layer_items(&board.layers[index], meter, reuse, &mut diagnostics));
     }
 
     let mut entries = Vec::with_capacity(selected.len());
@@ -485,11 +501,13 @@ fn draw_rank(layer: &BoardLayer, side: Side) -> (u8, i64) {
     }
 }
 
-/// 一层的图元：Gerber 为展开结果（[`expand_one`]，展开诊断并入 diagnostics），Excellon 为钻孔与槽孔；
-/// 权重计入 meter。被阻断时为阻断它的诊断（文件未能解析时为空）。
+/// 一层的图元：Gerber 为展开结果（[`reuse_or_expand`]：reuse 中已有时复用，否则展开并计入 meter；
+/// 展开诊断并入 diagnostics），Excellon 为钻孔与槽孔，权重计入 meter。被阻断时为阻断它的诊断（文件
+/// 未能解析时为空）。
 fn layer_items(
     layer: &BoardLayer,
     meter: &mut WorkMeter,
+    reuse: &mut ExpandedLayers,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Item>, Vec<DiagId>> {
     match &layer.content {
@@ -500,7 +518,7 @@ fn layer_items(
                     blocked_ids(&doc.geometry),
                 ));
             }
-            let Some(expanded) = expand_one(layer, meter) else {
+            let Some(expanded) = reuse_or_expand(layer, meter, reuse) else {
                 return Err(blocked_ids(&doc.geometry));
             };
             diagnostics.extend(expanded.diagnostics);
@@ -886,7 +904,9 @@ fn write_output(path: &Path, bytes: &[u8], force: bool) -> Result<(), WriteError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::JSON_SAFE_COORD_MAX;
     use crate::render::palette::Rgb;
+    use copperlens_model::diag::{CommonCode, GeomCode};
 
     const MM: i64 = 1_000_000;
 
@@ -980,5 +1000,86 @@ mod tests {
         assert_eq!(budget.len(), 1, "{diagnostics:?}");
         assert_eq!(budget[0].affected_outputs, ["board:board/markers"]);
         assert_eq!(entries[1].blocked_by, [budget[0].id.clone()]);
+    }
+
+    fn kicad_style() -> LoadedBoard {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/packages/kicad-style");
+        load_board(&[dir], &[]).expect("fixture loads")
+    }
+
+    fn render_request() -> RenderRequest {
+        RenderRequest {
+            inputs: Vec::new(),
+            overrides: Vec::new(),
+            out: "unused.png".into(),
+            format: RenderFormat::Png,
+            layer: Vec::new(),
+            side: Side::Top,
+            dpi: 254,
+            bbox: None,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn prepare_charges_the_given_meter() {
+        let req = render_request();
+
+        let mut starved = WorkMeter::new(1);
+        let prepared = prepare(
+            &req,
+            kicad_style(),
+            &mut starved,
+            &mut ExpandedLayers::new(),
+        )
+        .expect("prepare runs");
+        let skipped_gerber = prepared.entries.iter().any(|e| {
+            e.skipped
+                && std::path::Path::new(&e.path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gbr"))
+        });
+        assert!(skipped_gerber, "no Gerber layer skipped");
+        assert!(
+            prepared
+                .diagnostics
+                .iter()
+                .any(|d| d.code == GeomCode::PackageBudgetExceeded.into()),
+            "{:?}",
+            prepared.diagnostics
+        );
+
+        let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
+        let prepared = prepare(&req, kicad_style(), &mut meter, &mut ExpandedLayers::new())
+            .expect("prepare runs");
+        assert!(prepared.entries.iter().all(|e| !e.skipped));
+        assert!(meter.used() > 0);
+    }
+
+    #[test]
+    fn reused_items_pass_json_range_guard() {
+        let circle = |x: i64| Item {
+            shape: Shape::Circle {
+                center: Point { x: Nm(x), y: Nm(0) },
+                diameter: Nm(2 * MM),
+            },
+            ..covering_circle(0)
+        };
+
+        let beyond = crate::load::reused(
+            "x.gbr",
+            ResultValue::Known(vec![circle(JSON_SAFE_COORD_MAX)]),
+        );
+        assert!(matches!(beyond.items, ResultValue::Blocked(_)));
+        assert_eq!(beyond.diagnostics.len(), 1, "{:?}", beyond.diagnostics);
+        assert_eq!(
+            beyond.diagnostics[0].code,
+            CommonCode::JsonIntegerOutOfRange.into()
+        );
+
+        let within = crate::load::reused("x.gbr", ResultValue::Known(vec![circle(0)]));
+        assert!(matches!(within.items, ResultValue::Known(_)));
+        assert!(within.diagnostics.is_empty());
     }
 }

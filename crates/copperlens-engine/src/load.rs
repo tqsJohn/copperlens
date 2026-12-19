@@ -239,6 +239,41 @@ pub fn expand_one(layer: &BoardLayer, meter: &mut WorkMeter) -> Option<Expanded>
     Some(expanded)
 }
 
+/// 一条命令内其他阶段已展开、已计费的图元（键为 layer path），供后续阶段复用而不重复展开。
+pub type ExpandedLayers = BTreeMap<String, ResultValue<Vec<Item>>>;
+
+/// 复用已展开的图元：Known 时补做 [`json_range_guard`]（与 [`expand_one`] 相同），越界时 items 为
+/// Blocked 并带一条 json_integer_out_of_range；Blocked 原样返回、diagnostics 为空（原展开诊断已由
+/// 产生它的阶段输出）。
+pub(crate) fn reused(path: &str, items: ResultValue<Vec<Item>>) -> Expanded {
+    let mut diagnostics = Vec::new();
+    let items = match items {
+        ResultValue::Known(items) => match json_range_guard(path, &items) {
+            Some(diag) => ResultValue::Blocked(push_blocking(&mut diagnostics, diag)),
+            None => ResultValue::Known(items),
+        },
+        blocked @ ResultValue::Blocked(_) => blocked,
+    };
+    Expanded { items, diagnostics }
+}
+
+/// reuse 中有该层时取出复用（[`reused`]，不再计费），否则 [`expand_one`]。非 Gerber 层与 geometry
+/// 为 Blocked 的层为 None。
+pub(crate) fn reuse_or_expand(
+    layer: &BoardLayer,
+    meter: &mut WorkMeter,
+    reuse: &mut ExpandedLayers,
+) -> Option<Expanded> {
+    let LayerContent::Gerber(doc) = &layer.content else {
+        return None;
+    };
+    doc.geometry.known()?;
+    match reuse.remove(&layer.path) {
+        Some(items) => Some(reused(&layer.path, items)),
+        None => expand_one(layer, meter),
+    }
+}
+
 /// 把 diag 并入同一生产者的诊断，sort_diagnostics + assign_ids（本地分配 = 全局重算，见
 /// `diag::assign_ids`），返回它分到的 id（Blocked 的 id 列表）。
 pub(crate) fn push_blocking(diags: &mut Vec<Diagnostic>, diag: Diagnostic) -> Vec<DiagId> {

@@ -2,7 +2,8 @@
 //!
 //! - 流程：解析 profile → 加载 → [`audit::evaluate`]（与 audit 命令相同）→ audit 诊断并入加载诊断
 //!   （在 render prepare 之前并入，使 render 内预分配的诊断 id 与最终 assign_ids 一致）→ render
-//!   [`prepare`] → [`compose`]，标记作为叠加层画在最上层（见 render 的 overlay 模块）；
+//!   [`prepare`]（复用 audit 的展开结果与同一个包级 meter）→ [`compose`]，标记作为叠加层画在最上层
+//!   （见 render 的 overlay 模块）；
 //! - 底图固定为 render 缺省的 side 叠层（params.layer 只过滤 audit）；每个列出的 finding 都画标记：
 //!   fail 红 (229, 53, 44)、uncertain 橙 (241, 145, 86)，不画文字；
 //! - data = audit 的 data 字段（平铺）+ image（render 的 data 字段 + 渲染展平容差
@@ -82,8 +83,10 @@ pub fn run_with_limits(
 ) -> Result<CommandOutput, CommandError> {
     let profile = profile::resolve(&req.params)?;
     let mut loaded = load_board(&req.params.inputs, &req.params.overrides)?;
-    let eval = audit::evaluate(&loaded, &req.params, &profile, limits)?;
-    loaded.diagnostics.extend(eval.diagnostics);
+    let mut eval = audit::evaluate(&loaded, &req.params, &profile, limits)?;
+    loaded
+        .diagnostics
+        .extend(std::mem::take(&mut eval.diagnostics));
 
     let marked: Vec<(&str, CheckVerdict, Marker)> = eval
         .data
@@ -124,7 +127,7 @@ pub fn run_with_limits(
         bbox,
     } = compose(
         &view,
-        prepare(&view, loaded)?,
+        prepare(&view, loaded, &mut eval.expand_meter, &mut eval.expanded)?,
         &marker_overlays(&markers, req.dpi),
     )?;
 
