@@ -48,3 +48,61 @@ check() {
 check pkg6 6 zig 28000 3000
 check pkgp 6 pour 18 5
 check pkg8 8 zig 28000 3000
+
+# audit 包守护（TASK-008，R8）：n_cu × zig 28000 3000 k 铜层 + 两面各 1 个阻焊层（maskpads 60 60 2540）与
+# 丝印层（legendtext 100 120）。只断言正确性性质：两次 stdout 逐字节相同、ok、无 internal 诊断、每个
+# verdict == "blocked" 的检查项都有诊断在 affected_outputs 中登记其输出 id；预算是否耗尽
+# （measure_work_budget_exceeded / geom_package_budget_exceeded）只打印。timeout 与 prlimit 是防挂死护栏：
+# 退出码 124 打印 TIMEOUT 行（AUDIT_TIMEOUT_LOG 非空时追加到该文件）并跳过该项，不计 FAIL（MVP 时长不卡）。
+blocked_registered='[.diagnostics[].affected_outputs[]] as $reg
+  | [.data.checks[] | select(.verdict == "blocked")
+     | (if .scope == "board" then "board:board/audit/\(.check)" else "\(.scope)/audit/\(.check)" end) as $id
+     | any($reg[]; . == $id)] | all'
+no_internal='[.diagnostics[] | select(.code == "internal")] | length == 0'
+aux() { bash scripts/perf/gen-audit-aux.sh "$@"; }
+
+# audit_check <name> <n_cu>
+audit_check() {
+  local name=$1 n=$2
+  local d="$dir/$name-audit" k side run
+  mkdir -p "$d"
+  for ((k = 1; k <= n; k++)); do
+    gen zig 28000 3000 "$k" > "$d/L$k.gbr"
+  done
+  for side in top bottom; do
+    aux maskpads 60 60 2540 "$side" > "$d/mask_$side.gbr"
+    aux legendtext 100 120 "$side" > "$d/legend_$side.gbr"
+  done
+  for run in 1 2; do
+    local out="$dir/$name-audit$run.json" rc=0
+    timeout 600 prlimit --as=8000000000 "$bin" audit "$d" --profile jlcpcb --json > "$out" || rc=$?
+    if [ "$rc" -eq 124 ]; then
+      local line="AUDIT-PKG $name TIMEOUT (anti-hang guard; MVP: register issue)"
+      echo "$line"
+      echo "::warning::$line"
+      if [ -n "${AUDIT_TIMEOUT_LOG:-}" ]; then echo "$line" >> "$AUDIT_TIMEOUT_LOG"; fi
+      return 0
+    fi
+    if [ "$rc" -ne 0 ]; then
+      echo "AUDIT-PKG $name FAIL"
+      echo "::error::audit package $name: run $run exited $rc"
+      exit 1
+    fi
+  done
+  local a="$dir/$name-audit1.json" b="$dir/$name-audit2.json"
+  if cmp -s "$a" "$b" && jq -e '.ok == true' "$a" > /dev/null && jq -e "$no_internal" "$a" > /dev/null \
+    && jq -e "$blocked_registered" "$a" > /dev/null; then
+    jq -r --arg name "$name" '"AUDIT-PKG \($name) budget: " + ([.diagnostics[] | select(.code == "measure_work_budget_exceeded" or .code == "geom_package_budget_exceeded")]
+      | "\(length) diagnostics" + (map("\n  \(.code): \(.message)") | join("")))' "$a"
+    echo "AUDIT-PKG $name layers=$((n + 4)) checks=$(jq '.data.checks | length' "$a") blocked=$(jq '[.data.checks[] | select(.verdict == "blocked")] | length' "$a") PASS"
+  else
+    echo "AUDIT-PKG $name FAIL"
+    echo "::error::audit package $name: output not deterministic, not ok, internal diagnostic or blocked check without diagnostic"
+    cmp "$a" "$b" || true
+    jq -c '{ok, internal: [.diagnostics[]? | select(.code == "internal") | .message], blocked: [.data.checks[]? | select(.verdict == "blocked") | {check, scope}]}' "$a"
+    exit 1
+  fi
+}
+
+audit_check apkg6 6
+audit_check apkg8 8

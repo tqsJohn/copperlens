@@ -80,3 +80,42 @@ check hstripes60000 copper_area,min_spacing 5000 300000 30 2000000000 "$both_nul
 check stripes60000 copper_area "$s_ms" "$s_rss" "$s_tmo" "$s_as" "$area_null" "$dir/s60k.gbr" -- --only copper_area
 check stripes60000-spacing min_spacing $((CI_SLOWDOWN * 10000)) 2500000 60 4000000000 "$spacing_ok" "$dir/s60k.gbr" -- --only min_spacing
 check stripes60000x3 copper_area "$m_ms" "$m_rss" "$m_tmo" "$m_as" "$layers_null" "$dir/m1.gbr" "$dir/m2.gbr" "$dir/m3.gbr" -- --only copper_area
+
+# audit 对抗守护（TASK-008，R8）：对抗输入作为阻焊层与高密度铜层同包审查。只断言正确性性质：ok、无 internal
+# 诊断、每个 verdict == "blocked" 的检查项都有诊断在 affected_outputs 中登记其输出 id；不记录 / 不断言墙钟与
+# RSS。timeout 与 prlimit 是防挂死护栏：退出码 124 打印 TIMEOUT 行（AUDIT_TIMEOUT_LOG 非空时追加到该文件）
+# 并跳过该项，不计 FAIL（MVP 时长不卡）。
+audit_ok='.ok == true and ([.diagnostics[] | select(.code == "internal")] | length == 0)
+  and ([.diagnostics[].affected_outputs[]] as $reg
+    | [.data.checks[] | select(.verdict == "blocked")
+       | (if .scope == "board" then "board:board/audit/\(.check)" else "\(.scope)/audit/\(.check)" end) as $id
+       | any($reg[]; . == $id)] | all)'
+
+# audit_adv <name> <files…> -- <args…>
+audit_adv() {
+  local name=$1
+  shift
+  local files=() args=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do files+=("$1"); shift; done
+  [[ $# -gt 0 ]] && shift
+  args=("$@")
+  local out="$dir/$name.audit.json" rc=0
+  timeout 120 prlimit --as=4000000000 "$bin" audit "${files[@]}" "${args[@]}" --json > "$out" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    local line="AUDIT-ADV $name TIMEOUT (anti-hang guard; MVP: register issue)"
+    echo "$line"
+    echo "::warning::$line"
+    if [ -n "${AUDIT_TIMEOUT_LOG:-}" ]; then echo "$line" >> "$AUDIT_TIMEOUT_LOG"; fi
+    return 0
+  fi
+  if [ "$rc" -eq 0 ] && jq -e "$audit_ok" "$out" > /dev/null; then
+    echo "AUDIT-ADV $name blocked=$(jq -c '[.data.checks[] | select(.verdict == "blocked") | .check]' "$out") budget=$(jq '[.diagnostics[] | select(.code == "measure_work_budget_exceeded" or .code == "geom_package_budget_exceeded")] | length' "$out") PASS"
+  else
+    echo "AUDIT-ADV $name FAIL"
+    echo "::error::audit adversarial $name failed (exit $rc): not ok, internal diagnostic or blocked check without diagnostic"
+    exit 1
+  fi
+}
+
+audit_adv c3600-as-mask "$dir/c3600.gbr" "$dir/s60k.gbr" -- --layer-role c3600.gbr=Soldermask:Top \
+  --profile jlcpcb --checks mask_bridge --checks copper_spacing
