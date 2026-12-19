@@ -8,7 +8,7 @@
 //! 无法确定的字段为 null，原因、候选与消歧参数在诊断中；回显的文件文本经 PII 脱敏。
 //! flatten_tolerance_nm 为 null（inspect 不离散）。
 
-mod data;
+pub(crate) mod data;
 mod outline;
 pub(crate) mod pii;
 

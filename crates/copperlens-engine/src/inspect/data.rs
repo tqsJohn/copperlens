@@ -245,7 +245,7 @@ pub(super) fn inspect_data(
 }
 
 /// 铜层角色已知的层数；任一层 role 为 Blocked 或叠层顺序为 Blocked 时为 Blocked。
-fn copper_layer_count(board: &BoardModel) -> ResultValue<usize> {
+pub(crate) fn copper_layer_count(board: &BoardModel) -> ResultValue<usize> {
     let mut blocked: Vec<DiagId> = Vec::new();
     let mut any_blocked = false;
     for layer in &board.layers {

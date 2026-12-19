@@ -48,6 +48,11 @@ pub struct JobFacts {
     pub layer_number: Option<u32>,
     pub board_thickness: Option<Nm>,
     pub finish: Option<String>,
+    /// MaterialStackup 中 Type 为 Copper（大小写不敏感）各层的 Thickness，按出现顺序；
+    /// 未声明 MaterialStackup，或任一铜层缺 Thickness 时为空（不能断言“全部铜层”的厚度）。
+    pub copper_thicknesses: Vec<Nm>,
+    /// MaterialStackup 中 Type 为 SolderMask（大小写不敏感）各层声明的 Color，按出现顺序，经 PII 脱敏。
+    pub soldermask_colors: Vec<String>,
 }
 
 /// 一个制造文件包的 L2 模型。

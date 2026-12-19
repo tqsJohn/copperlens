@@ -508,6 +508,22 @@ fn job_facts(path: &str, doc: &GbrJobDoc) -> (JobFacts, bool) {
             None => text,
         })
     };
+    let stackup = doc.material_stackup.as_deref().unwrap_or_default();
+    let of_type = |name: &'static str| {
+        stackup.iter().filter(move |l| {
+            l.layer_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(name))
+        })
+    };
+    // 任一铜层缺 Thickness 时整体为空：只有全部铜层都声明了厚度才能用于选择器
+    let copper_thicknesses = of_type("copper")
+        .map(|l| l.thickness)
+        .collect::<Option<Vec<Nm>>>()
+        .unwrap_or_default();
+    let soldermask_colors = of_type("soldermask")
+        .filter_map(|l| clean(l.color.clone()))
+        .collect();
     let facts = JobFacts {
         path: path.to_owned(),
         generation_software: clean(software),
@@ -516,6 +532,8 @@ fn job_facts(path: &str, doc: &GbrJobDoc) -> (JobFacts, bool) {
         layer_number: doc.layer_number,
         board_thickness: doc.board_thickness,
         finish: clean(doc.finish.clone()),
+        copper_thicknesses,
+        soldermask_colors,
     };
     (facts, redacted)
 }
