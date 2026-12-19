@@ -40,6 +40,18 @@ fn two_openings(gap: i64) -> String {
     )
 }
 
+/// 两个 C1.6 圆形开窗 flash，边距 gap（nm）。单独出现时走图元对路径（route = "pairs"），
+/// 圆-圆距离解析精确（analytic / proven）。
+fn two_round_openings(gap: i64) -> String {
+    format!(
+        "%ADD10C,1.6*%\nD10*\nX0Y0D03*\nX{}Y0D03*\n",
+        1_600_000 + gap
+    )
+}
+
+/// 远处的 Clear 矩形 region（不碰任何开窗）：只为让该层走布尔路径（route = "boolean"）。
+const FAR_CLEAR: &str = "%LPC*%\nG36*\nX10000000Y10000000D02*\nX10100000Y10000000D01*\nX10100000Y10100000D01*\nX10000000Y10100000D01*\nX10000000Y10000000D01*\nG37*\n";
+
 /// mask_bridge 的单规则 profile（min_inclusive、error）。
 fn profile(dir: &Path) -> PathBuf {
     write(
@@ -196,4 +208,84 @@ fn audit_mask_bridge_is_deterministic() {
     let profile = profile(dir.path());
     let first = audit_text(&inputs, &profile);
     assert_eq!(first, audit_text(&inputs, &profile));
+}
+
+/// 唯一 finding 的 measured（lower, upper, method, bound_kind）与 basis.route。
+fn measured(f: &Value) -> (i64, i64, &str, &str, &str) {
+    let m = &f["measured"];
+    (
+        m["lower"].as_i64().unwrap(),
+        m["upper"].as_i64().expect("bounded"),
+        m["method"].as_str().unwrap(),
+        m["bound_kind"].as_str().unwrap(),
+        f["basis"]["route"].as_str().unwrap(),
+    )
+}
+
+#[test]
+fn bridge_round_openings_at_threshold_is_proven_pass() {
+    // 图元对路径下圆-圆间隙解析精确：gap = t 区间退化为 [t, t]（proven），min_inclusive 判 pass
+    let t = 100_000;
+    let out = audit_file("mask.gbr", &mask(NEGATIVE, &two_round_openings(t)));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+    assert!(findings(&out).is_empty(), "{out}");
+
+    // 同几何 gap = t − 1：同一路径给出精确的 [t − 1, t − 1] 并判 fail，证明 gap = t 的 pass 来自精确区间
+    let out = audit_file("mask.gbr", &mask(NEGATIVE, &two_round_openings(t - 1)));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 1, "uncertain": 0}));
+    let f = findings(&out);
+    assert_eq!(f.len(), 1, "{out}");
+    assert_eq!(f[0]["verdict"], "fail", "{}", f[0]);
+    assert_eq!(
+        measured(&f[0]),
+        (t - 1, t - 1, "analytic", "proven", "pairs"),
+        "{}",
+        f[0]
+    );
+}
+
+#[test]
+fn bridge_at_threshold_straddles() {
+    // 同样的两个圆形开窗（间隙恰为阈值 0.10 mm），远处加一个 Clear region 迫使走布尔路径：
+    // 区间带 slack 跨阈值，只能 uncertain
+    let t = 100_000;
+    let body = format!("{}{FAR_CLEAR}", two_round_openings(t));
+    let out = audit_file("mask.gbr", &mask(NEGATIVE, &body));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+    let f = findings(&out);
+    assert_eq!(f.len(), 1, "{out}");
+    assert_eq!(f[0]["verdict"], "uncertain", "{}", f[0]);
+    assert!(
+        f[0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("interval_straddles_threshold")),
+        "{}",
+        f[0]
+    );
+    let (lower, upper, method, bound_kind, route) = measured(&f[0]);
+    assert_eq!(
+        (method, bound_kind, route),
+        ("boolean_e6", "empirical", "boolean"),
+        "{}",
+        f[0]
+    );
+    assert!(lower < t && t <= upper, "{}", f[0]);
+}
+
+#[test]
+fn bridge_beyond_widen_passes() {
+    // 与 bridge_at_threshold_straddles 同为布尔路径，间隙 t + 5 µm 远超 2·widen：回到确定 pass
+    let body = format!("{}{FAR_CLEAR}", two_round_openings(105_000));
+    let out = audit_file("mask.gbr", &mask(NEGATIVE, &body));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+    assert!(findings(&out).is_empty(), "{out}");
 }

@@ -205,6 +205,38 @@ fn silk_far_passes() {
 }
 
 #[test]
+fn silk_at_threshold_straddles() {
+    // C0.15 圆头左端最左点 x = 0.8 mm + gap，开窗右边 x = 0.8 mm：间隙恰为阈值 0.15 mm
+    let t = 150_000;
+    let out = audit_silk(&stroke(875_000 + t, 0, 2_000_000, 0), top_mask());
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+    let f = findings(&out);
+    assert_eq!(f.len(), 1, "{out}");
+    assert_eq!(f[0]["verdict"], "uncertain", "{}", f[0]);
+    assert!(
+        f[0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("interval_straddles_threshold")),
+        "{}",
+        f[0]
+    );
+    let (lower, upper) = bounds(&f[0]["measured"]);
+    assert!(lower < t && t <= upper, "{}", f[0]);
+}
+
+#[test]
+fn silk_beyond_widen_passes() {
+    let out = audit_silk(&stroke(875_000 + 155_000, 0, 2_000_000, 0), top_mask());
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
 fn no_mask_on_side_is_not_applicable() {
     let out = audit_silk(&stroke(0, 0, 2_000_000, 0), mask("Bot", "Negative", "1.6"));
     let e = entry(&out);

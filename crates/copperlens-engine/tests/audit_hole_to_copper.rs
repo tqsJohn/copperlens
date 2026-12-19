@@ -178,6 +178,51 @@ fn via_near_trace_fails() {
 }
 
 #[test]
+fn hole_at_threshold_straddles() {
+    // 走线边到孔壁恰为 via 阈值 0.2 mm：区间跨阈值，只能 uncertain
+    let t = 200_000;
+    let out = audit_board(
+        &via_near_trace(t),
+        &excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n"),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 0, "uncertain": 1}),
+        "{out}"
+    );
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    let reasons = f["reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|r| r == "interval_straddles_threshold"),
+        "{f}"
+    );
+    let (lower, upper) = bounds(&f["measured"]);
+    let upper = upper.expect("bounded");
+    assert!(lower < t && t <= upper, "{f}");
+}
+
+#[test]
+fn hole_beyond_widen_passes() {
+    let out = audit_board(
+        &via_near_trace(205_000),
+        &excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n"),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 1, "fail": 0, "uncertain": 0}),
+        "{out}"
+    );
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
 fn own_pad_is_excluded() {
     let out = audit_board(
         "%ADD10C,1.0*%\nD10*\nX0Y0D03*\n",
