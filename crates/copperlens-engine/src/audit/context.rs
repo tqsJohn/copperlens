@@ -15,7 +15,7 @@
 use serde::Serialize;
 
 use copperlens_model::board::{BoardModel, JobFacts};
-use copperlens_model::diag::{AuditCode, Diagnostic};
+use copperlens_model::diag::{AuditCode, Diagnostic, DIAG_OUTPUTS_LISTED_MAX};
 use copperlens_model::layer::LayerRole;
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::Span;
@@ -245,7 +245,17 @@ fn job_copper_weight(job: &JobFacts) -> Option<JobDeclaration<CopperWeight>> {
             distinct.push(text);
         }
     }
-    Some(Err(format!("copper thicknesses {}", distinct.join(", "))))
+    let n = distinct.len();
+    let mut text = distinct
+        .iter()
+        .take(DIAG_OUTPUTS_LISTED_MAX)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if n > DIAG_OUTPUTS_LISTED_MAX {
+        text.push_str(&format!(" and {} more", n - DIAG_OUTPUTS_LISTED_MAX));
+    }
+    Some(Err(format!("copper thicknesses {text}")))
 }
 
 /// 阻焊颜色去重（大小写不敏感）后恰 1 个且等于 7 个颜色名之一 → 该颜色；未声明 → None。
@@ -264,8 +274,17 @@ fn job_mask_color(job: &JobFacts) -> Option<JobDeclaration<MaskColor>> {
         _ => None,
     };
     Some(recognized.ok_or_else(|| {
-        let quoted: Vec<String> = distinct.iter().map(|c| format!("{c:?}")).collect();
-        format!("solder mask colors {}", quoted.join(", "))
+        let n = distinct.len();
+        let mut text = distinct
+            .iter()
+            .take(DIAG_OUTPUTS_LISTED_MAX)
+            .map(|c| format!("{c:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if n > DIAG_OUTPUTS_LISTED_MAX {
+            text.push_str(&format!(" and {} more", n - DIAG_OUTPUTS_LISTED_MAX));
+        }
+        format!("solder mask colors {text}")
     }))
 }
 
@@ -408,6 +427,35 @@ mod tests {
         let (ctx, diags) = run(None, &params(None, None));
         assert_eq!(ctx.mask_color, SelectorValue::unknown());
         assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn selector_lists_are_capped() {
+        // 105 个互不相同的铜厚 / 颜色：只列前 100 个，其余以 and 5 more 概括
+        let copper: Vec<i64> = (1..=105).map(|i| i * 1000).collect();
+        let Some(Err(msg)) = job_copper_weight(&job(&copper, &[])) else {
+            panic!("copper thicknesses must be unrecognized");
+        };
+        assert!(msg.ends_with(" and 5 more"), "{msg}");
+        assert!(msg.contains("100 um"), "{msg}");
+        assert!(!msg.contains("101 um"), "{msg}");
+        let colors: Vec<String> = (1..=105).map(|i| format!("c{i}")).collect();
+        let colors: Vec<&str> = colors.iter().map(String::as_str).collect();
+        let Some(Err(msg)) = job_mask_color(&job(&[], &colors)) else {
+            panic!("solder mask colors must be unrecognized");
+        };
+        assert!(msg.ends_with(" and 5 more"), "{msg}");
+        assert!(msg.contains("\"c100\""), "{msg}");
+        assert!(!msg.contains("\"c101\""), "{msg}");
+        // 恰到上限（100 个）：全部列出，不含 more
+        let Some(Err(msg)) = job_copper_weight(&job(&copper[..100], &[])) else {
+            panic!("copper thicknesses must be unrecognized");
+        };
+        assert!(msg.contains("100 um") && !msg.contains("more"), "{msg}");
+        let Some(Err(msg)) = job_mask_color(&job(&[], &colors[..100])) else {
+            panic!("solder mask colors must be unrecognized");
+        };
+        assert!(msg.contains("\"c100\"") && !msg.contains("more"), "{msg}");
     }
 
     #[test]

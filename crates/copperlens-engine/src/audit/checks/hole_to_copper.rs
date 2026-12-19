@@ -4,7 +4,8 @@
 //!
 //! - 孔取自全部 Excellon 文件（hits 与 slots）。任一文件的格式 / 孔位 / 槽孔 Blocked，或被使用的
 //!   tool 不在表中 / 直径 Blocked 时，每个这样的文件一条 audit_hole_tool_diameter_blocked，全部铜层
-//!   scope 为 blocked（不跳过未知孔）；
+//!   scope 为 blocked（不跳过未知孔）；消息中的上游诊断 id 与缺失 tool 列表按 DIAG_OUTPUTS_LISTED_MAX
+//!   封顶；
 //! - 孔类别只来自 Excellon `TA.AperFunction` 的功能字段与镀铜属性（[`class_set`]），不按孔径推测；
 //!   类别部分已知时对候选类别逐一取阈值并合并（ambiguity 加 `hole_class_undeclared`），交 judge 做集合
 //!   比较，不取最严；
@@ -38,7 +39,7 @@ use copperlens_geom::spacing::{
     outward_deviation, ovf, point_box, scale, scaled, search_limit, shape_polys, Core, Deviations,
     Overflow, Poly, PossibleScan, Prim, P, UNBOUNDED2,
 };
-use copperlens_model::diag::{AuditCode, DiagId, Diagnostic, ResolveArg};
+use copperlens_model::diag::{AuditCode, DiagId, Diagnostic, ResolveArg, DIAG_OUTPUTS_LISTED_MAX};
 use copperlens_model::drill::{DrillDoc, DrillFunction, Plating, SlotPath};
 use copperlens_model::graphics::{BBox, Polarity, Segment, SrcPos};
 use copperlens_model::interval::BoundKind;
@@ -63,7 +64,7 @@ use crate::audit::threshold_spacing::{
 };
 use crate::measure::area::file_start;
 use crate::measure::config::{D_EMP_NM, SPACING_PAIR_EVAL_MAX};
-use crate::measure::{id_list, Candidate, MinTracker};
+use crate::measure::{Candidate, MinTracker};
 
 const CHECK: AuditCheck = AuditCheck::HoleToCopper;
 
@@ -307,10 +308,15 @@ fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<D
     let ids: Vec<DiagId> = ids.into_iter().collect();
     let mut reasons = Vec::new();
     if !ids.is_empty() {
-        reasons.push(format!("see {}", id_list(&ids)));
+        let names: Vec<String> = ids.iter().map(|id| id.0.clone()).collect();
+        reasons.push(format!("see {}", capped_list(&names)));
     }
-    for t in &missing {
-        reasons.push(format!("tool T{t} is not in the tool table"));
+    if !missing.is_empty() {
+        let tools: Vec<String> = missing.iter().map(|t| format!("T{t}")).collect();
+        reasons.push(format!(
+            "tool(s) {} not in the tool table",
+            capped_list(&tools)
+        ));
     }
     let span = first.map_or_else(|| file_start(path), |pos| pos.to_span(path));
     let mut d = Diagnostic::new(
@@ -329,6 +335,23 @@ fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<D
         }
     }
     Some(d)
+}
+
+/// 前 DIAG_OUTPUTS_LISTED_MAX 项以 ", " 连接，超出时追加 " and N more"。
+fn capped_list(items: &[String]) -> String {
+    let mut text = items
+        .iter()
+        .take(DIAG_OUTPUTS_LISTED_MAX)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > DIAG_OUTPUTS_LISTED_MAX {
+        text.push_str(&format!(
+            " and {} more",
+            items.len() - DIAG_OUTPUTS_LISTED_MAX
+        ));
+    }
+    text
 }
 
 fn blocked_ids<T>(value: &ResultValue<T>) -> Option<&Vec<DiagId>> {
@@ -1137,6 +1160,75 @@ mod tests {
         let copper = P { x: 700_000, y: 0 };
         assert_eq!(own(copper, true, 0, 0, 0), Ownership::Contains);
         assert_eq!(own(copper, false, 0, 0, 0), Ownership::Contains);
+    }
+
+    #[test]
+    fn capped_list_caps_at_listed_max() {
+        let items: Vec<String> = (1..=DIAG_OUTPUTS_LISTED_MAX + 1)
+            .map(|i| format!("i{i}"))
+            .collect();
+        // 恰到上限：全部列出，不含 more
+        let full = capped_list(&items[..DIAG_OUTPUTS_LISTED_MAX]);
+        assert!(!full.contains("more"), "{full}");
+        assert_eq!(full.split(", ").count(), DIAG_OUTPUTS_LISTED_MAX);
+        // 超出 1 项：只列前 DIAG_OUTPUTS_LISTED_MAX 项，以 and 1 more 结尾
+        let capped = capped_list(&items);
+        assert_eq!(capped, format!("{full} and 1 more"));
+        assert!(capped.ends_with(" and 1 more"), "{capped}");
+        assert!(!capped.contains(&format!("i{}", DIAG_OUTPUTS_LISTED_MAX + 1)));
+        assert_eq!(capped_list(&[]), "");
+    }
+
+    #[test]
+    fn tool_blocked_lists_are_capped() {
+        // 105 把刀各一孔：缺失 tool 列表与上游 id 列表都只列前 DIAG_OUTPUTS_LISTED_MAX 个
+        let copper = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n\
+                      %ADD10C,0.5*%\nD10*\nX0Y0D03*\nM02*\n";
+        let mut drill = String::from("M48\nMETRIC\n");
+        for n in 1..=105 {
+            drill.push_str(&format!("T{n}C0.300\n"));
+        }
+        drill.push_str("%\n");
+        for n in 1..=105 {
+            drill.push_str(&format!("T{n}\nX{n}.0Y0.0\n"));
+        }
+        drill.push_str("M30\n");
+        let files = [("l1.gbr", copper), ("holes.drl", drill.as_str())];
+        let ((missing, upstream), _) = with_ctx(&files, |ctx| {
+            let (path, doc) = ctx.pkg.drills[0];
+            // (a) 缺失 tool 列表
+            let mut doc_missing = doc.clone();
+            doc_missing.tools.clear();
+            let missing = file_blocked(path, &doc_missing, &[]).unwrap().message;
+            // (b) 上游 id 列表
+            let mut doc_blocked = doc.clone();
+            for (n, tool) in doc_blocked.tools.iter_mut() {
+                tool.diameter = ResultValue::Blocked(vec![DiagId(format!("u@x.drl:{n:03}"))]);
+            }
+            let upstream = file_blocked(path, &doc_blocked, &[]).unwrap().message;
+            (missing, upstream)
+        });
+        let t_words = missing
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| {
+                w.strip_prefix('T').is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .count();
+        assert!(t_words <= DIAG_OUTPUTS_LISTED_MAX, "{t_words}: {missing}");
+        assert!(
+            missing.contains(" and 5 more not in the tool table"),
+            "{missing}"
+        );
+        assert!(missing.contains("T100"), "{missing}");
+        assert!(!missing.contains("T101"), "{missing}");
+        assert_eq!(
+            upstream.matches("u@x.drl:").count(),
+            DIAG_OUTPUTS_LISTED_MAX,
+            "{upstream}"
+        );
+        assert!(upstream.contains(" and 5 more"), "{upstream}");
     }
 
     #[test]
