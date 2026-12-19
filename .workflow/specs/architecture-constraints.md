@@ -259,3 +259,235 @@ measure 包级 tick 上限按参与测量的铜层数缩放：P(n) = max(MEASURE
 放宽 measure 预算常量或修改成本模型时，现有对抗守护（scripts/ci/measure-adversarial.sh 各项与 measure_budget.rs 的对抗阻断测试）必须按原判据继续阻断；出现冲突时停在 checkpoint 交用户裁定，不得改守护判据来凑。
 
 </spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-0108db19a9710d95" title="acid_trap 的 ArcStroke 侧边必须登记为圆环特征（包围盒粗筛 + 圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉] 整数精确判定），不得把侧边小半径作用到整个圆弧包围盒。" sourceRef="session:20261216-audit-annotate:KDC-0108db19a9710d95">
+
+### acid_trap 的 ArcStroke 侧边必须登记为圆环特征（包围盒粗筛 + 圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉] 整数精确判定），不得把侧边小半径作用到整个圆弧包围盒。
+
+acid_trap 的 ArcStroke 侧边必须登记为圆环特征（包围盒粗筛 + 圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉] 整数精确判定），不得把侧边小半径作用到整个圆弧包围盒。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-038f540f65d4c41a" title="修改 audit 检查级输出结构（CheckEntry 字段增删）会同时改变 annotate golden（annotate 输出内嵌 audit data.checks）；在 annotate golden 零 diff 约束下只能改字" sourceRef="session:20261216-audit-annotate:KDC-038f540f65d4c41a">
+
+### 修改 audit 检查级输出结构（CheckEntry 字段增删）会同时改变 annotate golden（annotate 输出内嵌 audit data.checks）；在 annotate golden 零 diff 约束下只能改字
+
+修改 audit 检查级输出结构（CheckEntry 字段增删）会同时改变 annotate golden（annotate 输出内嵌 audit data.checks）；在 annotate golden 零 diff 约束下只能改字段取值语义，不能增删字段。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-06873823b195541c" title="audit 的距离 / 角度下限类检查，profile comparator 只接受 min_inclusive / min_exclusive；acid_trap 阈值 min_inclusive 时不超过 180deg、min_excl" sourceRef="session:20261216-audit-annotate:KDC-06873823b195541c">
+
+### audit 的距离 / 角度下限类检查，profile comparator 只接受 min_inclusive / min_exclusive；acid_trap 阈值 min_inclusive 时不超过 180deg、min_excl
+
+audit 的距离 / 角度下限类检查，profile comparator 只接受 min_inclusive / min_exclusive；acid_trap 阈值 min_inclusive 时不超过 180deg、min_exclusive 时小于 180deg；其他取值报 invalid_args 并附 JSON 指针。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-0a7bd3069c82709a" title="修复任务的 golden 只允许 bless 该任务 golden_whitelist 内的 case（COPPERLENS_BLESS=1 加 COPPERLENS_GOLDEN_FILTER=&lt;case 前缀&gt;），bless 后用 gi" sourceRef="session:20261216-audit-annotate:KDC-0a7bd3069c82709a">
+
+### 修复任务的 golden 只允许 bless 该任务 golden_whitelist 内的 case（COPPERLENS_BLESS=1 加 COPPERLENS_GOLDEN_FILTER=<case 前缀>），bless 后用 gi
+
+修复任务的 golden 只允许 bless 该任务 golden_whitelist 内的 case（COPPERLENS_BLESS=1 加 COPPERLENS_GOLDEN_FILTER=<case 前缀>），bless 后用 git diff --name-status 核对只新增 / 修改白名单文件。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-1b6322e5d989b1b8" title="audit 检查级 suppressed 只计 FINDINGS_PER_SCOPE_MAX 截断（推入的 fail / uncertain 草稿数 − listed）；半径外未逐个评估的实体只计入 counts，不变式 counts.fa" sourceRef="session:20261216-audit-annotate:KDC-1b6322e5d989b1b8">
+
+### audit 检查级 suppressed 只计 FINDINGS_PER_SCOPE_MAX 截断（推入的 fail / uncertain 草稿数 − listed）；半径外未逐个评估的实体只计入 counts，不变式 counts.fa
+
+audit 检查级 suppressed 只计 FINDINGS_PER_SCOPE_MAX 截断（推入的 fail / uncertain 草稿数 − listed）；半径外未逐个评估的实体只计入 counts，不变式 counts.fail + counts.uncertain = listed + suppressed + 半径外非 pass 实体数。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-217bef2c1b2552df" title="组合命令（annotate）全程只用一个包级 WorkMeter，下游阶段复用上游的展开结果，不重复展开、不重复输出展开诊断。" sourceRef="session:20261216-audit-annotate:KDC-217bef2c1b2552df">
+
+### 组合命令（annotate）全程只用一个包级 WorkMeter，下游阶段复用上游的展开结果，不重复展开、不重复输出展开诊断。
+
+组合命令（annotate）全程只用一个包级 WorkMeter，下游阶段复用上游的展开结果，不重复展开、不重复输出展开诊断。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261218-2a0483c9a3c91c2c" title="audit 的 fail / uncertain 发现不影响退出码，与 measure 一致，是否卡 CI 由调用方读取 data.checks 决定" sourceRef="session:20261216-audit-annotate:KDC-2a0483c9a3c91c2c">
+
+### audit 的 fail / uncertain 发现不影响退出码，与 measure 一致，是否卡 CI 由调用方读取 data.checks 决定
+
+audit 的 fail / uncertain 发现不影响退出码，与 measure 一致，是否卡 CI 由调用方读取 data.checks 决定
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261218-36cc75bb50957bed" title="孔到铜的孔径基准由 profile 的 pth_drill_allowance_nm [min, max] 转为距离区间宽度（NPTH 为 0，镀铜未知为 [0, max]）；via / PTH 只按 TA.AperFunction 区分，" sourceRef="session:20261216-audit-annotate:KDC-36cc75bb50957bed">
+
+### 孔到铜的孔径基准由 profile 的 pth_drill_allowance_nm [min, max] 转为距离区间宽度（NPTH 为 0，镀铜未知为 [0, max]）；via / PTH 只按 TA.AperFunction 区分，
+
+孔到铜的孔径基准由 profile 的 pth_drill_allowance_nm [min, max] 转为距离区间宽度（NPTH 为 0，镀铜未知为 [0, max]）；via / PTH 只按 TA.AperFunction 区分，不按孔径推测
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-3768b8e2f886dbf0" title="spacing 几何原语只在 copperlens_geom::spacing 保留一份；engine 只保留 min_spacing 编排，Deviations 的 group_slack 由调用方传 scale(D_EMP_NM)，ge" sourceRef="session:20261216-audit-annotate:KDC-3768b8e2f886dbf0">
+
+### spacing 几何原语只在 copperlens_geom::spacing 保留一份；engine 只保留 min_spacing 编排，Deviations 的 group_slack 由调用方传 scale(D_EMP_NM)，ge
+
+spacing 几何原语只在 copperlens_geom::spacing 保留一份；engine 只保留 min_spacing 编排，Deviations 的 group_slack 由调用方传 scale(D_EMP_NM)，geom 不引用 engine 常量。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-4fedf32ee37c9afb" title="measure / audit 的布尔线距路径不得把 compose_layer 的每个形状当作真实岛：放宽后间隙下界为 0 的形状对必须并入同一 possible 岛，该对 upper 取 UNBOUNDED，全部候选可能同岛时输出 Bl" sourceRef="session:20261216-audit-annotate:KDC-4fedf32ee37c9afb">
+
+### measure / audit 的布尔线距路径不得把 compose_layer 的每个形状当作真实岛：放宽后间隙下界为 0 的形状对必须并入同一 possible 岛，该对 upper 取 UNBOUNDED，全部候选可能同岛时输出 Bl
+
+measure / audit 的布尔线距路径不得把 compose_layer 的每个形状当作真实岛：放宽后间隙下界为 0 的形状对必须并入同一 possible 岛，该对 upper 取 UNBOUNDED，全部候选可能同岛时输出 Blocked（measure_spacing_contact_undecided）；存在外扩偏差（Clear 图元、含 Off 的 Dark Group、多轮廓圆弧 Dark Region）时整层下界取 0；两处扫描共用 evals 并以 SPACING_PAIR_EVAL_MAX 封顶。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-552c39872e91604f" title="audit 守护中 timeout（退出码 124）只打印 TIMEOUT 与 ::warning::，并写入 AUDIT_TIMEOUT_LOG 证据，不计 FAIL；其他非零退出码仍为 FAIL；既有 measure 守护判据不变" sourceRef="session:20261216-audit-annotate:KDC-552c39872e91604f">
+
+### audit 守护中 timeout（退出码 124）只打印 TIMEOUT 与 ::warning::，并写入 AUDIT_TIMEOUT_LOG 证据，不计 FAIL；其他非零退出码仍为 FAIL；既有 measure 守护判据不变
+
+audit 守护中 timeout（退出码 124）只打印 TIMEOUT 与 ::warning::，并写入 AUDIT_TIMEOUT_LOG 证据，不计 FAIL；其他非零退出码仍为 FAIL；既有 measure 守护判据不变
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261218-5ef23a9a39b2ef36" title="内置厂商 profile 只能包含附来源 URL、原文摘录与抓取日期的已核实阈值；未核实项不写入内置档位，对应检查输出 not_applicable(threshold_not_provided)" sourceRef="session:20261216-audit-annotate:KDC-5ef23a9a39b2ef36">
+
+### 内置厂商 profile 只能包含附来源 URL、原文摘录与抓取日期的已核实阈值；未核实项不写入内置档位，对应检查输出 not_applicable(threshold_not_provided)
+
+内置厂商 profile 只能包含附来源 URL、原文摘录与抓取日期的已核实阈值；未核实项不写入内置档位，对应检查输出 not_applicable(threshold_not_provided)
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-77663c005381f943" title="并行 worktree 执行时每个 worktree 设 CARGO_TARGET_DIR=&lt;worktree&gt;/target，判据中的二进制路径写作 ${CARGO_TARGET_DIR:-target}/{debug,release}/" sourceRef="session:20261216-audit-annotate:KDC-77663c005381f943">
+
+### 并行 worktree 执行时每个 worktree 设 CARGO_TARGET_DIR=<worktree>/target，判据中的二进制路径写作 ${CARGO_TARGET_DIR:-target}/{debug,release}/
+
+并行 worktree 执行时每个 worktree 设 CARGO_TARGET_DIR=<worktree>/target，判据中的二进制路径写作 ${CARGO_TARGET_DIR:-target}/{debug,release}/copperlens
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261218-90cbbe0e356b90f4" title="阻焊层检查不得复用铜层的 reject()（它把 FilePolarity Negative 判为 unsupported，会拒绝全部 KiCad 阻焊层）；开窗 = compose(L) 仅当 FilePolarity 为 Negativ" sourceRef="session:20261216-audit-annotate:KDC-90cbbe0e356b90f4">
+
+### 阻焊层检查不得复用铜层的 reject()（它把 FilePolarity Negative 判为 unsupported，会拒绝全部 KiCad 阻焊层）；开窗 = compose(L) 仅当 FilePolarity 为 Negativ
+
+阻焊层检查不得复用铜层的 reject()（它把 FilePolarity Negative 判为 unsupported，会拒绝全部 KiCad 阻焊层）；开窗 = compose(L) 仅当 FilePolarity 为 Negative 或缺失且 image polarity 为 Positive，Positive 阻焊层为 blocked(mask_polarity_unsupported)
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261218-97005a74764a0737" title="D11 铜到板框：量到 Profile 层中心线（不减刀具半径），profile 给 routed 与 vcut 两个阈值，edge_type 只来自 CLI，未声明时按两阈值集合比较，介于两者之间判 uncertain(edge_type" sourceRef="session:20261216-audit-annotate:KDC-97005a74764a0737">
+
+### D11 铜到板框：量到 Profile 层中心线（不减刀具半径），profile 给 routed 与 vcut 两个阈值，edge_type 只来自 CLI，未声明时按两阈值集合比较，介于两者之间判 uncertain(edge_type
+
+D11 铜到板框：量到 Profile 层中心线（不减刀具半径），profile 给 routed 与 vcut 两个阈值，edge_type 只来自 CLI，未声明时按两阈值集合比较，介于两者之间判 uncertain(edge_type_undeclared)
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261219-9d375264f9b72dd3" title="acid_trap 曲率误差采用 DD-G13 前缀截断模型（单侧附加误差 e ∈ {0, DIR, DIR + ⌈asin((L + 2δ)/2R_prefix)⌉}，半径不可定或 L + 2δ ≥ 2R 判 uncertain(wind" sourceRef="session:20261216-audit-annotate:KDC-9d375264f9b72dd3">
+
+### acid_trap 曲率误差采用 DD-G13 前缀截断模型（单侧附加误差 e ∈ {0, DIR, DIR + ⌈asin((L + 2δ)/2R_prefix)⌉}，半径不可定或 L + 2δ ≥ 2R 判 uncertain(wind
+
+acid_trap 曲率误差采用 DD-G13 前缀截断模型（单侧附加误差 e ∈ {0, DIR, DIR + ⌈asin((L + 2δ)/2R_prefix)⌉}，半径不可定或 L + 2δ ≥ 2R 判 uncertain(window_on_curve)），不改 ACID_WINDOW_FACTOR / ACID_L_MIN_NM / ACID_DIR_ERR_UDEG。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261218-9f68b0487f39bf19" title="profile 选择器（铜厚、层数、阻焊颜色、边类型、孔类别）未知时一律做候选阈值集合比较，各候选判定不一致即 uncertain(&lt;selector&gt;_undeclared)；CLI 显式值优先，gbrjob 精确值（35 / 70 µm" sourceRef="session:20261216-audit-annotate:KDC-9f68b0487f39bf19">
+
+### profile 选择器（铜厚、层数、阻焊颜色、边类型、孔类别）未知时一律做候选阈值集合比较，各候选判定不一致即 uncertain(<selector>_undeclared)；CLI 显式值优先，gbrjob 精确值（35 / 70 µm
+
+profile 选择器（铜厚、层数、阻焊颜色、边类型、孔类别）未知时一律做候选阈值集合比较，各候选判定不一致即 uncertain(<selector>_undeclared)；CLI 显式值优先，gbrjob 精确值（35 / 70 µm、可归一的颜色）可作为格式声明来源
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-a6e3bda936e441e2" title="孔类别只由 Excellon TA.AperFunction（ViaDrill→via、ComponentDrill+Plated→pth）与 Plated/NonPlated（NonPlated→npth）决定；类别未知时，候选取与已知属" sourceRef="session:20261216-audit-annotate:KDC-a6e3bda936e441e2">
+
+### 孔类别只由 Excellon TA.AperFunction（ViaDrill→via、ComponentDrill+Plated→pth）与 Plated/NonPlated（NonPlated→npth）决定；类别未知时，候选取与已知属
+
+孔类别只由 Excellon TA.AperFunction（ViaDrill→via、ComponentDrill+Plated→pth）与 Plated/NonPlated（NonPlated→npth）决定；类别未知时，候选取与已知属性一致的子集做集合比较，判定不一致即 uncertain(hole_class_undeclared)，不得取最严，不得按孔径推测
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-b2a99915bcfecf94" title="audit 中搜索半径外或未逐个评估的实体必须经 judge_beyond 集合语义计数（FindingSink::count_beyond），不得直接 count_pass：只有全部候选都有 min 型阈值且没有 coverage_los" sourceRef="session:20261216-audit-annotate:KDC-b2a99915bcfecf94">
+
+### audit 中搜索半径外或未逐个评估的实体必须经 judge_beyond 集合语义计数（FindingSink::count_beyond），不得直接 count_pass：只有全部候选都有 min 型阈值且没有 coverage_los
+
+audit 中搜索半径外或未逐个评估的实体必须经 judge_beyond 集合语义计数（FindingSink::count_beyond），不得直接 count_pass：只有全部候选都有 min 型阈值且没有 coverage_loss 时才计 pass；部分候选缺阈值时为 uncertain（<selector>_undeclared、threshold_not_provided）。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261219-b51e3ca0f87a9968" title="flatten_tolerance_nm 在 audit / annotate 的信封中回显 EPSILON_NM=100（findings 的几何来源）；annotate 渲染用的 1/4 像素容差 25_400_000/(4·dpi) " sourceRef="session:20261216-audit-annotate:KDC-b51e3ca0f87a9968">
+
+### flatten_tolerance_nm 在 audit / annotate 的信封中回显 EPSILON_NM=100（findings 的几何来源）；annotate 渲染用的 1/4 像素容差 25_400_000/(4·dpi) 
+
+flatten_tolerance_nm 在 audit / annotate 的信封中回显 EPSILON_NM=100（findings 的几何来源）；annotate 渲染用的 1/4 像素容差 25_400_000/(4·dpi) 放在 data.image.flatten_tolerance_nm
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-bf418b2a3e9309a6" title="hole_to_copper 的比较排除由 exclusion(Ownership, 孔类别) 决定：类别只含 NPTH 时带孔焊盘（PadHole / Possible）一律按外来铜参与 NPTH 间距比较（NPTH 没有自家焊环），np" sourceRef="session:20261216-audit-annotate:KDC-bf418b2a3e9309a6">
+
+### hole_to_copper 的比较排除由 exclusion(Ownership, 孔类别) 决定：类别只含 NPTH 时带孔焊盘（PadHole / Possible）一律按外来铜参与 NPTH 间距比较（NPTH 没有自家焊环），np
+
+hole_to_copper 的比较排除由 exclusion(Ownership, 孔类别) 决定：类别只含 NPTH 时带孔焊盘（PadHole / Possible）一律按外来铜参与 NPTH 间距比较（NPTH 没有自家焊环），npth_copper_ring 只作附加 warning；类别含 NPTH 但不唯一（镀铜未知）时 PadHole 降为 Possible（只给下界）；Contains 对任何类别保持 owner。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261219-c9d51687428ea0c0" title="R8 的每检查预测准入 = prepare 阶段的 admit_compose（铜层准入与 measure --only min_spacing 一致）+ 每 scope 的 SPACING_PAIR_EVAL_MAX 计数封顶（酸角按走窗" sourceRef="session:20261216-audit-annotate:KDC-c9d51687428ea0c0">
+
+### R8 的每检查预测准入 = prepare 阶段的 admit_compose（铜层准入与 measure --only min_spacing 一致）+ 每 scope 的 SPACING_PAIR_EVAL_MAX 计数封顶（酸角按走窗
+
+R8 的每检查预测准入 = prepare 阶段的 admit_compose（铜层准入与 measure --only min_spacing 一致）+ 每 scope 的 SPACING_PAIR_EVAL_MAX 计数封顶（酸角按走窗步数）；检查不另计 tick，超限时该 scope 为 blocked + measure_work_budget_exceeded
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261218-e903d0f994330a9e" title="annotate 只画几何标记、不画文字，fail 用 Medical 红 (229,53,44)，uncertain 用 Industrial 橙 (241,145,86)，JSON 给出 finding_id 与 nm / px 坐标的" sourceRef="session:20261216-audit-annotate:KDC-e903d0f994330a9e">
+
+### annotate 只画几何标记、不画文字，fail 用 Medical 红 (229,53,44)，uncertain 用 Industrial 橙 (241,145,86)，JSON 给出 finding_id 与 nm / px 坐标的
+
+annotate 只画几何标记、不画文字，fail 用 Medical 红 (229,53,44)，uncertain 用 Industrial 橙 (241,145,86)，JSON 给出 finding_id 与 nm / px 坐标的对应
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-ec97328a9c326561" title="内置厂商 profile 规则的数值必须能在 snippet 原文中直接看到；带省略号、看不到具体数值的摘录不得作为规则来源，对应层数输出 not_applicable(threshold_not_provided)" sourceRef="session:20261216-audit-annotate:KDC-ec97328a9c326561">
+
+### 内置厂商 profile 规则的数值必须能在 snippet 原文中直接看到；带省略号、看不到具体数值的摘录不得作为规则来源，对应层数输出 not_applicable(threshold_not_provided)
+
+内置厂商 profile 规则的数值必须能在 snippet 原文中直接看到；带省略号、看不到具体数值的摘录不得作为规则来源，对应层数输出 not_applicable(threshold_not_provided)
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-ecfc4aad9d9b25e4" title="acid_trap 与 silk_over_pad 的 severity 固定为 warning：profile 缺省值为 warning，显式写 error 时按 invalid_args 拒绝并给出 JSON 指针；其余检查的 seve" sourceRef="session:20261216-audit-annotate:KDC-ecfc4aad9d9b25e4">
+
+### acid_trap 与 silk_over_pad 的 severity 固定为 warning：profile 缺省值为 warning，显式写 error 时按 invalid_args 拒绝并给出 JSON 指针；其余检查的 seve
+
+acid_trap 与 silk_over_pad 的 severity 固定为 warning：profile 缺省值为 warning，显式写 error 时按 invalid_args 拒绝并给出 JSON 指针；其余检查的 severity 缺省为 error
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261218-f26e8a0daf926e01" title="audit 的 tick 计数器容量 = P(n_cu) + n_aux × MEASURE_PACKAGE_TICKS_PER_LAYER（n_aux 为合成的 mask / legend 层数），铜层阶段设子上限使铜层输出与 measu" sourceRef="session:20261216-audit-annotate:KDC-f26e8a0daf926e01">
+
+### audit 的 tick 计数器容量 = P(n_cu) + n_aux × MEASURE_PACKAGE_TICKS_PER_LAYER（n_aux 为合成的 mask / legend 层数），铜层阶段设子上限使铜层输出与 measu
+
+audit 的 tick 计数器容量 = P(n_cu) + n_aux × MEASURE_PACKAGE_TICKS_PER_LAYER（n_aux 为合成的 mask / legend 层数），铜层阶段设子上限使铜层输出与 measure 逐字节一致；不改任何预算常量，超限输出 blocked
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261218-f50af14dcb0d72d3" title="丝印压焊盘 = legend 岛与阻焊开窗岛之间的跨层阈值线距，加 winding 包含判定（包含即距离 0）；不使用 Intersect + offset" sourceRef="session:20261216-audit-annotate:KDC-f50af14dcb0d72d3">
+
+### 丝印压焊盘 = legend 岛与阻焊开窗岛之间的跨层阈值线距，加 winding 包含判定（包含即距离 0）；不使用 Intersect + offset
+
+丝印压焊盘 = legend 岛与阻焊开窗岛之间的跨层阈值线距，加 winding 包含判定（包含即距离 0）；不使用 Intersect + offset
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-fc1066dc72d1a595" title="内置厂商档位的规则只在原文可核实的选择器组合上生效；表格行组表头限定的条件（例如 green solder mask）必须写进 when，核实不了的组合回落 threshold_not_provided。" sourceRef="session:20261216-audit-annotate:KDC-fc1066dc72d1a595">
+
+### 内置厂商档位的规则只在原文可核实的选择器组合上生效；表格行组表头限定的条件（例如 green solder mask）必须写进 when，核实不了的组合回落 threshold_not_provided。
+
+内置厂商档位的规则只在原文可核实的选择器组合上生效；表格行组表头限定的条件（例如 green solder mask）必须写进 when，核实不了的组合回落 threshold_not_provided。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261219-fdc89d41a46f0958" title="audit 检查先由框架预声明 CheckId 与模块桩（桩输出明确 blocked 诊断），再由各检查任务替换桩实现，最后统一删除过渡桩，使各检查任务可以同 wave 并行且写目标不冲突" sourceRef="session:20261216-audit-annotate:KDC-fdc89d41a46f0958">
+
+### audit 检查先由框架预声明 CheckId 与模块桩（桩输出明确 blocked 诊断），再由各检查任务替换桩实现，最后统一删除过渡桩，使各检查任务可以同 wave 并行且写目标不冲突
+
+audit 检查先由框架预声明 CheckId 与模块桩（桩输出明确 blocked 诊断），再由各检查任务替换桩实现，最后统一删除过渡桩，使各检查任务可以同 wave 并行且写目标不冲突
+
+</spec-entry>
