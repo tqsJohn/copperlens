@@ -2,7 +2,8 @@
 //! 确定性排序，以及 audit 的 data（[`AuditData`]）。所有者：TASK-007
 //!
 //! - 检查对每个 scope（板 / 层）建一个 [`FindingSink`]，逐个实体推入 [`FindingDraft`]：pass 只计数；
-//!   fail / uncertain 计数并保留“最差”的前 [`FINDINGS_PER_SCOPE_MAX`] 条，其余计入 suppressed。
+//!   fail / uncertain 计数并保留“最差”的前 [`FINDINGS_PER_SCOPE_MAX`] 条，
+//!   其余不列出；suppressed 只计截断（超出 FINDINGS_PER_SCOPE_MAX 而未列出的 fail / uncertain 发现）。
 //!   最差优先的键为 (verdict 秩 fail < uncertain, severity 秩 error < warning, rank_key, location.x,
 //!   location.y, tie_key, 推入序号)；
 //! - [`assemble`] 把各检查的 [`ScopeReport`] 按 (AuditCheck 声明顺序, scope：board 先于 layer、layer
@@ -30,7 +31,7 @@ use super::judge::{
 use super::profile::Profile;
 use crate::measure::Length;
 
-/// 每个 (检查, scope) 最多列出的 finding 条数；其余计入 suppressed。
+/// 每个 (检查, scope) 最多列出的 finding 条数；suppressed 只计截断，即超出本上限而未列出的条数。
 pub const FINDINGS_PER_SCOPE_MAX: usize = 100;
 
 /// scope 没有任何被测实体（检查级 verdict 为 not_applicable）。
@@ -311,6 +312,7 @@ impl FindingSink {
 
     /// 阈值模式中半径外、未逐个评估的 n 个实体：按 [`judge_beyond`] 判定后批量计数，不产生 finding。
     /// 非 pass 时计入 uncertain，判定原因记入 scope reasons。n = 0 时不做任何事。
+    /// 这些实体计入 counts，不产生 finding，不计入 suppressed。
     pub fn count_beyond(&mut self, n: u64, set: &ThresholdSet, coverage_loss: bool) {
         if n == 0 {
             return;
@@ -332,7 +334,7 @@ impl FindingSink {
         self.kept.truncate(FINDINGS_PER_SCOPE_MAX);
     }
 
-    /// (计数, coverage_loss, 半径外实体的判定原因, 按最差优先排好的列出项)。
+    /// (计数, coverage_loss, 半径外实体的判定原因, 按最差优先排好的列出项, 截断数)。
     fn finish(
         mut self,
     ) -> (
@@ -340,8 +342,12 @@ impl FindingSink {
         Vec<&'static str>,
         Vec<&'static str>,
         Vec<FindingDraft>,
+        u64,
     ) {
         self.truncate();
+        let truncated = self
+            .pushed
+            .saturating_sub(u64::try_from(self.kept.len()).unwrap_or(u64::MAX));
         let counts = Counts {
             pass: self.pass,
             fail: self.fail,
@@ -359,6 +365,7 @@ impl FindingSink {
             notes(Note::CoverageLoss),
             notes(Note::Beyond),
             self.kept.into_iter().map(|(_, d)| d).collect(),
+            truncated,
         )
     }
 }
@@ -446,6 +453,10 @@ struct Counts {
 }
 
 /// 一个 (检查, scope) 的检查级结果。Blocked / NotApplicable 的 counts、listed、suppressed 为 null。
+///
+/// - suppressed 只计截断：推入的 fail / uncertain 发现中超出 FINDINGS_PER_SCOPE_MAX 而未列出的条数；
+/// - 半径外未逐个评估的实体（count_beyond）计入 counts，不列出，不计入 suppressed，原因见 scope reasons；
+/// - 不变式：counts.fail + counts.uncertain = listed + suppressed + 半径外非 pass 实体数。
 #[derive(Debug, Serialize)]
 struct CheckEntry {
     check: &'static str,
@@ -524,7 +535,7 @@ pub fn assemble(
                         report.scope.name()
                     )));
                 }
-                let (counts, coverage_loss, beyond_reasons, listed) = sink.finish();
+                let (counts, coverage_loss, beyond_reasons, listed, truncated) = sink.finish();
                 let first = findings.len();
                 findings.extend(
                     listed
@@ -537,6 +548,7 @@ pub fn assemble(
                     counts,
                     coverage_loss,
                     beyond_reasons,
+                    truncated,
                     &findings[first..],
                 )
             }
@@ -638,13 +650,14 @@ impl CheckEntry {
     }
 
     /// listed：该 scope 列出的 findings（最差优先）；beyond_reasons：半径外实体的判定原因，fail /
-    /// uncertain 时作为 scope reasons。
+    /// uncertain 时作为 scope reasons；truncated：截断数（[`FindingSink::finish`]），即 suppressed。
     fn evaluated(
         check: AuditCheck,
         scope: Scope,
         counts: Counts,
         coverage_loss: Vec<&'static str>,
         beyond_reasons: Vec<&'static str>,
+        truncated: u64,
         listed: &[Finding],
     ) -> CheckEntry {
         let (verdict, reasons) = if counts.fail > 0 {
@@ -662,7 +675,6 @@ impl CheckEntry {
             .filter(|f| !has_fail || f.verdict == CheckVerdict::Fail)
             .filter_map(Finding::severity)
             .min_by_key(|s| severity_rank(Some(*s)));
-        let shown = u64::try_from(listed.len()).unwrap_or(u64::MAX);
         CheckEntry {
             check: check.as_str(),
             scope,
@@ -670,12 +682,7 @@ impl CheckEntry {
             severity,
             counts: Some(counts),
             listed: Some(listed.len()),
-            suppressed: Some(
-                counts
-                    .fail
-                    .saturating_add(counts.uncertain)
-                    .saturating_sub(shown),
-            ),
+            suppressed: Some(truncated),
             coverage_loss,
             reasons,
             worst: listed.first().map(|f| f.id.clone()),
@@ -921,6 +928,46 @@ mod tests {
             ["edge_type_undeclared", "threshold_not_provided"]
         );
         assert!(data.findings.is_empty());
+        assert_eq!(entry.listed, Some(0));
+        assert_eq!(entry.suppressed, Some(0));
+        assert!(entry.worst.is_none());
+    }
+
+    #[test]
+    fn beyond_entities_are_not_suppressed() {
+        // 150 条 fail 发现（列出 100、截断 50）+ 3 个半径外未定实体：suppressed 只计截断
+        let partial = ThresholdSet {
+            candidates: [Some("0.2mm"), None]
+                .into_iter()
+                .map(|t| ThresholdCandidate {
+                    threshold: t.map(|t| parse_threshold(t).unwrap()),
+                    comparator: Comparator::MinInclusive,
+                    severity: RuleSeverity::Error,
+                    rule: None,
+                    source: None,
+                })
+                .collect(),
+            ambiguity: vec!["edge_type_undeclared"],
+        };
+        let mut sink = sink_with((0..150).map(|i| draft(CheckVerdict::Fail, i, i, 0)));
+        sink.count_beyond(3, &partial, false);
+        let data = assemble_one(sink);
+        let entry = &data.checks[0];
+        assert_eq!(
+            entry.counts,
+            Some(Counts {
+                pass: 0,
+                fail: 150,
+                uncertain: 3
+            })
+        );
+        assert_eq!(entry.listed, Some(100));
+        assert_eq!(entry.suppressed, Some(50));
+        assert_eq!(entry.verdict, CheckVerdict::Fail);
+        assert_eq!(
+            entry.reasons,
+            ["edge_type_undeclared", "threshold_not_provided"]
+        );
     }
 
     #[test]

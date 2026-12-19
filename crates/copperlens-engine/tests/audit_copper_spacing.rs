@@ -260,6 +260,41 @@ fn beyond_radius_partial_thresholds_are_uncertain() {
 }
 
 #[test]
+fn beyond_radius_uncertain_is_not_suppressed() {
+    // 20 个 C1.5 圆（5 × 4 格、间距 2 mm），190 个岛对全在半径外、按候选集合判 uncertain：
+    // 计入 counts，不列出，不计入 suppressed（suppressed 只计 100 条上限的截断）
+    let mut body = String::from("%ADD10C,1.5*%\nD10*\n");
+    for i in 0..5i64 {
+        for j in 0..4i64 {
+            body.push_str(&format!("X{}Y{}D03*\n", 2_000_000 * i, 2_000_000 * j));
+        }
+    }
+    let out = audit_layer_with(&body, |dir| {
+        write(
+            dir,
+            "profile.json",
+            r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[
+                {"check":"copper_spacing","when":{"copper_weight":"1oz"},"threshold":"0.1mm"}]}"#,
+        )
+    });
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(
+        e["counts"],
+        json!({"pass": 0, "fail": 0, "uncertain": 190}),
+        "{e}"
+    );
+    assert_eq!(e["listed"], 0, "{e}");
+    assert_eq!(e["suppressed"], 0, "{e}");
+    assert!(e["worst"].is_null(), "{e}");
+    assert_eq!(
+        e["reasons"],
+        json!(["copper_weight_undeclared", "threshold_not_provided"])
+    );
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
 fn no_copper_layer_is_not_applicable() {
     let dir = scratch();
     let drill = write(
