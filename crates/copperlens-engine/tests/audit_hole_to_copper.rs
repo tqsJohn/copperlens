@@ -724,3 +724,150 @@ fn solid_pad_control_passes() {
     assert_layer_passes(&out);
     assert_eq!(entry(&out)["counts"]["pass"], 2, "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// NPTH 带孔焊盘（RV2-COR-001）：NPTH 没有自家焊环，孔轮廓 owner 的铜按外来铜参与 NPTH 间距比较；输入逐字
+// 复制自 rv2-s2 复现用例（corr-b/{noct,nph,nphc}，钻孔与板框同 RV_NRING_DRILL / RV_EDGE）
+
+/// corr-b/noct：1.5 mm 方形 region 内挖内接 r = 0.4 mm 八边形孔，与 NPTH T1C0.8 同心。
+const RV_NOCT_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+G01*
+G36*
+X-750000Y-750000D02*
+X750000Y-750000D01*
+X750000Y750000D01*
+X-750000Y750000D01*
+X-750000Y-750000D01*
+X-282843Y-282843D01*
+X-400000Y0D01*
+X-282843Y282843D01*
+X0Y400000D01*
+X282843Y282843D01*
+X400000Y0D01*
+X282843Y-282843D01*
+X0Y-400000D01*
+X-282843Y-282843D01*
+X-750000Y-750000D01*
+G37*
+M02*
+";
+
+/// corr-b/nph：光圈自带孔 %ADD11C,1.5X0.8*% 在 (0, 0) flash。
+const RV_NPH_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5X0.8*%
+D11*
+X0Y0D03*
+M02*
+";
+
+/// corr-b/nphc：C1.5 焊盘 + %LPC% C0.8（钻孔位 clear）。
+const RV_NPHC_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.8*%
+D11*
+X0Y0D03*
+%LPC*%
+D12*
+X0Y0D03*
+M02*
+";
+
+/// NPTH 带孔焊盘按外来铜比较：该层 fail(error)、counts {0, 1, 1}；唯一的 fail finding 为 boolean_e6 区间
+/// [0, fail_upper]（npth 类别），另有 npth_copper_ring 的 pad_hole 附加实体 [0, ring_upper]（uncertain）。
+fn assert_npth_pad_fails(out: &Value, fail_upper: i64, ring_upper: i64) {
+    let e = entry(out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    assert_eq!(e["severity"], "error", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 1, "uncertain": 1}),
+        "{out}"
+    );
+    let fails: Vec<&Value> = findings(out)
+        .iter()
+        .filter(|f| f["verdict"] == "fail")
+        .collect();
+    assert_eq!(fails.len(), 1, "{out}");
+    let f = fails[0];
+    assert_eq!(f["measured"]["method"], "boolean_e6", "{f}");
+    assert_eq!(f["measured"]["lower"], 0, "{f}");
+    assert_eq!(f["measured"]["upper"], fail_upper, "{f}");
+    assert_eq!(f["basis"]["hole_class"], "npth", "{f}");
+    assert_ne!(
+        f["threshold"]["candidates"][0]["rule"], "npth_copper_ring",
+        "{f}"
+    );
+    let ring: Vec<&Value> = findings(out)
+        .iter()
+        .filter(|f| f["threshold"]["candidates"][0]["rule"] == "npth_copper_ring")
+        .collect();
+    assert_eq!(ring.len(), 1, "{out}");
+    let r = ring[0];
+    assert_eq!(r["verdict"], "uncertain", "{r}");
+    assert_eq!(r["measured"]["method"], "pad_hole", "{r}");
+    assert_eq!(r["measured"]["lower"], 0, "{r}");
+    assert_eq!(r["measured"]["upper"], ring_upper, "{r}");
+    assert_eq!(r["measured"]["bound_kind"], "empirical", "{r}");
+}
+
+#[test]
+fn npth_octagon_hole_region_fails() {
+    let out = audit_case(RV_NOCT_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    assert_npth_pad_fails(&out, 1, 2);
+}
+
+#[test]
+fn npth_aperture_hole_pad_fails() {
+    let out = audit_case(RV_NPH_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    assert_npth_pad_fails(&out, 60, 60);
+}
+
+#[test]
+fn npth_clear_hole_pad_fails() {
+    let out = audit_case(RV_NPHC_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    assert_npth_pad_fails(&out, 59, 59);
+}
+
+#[test]
+fn unknown_plating_pad_hole_is_possible() {
+    // 镀铜未知（候选 via|pth|npth）：若是 PTH 为自家焊环、若是 NPTH 为外来铜，孔轮廓 owner 降为 possible
+    // owner，只给下界
+    let profile = r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[{"check":"hole_to_copper","when":{"hole_class":"via"},"threshold":"0.2mm"},{"check":"hole_to_copper","when":{"hole_class":"pth"},"threshold":"0.3mm"},{"check":"hole_to_copper","when":{"hole_class":"npth"},"threshold":"0.2mm"}]}"#;
+    let drill = excellon("", "0.800", "X0.0Y0.0\nX5.0Y0.0\n");
+    let out = audit_case(RV_PH_TOP, ("holes.drl", &drill), Some(profile));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"]["fail"], 0, "{out}");
+    let f = findings(&out);
+    assert_eq!(f.len(), 2, "{out}");
+    let mut xs: Vec<i64> = Vec::new();
+    for f in f {
+        assert_eq!(f["verdict"], "uncertain", "{f}");
+        assert!(f["measured"]["upper"].is_null(), "{f}");
+        let reasons = f["measured"]["uncertain_reasons"]
+            .as_array()
+            .expect("uncertain_reasons");
+        assert!(
+            reasons.iter().any(|r| r == "island_contact_undecided"),
+            "{f}"
+        );
+        assert_eq!(f["basis"]["hole_class"], "via|pth|npth", "{f}");
+        assert_eq!(f["basis"]["plating"], "unknown", "{f}");
+        assert_ne!(
+            f["threshold"]["candidates"][0]["rule"], "npth_copper_ring",
+            "{f}"
+        );
+        xs.push(f["location"]["x"].as_i64().unwrap());
+    }
+    xs.sort_unstable();
+    assert!(xs[0] < 2_500_000 && xs[1] > 2_500_000, "{out}");
+}

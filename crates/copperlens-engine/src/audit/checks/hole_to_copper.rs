@@ -19,6 +19,10 @@
 //!     孔轮廓全部顶点到孔心的最大距离 rmax：rmax ≤ r_lo + slack → owner（焊盘孔整个被钻掉）；
 //!     rmax ≤ r_hi + slack → possible owner；否则为外来铜；槽孔只认包含；
 //!   - 不按外轮廓包含判 owner：NPTH 外留有间隙的铜环（孔轮廓大于孔）是外来铜，照常比较；
+//!   - 是否排除比较由 [`exclusion`] 按孔类别决定。NPTH 没有自家焊环：类别只含 npth 的孔，带孔焊盘即使按
+//!     孔轮廓判 owner / possible owner，也按外来铜参与 NPTH 间距比较，只额外产生 npth_copper_ring 的
+//!     pad_hole 实体（附加 warning）；孔心被包含仍为 owner；
+//!   - 类别含 npth 但不唯一（镀铜未知）时孔轮廓 owner 降为 possible owner，只给下界；
 //!   - owner 不参与比较；possible owner 及与 owner / possible owner possible 同岛的其余形状只给下界
 //!     （upper = UNBOUNDED2）；
 //! - NPTH 孔心落在铜内：额外一个 warning 实体（rule = "npth_copper_ring"，阈值 0nm、min_exclusive，
@@ -695,6 +699,31 @@ fn ownership(
     })
 }
 
+/// 一个形状对某孔的比较方式（由 Ownership 与孔类别决定，见模块文档）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exclusion {
+    /// 不参与比较（owner）。
+    Owner,
+    /// 参与比较但只给下界（possible owner，upper = UNBOUNDED2）。
+    Possible,
+    /// 作为外来铜照常比较。
+    Compare,
+}
+
+/// 比较方式（见模块文档）：孔心被包含 → owner；外来铜 → 比较；带孔焊盘 owner / possible owner 在类别只含
+/// NPTH 时照常比较（NPTH 没有自家焊环），类别含 NPTH 但不唯一时只给下界，其余类别保持三分结果。
+fn exclusion(own: Ownership, classes: &[HoleClass]) -> Exclusion {
+    match own {
+        Ownership::Contains => Exclusion::Owner,
+        Ownership::Foreign => Exclusion::Compare,
+        Ownership::PadHole { .. } | Ownership::Possible { .. } if classes == NPTH => {
+            Exclusion::Compare
+        }
+        Ownership::PadHole { .. } if !classes.contains(&HoleClass::Npth) => Exclusion::Owner,
+        Ownership::PadHole { .. } | Ownership::Possible { .. } => Exclusion::Possible,
+    }
+}
+
 /// pad_hole 实体的上界（nm）：⌈max(0, rmax2 + slack2 − r_lo2) / (2·SCALE_S)⌉。
 fn pad_hole_upper(rmax2: i128, slack2: i128, r_lo2: i128) -> Result<i64, Overflow> {
     let excess = ovf(rmax2.checked_add(slack2).and_then(|v| v.checked_sub(r_lo2)))?.max(0);
@@ -767,20 +796,17 @@ fn evaluate(
                 r_hi2,
                 slack2,
             )?;
-            match own {
-                Ownership::Contains => {
-                    contained = true;
-                    owners.push(j);
-                }
-                Ownership::PadHole { rmax2 } => {
-                    owners.push(j);
-                    pad_rmax2 = pad_rmax2.max(Some(rmax2));
-                }
-                Ownership::Possible { rmax2 } => {
-                    possibles.push(j);
-                    pad_rmax2 = pad_rmax2.max(Some(rmax2));
-                }
-                Ownership::Foreign => {}
+            // ring 实体取最大 rmax2，与是否排除比较无关
+            if let Ownership::PadHole { rmax2 } | Ownership::Possible { rmax2 } = own {
+                pad_rmax2 = pad_rmax2.max(Some(rmax2));
+            }
+            if own == Ownership::Contains {
+                contained = true;
+            }
+            match exclusion(own, hole.classes) {
+                Exclusion::Owner => owners.push(j),
+                Exclusion::Possible => possibles.push(j),
+                Exclusion::Compare => {}
             }
         }
         // 与 owner / possible owner possible 同岛的形状只给下界
@@ -1160,6 +1186,31 @@ mod tests {
         let copper = P { x: 700_000, y: 0 };
         assert_eq!(own(copper, true, 0, 0, 0), Ownership::Contains);
         assert_eq!(own(copper, false, 0, 0, 0), Ownership::Contains);
+    }
+
+    #[test]
+    fn exclusion_by_hole_class() {
+        let pad = Ownership::PadHole { rmax2: 1 };
+        let possible = Ownership::Possible { rmax2: 1 };
+        // 孔心被包含：任何类别都是 owner（含 NPTH）
+        assert_eq!(exclusion(Ownership::Contains, NPTH), Exclusion::Owner);
+        assert_eq!(exclusion(Ownership::Contains, PTH), Exclusion::Owner);
+        // 只含 NPTH：没有自家焊环，带孔焊盘按外来铜比较
+        assert_eq!(exclusion(pad, NPTH), Exclusion::Compare);
+        assert_eq!(exclusion(possible, NPTH), Exclusion::Compare);
+        // 不含 NPTH：与三分结果相同
+        assert_eq!(exclusion(pad, PTH), Exclusion::Owner);
+        assert_eq!(exclusion(pad, VIA), Exclusion::Owner);
+        assert_eq!(exclusion(pad, VIA_PTH), Exclusion::Owner);
+        // 含 NPTH 但不唯一（镀铜未知）：owner 降为 possible owner
+        assert_eq!(exclusion(pad, PTH_NPTH), Exclusion::Possible);
+        assert_eq!(exclusion(pad, VIA_NPTH), Exclusion::Possible);
+        assert_eq!(exclusion(pad, ALL_CLASSES), Exclusion::Possible);
+        assert_eq!(exclusion(possible, PTH), Exclusion::Possible);
+        assert_eq!(exclusion(possible, ALL_CLASSES), Exclusion::Possible);
+        // 外来铜：任何类别都比较
+        assert_eq!(exclusion(Ownership::Foreign, NPTH), Exclusion::Compare);
+        assert_eq!(exclusion(Ownership::Foreign, PTH), Exclusion::Compare);
     }
 
     #[test]
