@@ -441,10 +441,13 @@ fn uncertain_interval_spans_zero() {
 #[test]
 fn uncertain_value_le_factor_d() {
     let dir = scratch();
+    // 2 nm 间隙的两个 region 放宽后可能同岛（上界 UNBOUNDED）；远处的 Dark region 提供有限上界，
+    // 否则全部候选可能同岛、min_spacing 为 Blocked（ISS-20261219-001）
     let body = format!(
-        "{}{}%LPC*%\n{}",
+        "{}{}{}%LPC*%\n{}",
         region(0, 0, 1_000_000, 1_000_000),
         region(1_000_002, 0, 2_000_000, 1_000_000),
+        region(5_000_000, 0, 5_100_000, 1_000_000),
         region(5_000_000, 5_000_000, 5_100_000, 5_100_000)
     );
     let out = measure(&[write(dir.path(), "gap2.gbr", &copper(&body))]);

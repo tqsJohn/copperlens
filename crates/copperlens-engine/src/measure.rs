@@ -214,6 +214,14 @@ impl MinTracker {
         self.best.as_ref()
     }
 
+    /// 下界放到 0（各 bound_kind 的最小 lower2 同样放到 0）：未测到的对的间隙可能任意小。
+    fn clamp_lower_to_zero(&mut self) {
+        self.lower2 = self.lower2.map(|_| 0);
+        for k in self.kinds.iter_mut() {
+            *k = k.map(|_| 0);
+        }
+    }
+
     /// 组装 nm 区间；bound_kind 取可能成为最小值的候选（lower2 ≤ 最终 upper2）中最弱者。
     fn finish(self, location: Point, evidence: Vec<Span>) -> Option<Length> {
         let best = self.best?;
