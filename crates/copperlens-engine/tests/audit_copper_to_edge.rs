@@ -225,6 +225,33 @@ fn vcut_threshold_applies() {
 }
 
 #[test]
+fn edge_at_threshold_straddles() {
+    // C0.5 焊盘边到中心线恰为 routed 阈值 0.2 mm：区间跨阈值，只能 uncertain
+    let t = 200_000;
+    let out = audit_gap(t, Some(EdgeType::Routed));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+    let f = only_finding(&out);
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    assert!(
+        texts(&f["reasons"]).contains(&"interval_straddles_threshold"),
+        "{f}"
+    );
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(lower < t && t <= upper, "{f}");
+}
+
+#[test]
+fn edge_beyond_widen_passes() {
+    let out = audit_gap(205_000, Some(EdgeType::Routed));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
 fn copper_crossing_edge_fails_at_zero() {
     // 焊盘圆心在左边中心线上
     let out = audit(
