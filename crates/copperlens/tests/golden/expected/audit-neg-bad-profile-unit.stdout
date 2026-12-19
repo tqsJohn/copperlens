@@ -1,0 +1,1 @@
+{"ok":false,"error_code":"invalid_args","message":"profile_file bad-unit.json: /rules/0/threshold: copper_spacing thresholds must be in mm, mil or um","hint":"Check the arguments against `copperlens schema`."}
