@@ -1,0 +1,328 @@
+//! audit copper_to_edge 端到端（locked D11）：量到 Profile 中心线（不减描边半宽）、routed / vcut 双阈值、
+//! 未声明 edge_type 时集合比较、铜跨板框为 0、圆角圆弧区间含解析真值、Profile 层缺失 / 多个、Profile
+//! 非描边图元的 coverage_loss、同输入输出逐字节一致。Gerber 与 profile 都在测试内生成（tempdir）；
+//! 辅助函数照抄 tests/audit_copper_spacing.rs。所有者：TASK-014
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use copperlens_engine::audit::run;
+use copperlens_spec::envelope::success_json;
+use copperlens_spec::request::{AuditCheck, AuditParams, AuditRequest, EdgeType};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn scratch() -> TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir")
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, text).expect("write test file");
+    path
+}
+
+/// 顶层铜：D11 C0.5 flash，圆心 (x, y)（nm）。
+fn copper(x: i64, y: i64) -> String {
+    format!(
+        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n\
+         %ADD11C,0.5*%\nD11*\nX{x}Y{y}D03*\nM02*\n"
+    )
+}
+
+/// Profile 层：C0.1 描边 body（4.6 格式，坐标即 nm）。
+fn profile_layer(body: &str) -> String {
+    format!(
+        "%TF.FileFunction,Profile,NP*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n\
+         %ADD10C,0.1*%\nD10*\n{body}M02*\n"
+    )
+}
+
+/// 10 mm × 10 mm 矩形板框（中心线 x, y ∈ {0, 10 mm}）。
+const SQUARE: &str =
+    "X0Y0D02*\nX10000000Y0D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\n";
+
+/// 右上角为 G75 圆角（圆心 (8, 8) mm、半径 2 mm，逆时针 (10, 8) → (8, 10)）的板框。
+const ROUNDED: &str = "G75*\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y8000000D01*\n\
+    G03X8000000Y10000000I-2000000J0D01*\nG01*\nX0Y10000000D01*\nX0Y0D01*\n";
+
+/// 焊盘边到左边中心线（x = 0）的距离为 gap（nm）的焊盘圆心；离其余三边都 > 4 mm。
+fn near_left(gap: i64) -> (i64, i64) {
+    (gap + 250_000, 5_000_000)
+}
+
+/// copper_to_edge 的 profile：{routed} 0.2 mm、{vcut} 0.4 mm（min_inclusive、error）。
+fn profile(dir: &Path) -> PathBuf {
+    write(
+        dir,
+        "profile.json",
+        r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[
+            {"check":"copper_to_edge","when":{"edge_type":"routed"},"threshold":"0.2mm"},
+            {"check":"copper_to_edge","when":{"edge_type":"vcut"},"threshold":"0.4mm"}]}"#,
+    )
+}
+
+/// audit --profile-file <profile> --checks copper_to_edge [--edge-type] 的紧凑 JSON 文本。
+fn audit_text(inputs: &[PathBuf], profile_file: &Path, edge_type: Option<EdgeType>) -> String {
+    let req = AuditRequest {
+        params: AuditParams {
+            inputs: inputs.to_vec(),
+            overrides: Vec::new(),
+            profile: None,
+            profile_file: Some(profile_file.to_path_buf()),
+            copper_weight: None,
+            mask_color: None,
+            edge_type,
+            checks: vec![AuditCheck::CopperToEdge],
+            layer: Vec::new(),
+        },
+    };
+    success_json("audit", run(&req).expect("audit runs")).expect("envelope serializes")
+}
+
+/// 一个铜层 + 给定的 Profile 层（各为 (文件名, 文本)）的 audit 输出。
+fn audit(layers: &[(&str, String)], edge_type: Option<EdgeType>) -> Value {
+    let dir = scratch();
+    let inputs: Vec<PathBuf> = layers
+        .iter()
+        .map(|(name, text)| write(dir.path(), name, text))
+        .collect();
+    let out: Value =
+        serde_json::from_str(&audit_text(&inputs, &profile(dir.path()), edge_type)).unwrap();
+    assert!(
+        out["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["code"] != "internal"),
+        "{out}"
+    );
+    out
+}
+
+/// 焊盘到 SQUARE 左边中心线 gap 时的 audit 输出。
+fn audit_gap(gap: i64, edge_type: Option<EdgeType>) -> Value {
+    let (x, y) = near_left(gap);
+    audit(
+        &[
+            ("l1.gbr", copper(x, y)),
+            ("edge.gbr", profile_layer(SQUARE)),
+        ],
+        edge_type,
+    )
+}
+
+/// 唯一的检查级结果。
+fn entry(out: &Value) -> &Value {
+    let checks = out["data"]["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1, "{out}");
+    assert_eq!(checks[0]["check"], "copper_to_edge");
+    &checks[0]
+}
+
+fn findings(out: &Value) -> &Vec<Value> {
+    out["data"]["findings"].as_array().expect("findings")
+}
+
+fn only_finding(out: &Value) -> &Value {
+    let f = findings(out);
+    assert_eq!(f.len(), 1, "{out}");
+    &f[0]
+}
+
+fn bounds(measured: &Value) -> (i64, i64) {
+    (
+        measured["lower"].as_i64().unwrap(),
+        measured["upper"].as_i64().expect("bounded"),
+    )
+}
+
+fn texts(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn copper_near_routed_edge_fails() {
+    let out = audit_gap(150_000, Some(EdgeType::Routed));
+    let e = entry(&out);
+    assert!(e["scope"].as_str().unwrap().ends_with("l1.gbr"), "{e}");
+    assert_eq!(e["verdict"], "fail", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 1, "uncertain": 0}));
+    let f = only_finding(&out);
+    assert_eq!(f["verdict"], "fail");
+    assert_eq!(f["basis"]["edge_basis"], "profile_centerline");
+    assert_eq!(f["basis"]["edge_type"], "routed");
+    let layers = texts(&f["layers"]);
+    assert_eq!(layers.len(), 2);
+    assert!(layers[0].ends_with("l1.gbr") && layers[1].ends_with("edge.gbr"));
+    assert_eq!(f["measured"]["method"], "boolean_e6");
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(lower <= 150_000 && 150_000 <= upper, "{f}");
+    // 量到中心线：没有减去 0.05 mm 的描边半宽
+    assert!(lower > 100_000, "{f}");
+    let candidates = f["threshold"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{f}");
+    assert_eq!(candidates[0]["lower"], 200_000);
+    // 证据：中心线图元 + 铜图元
+    let evidence = f["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 2, "{f}");
+    assert!(evidence[0]["path"].as_str().unwrap().ends_with("edge.gbr"));
+    assert!(evidence[1]["path"].as_str().unwrap().ends_with("l1.gbr"));
+}
+
+#[test]
+fn undeclared_edge_type_is_set_compared() {
+    // 0.3 mm：routed 0.2 mm 下 pass、vcut 0.4 mm 下 fail → uncertain
+    let out = audit_gap(300_000, None);
+    assert_eq!(out["data"]["context"]["edge_type"]["value"], Value::Null);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    let f = only_finding(&out);
+    assert_eq!(f["verdict"], "uncertain");
+    assert!(
+        texts(&f["reasons"]).contains(&"edge_type_undeclared"),
+        "{f}"
+    );
+    assert_eq!(f["basis"]["edge_type"], "undeclared");
+    assert_eq!(f["threshold"]["candidates"].as_array().unwrap().len(), 2);
+
+    // 0.5 mm：两个阈值下都 pass
+    let out = audit_gap(500_000, None);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+    assert!(findings(&out).is_empty());
+
+    // 0.1 mm：两个阈值下都 fail
+    let out = audit_gap(100_000, None);
+    assert_eq!(entry(&out)["verdict"], "fail", "{out}");
+    assert_eq!(only_finding(&out)["verdict"], "fail");
+}
+
+#[test]
+fn vcut_threshold_applies() {
+    let out = audit_gap(300_000, Some(EdgeType::Vcut));
+    assert_eq!(entry(&out)["verdict"], "fail", "{out}");
+    let f = only_finding(&out);
+    assert_eq!(f["basis"]["edge_type"], "vcut");
+    assert_eq!(f["threshold"]["candidates"][0]["lower"], 400_000);
+    // 同一焊盘按 routed 为 pass
+    let out = audit_gap(300_000, Some(EdgeType::Routed));
+    assert_eq!(entry(&out)["verdict"], "pass", "{out}");
+}
+
+#[test]
+fn copper_crossing_edge_fails_at_zero() {
+    // 焊盘圆心在左边中心线上
+    let out = audit(
+        &[
+            ("l1.gbr", copper(0, 5_000_000)),
+            ("edge.gbr", profile_layer(SQUARE)),
+        ],
+        Some(EdgeType::Routed),
+    );
+    assert_eq!(entry(&out)["verdict"], "fail", "{out}");
+    let f = only_finding(&out);
+    assert_eq!(f["measured"]["lower"], 0, "{f}");
+}
+
+#[test]
+fn rounded_corner_arc_contains_truth() {
+    // 焊盘圆心 = 圆角圆心 + (3, 4)·320 µm，到圆心 1.6 mm：焊盘边到圆弧的真值 2 − 1.6 − 0.25 = 0.15 mm；
+    // 到两条相邻直边的距离都 > 0.9 mm
+    let out = audit(
+        &[
+            ("l1.gbr", copper(8_960_000, 9_280_000)),
+            ("edge.gbr", profile_layer(ROUNDED)),
+        ],
+        Some(EdgeType::Routed),
+    );
+    assert_eq!(entry(&out)["verdict"], "fail", "{out}");
+    let f = only_finding(&out);
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(lower <= 150_000 && 150_000 <= upper, "{f}");
+    assert!(lower > 100_000, "{f}");
+}
+
+#[test]
+fn no_profile_layer_is_not_applicable() {
+    let (x, y) = near_left(150_000);
+    let out = audit(&[("l1.gbr", copper(x, y))], Some(EdgeType::Routed));
+    let e = entry(&out);
+    assert_eq!(e["scope"], "board", "{out}");
+    assert_eq!(e["verdict"], "not_applicable");
+    assert_eq!(e["reasons"], json!(["no_profile_layer"]));
+}
+
+#[test]
+fn two_profile_layers_block() {
+    let (x, y) = near_left(150_000);
+    let out = audit(
+        &[
+            ("l1.gbr", copper(x, y)),
+            ("edge-a.gbr", profile_layer(SQUARE)),
+            ("edge-b.gbr", profile_layer(ROUNDED)),
+        ],
+        Some(EdgeType::Routed),
+    );
+    let e = entry(&out);
+    assert_eq!(e["scope"], "board", "{out}");
+    assert_eq!(e["verdict"], "blocked");
+    let ambiguous: Vec<&Value> = out["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "audit_profile_layer_ambiguous")
+        .collect();
+    assert_eq!(ambiguous.len(), 1, "{out}");
+    let d = ambiguous[0];
+    assert_eq!(
+        d["affected_outputs"],
+        json!(["board:board/audit/copper_to_edge"])
+    );
+    let resolve = d["resolve_with"].as_array().unwrap();
+    assert_eq!(resolve.len(), 2, "{d}");
+    assert!(resolve.iter().all(|r| r["arg"] == "layer_role"), "{d}");
+    assert!(resolve[0]["value"]
+        .as_str()
+        .unwrap()
+        .contains("edge-a.gbr="));
+    assert!(resolve[1]["value"]
+        .as_str()
+        .unwrap()
+        .contains("edge-b.gbr="));
+}
+
+#[test]
+fn profile_flash_items_are_coverage_loss() {
+    // 0.5 mm 本应 pass；Profile 层另含一个远处的 flash（不参与距离）
+    let (x, y) = near_left(500_000);
+    let body = format!("{SQUARE}X5000000Y5000000D03*\n");
+    let out = audit(
+        &[("l1.gbr", copper(x, y)), ("edge.gbr", profile_layer(&body))],
+        Some(EdgeType::Routed),
+    );
+    let e = entry(&out);
+    assert!(
+        texts(&e["coverage_loss"]).contains(&"profile_non_draw_items"),
+        "{out}"
+    );
+    assert_ne!(e["verdict"], "pass", "{out}");
+}
+
+#[test]
+fn audit_copper_to_edge_is_deterministic() {
+    let dir = scratch();
+    let inputs = [
+        write(dir.path(), "a.gbr", &copper(8_960_000, 9_280_000)),
+        write(dir.path(), "b.gbr", &copper(100_000, 5_000_000)),
+        write(dir.path(), "edge.gbr", &profile_layer(ROUNDED)),
+    ];
+    let profile = profile(dir.path());
+    let first = audit_text(&inputs, &profile, None);
+    assert_eq!(first, audit_text(&inputs, &profile, None));
+}
