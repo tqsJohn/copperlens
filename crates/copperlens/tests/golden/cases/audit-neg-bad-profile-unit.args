@@ -1,0 +1,5 @@
+audit
+{fixtures}/generated/packages/kicad-style
+--profile-file
+{fixtures}/handwritten/audit-profiles/bad-unit.json
+--json

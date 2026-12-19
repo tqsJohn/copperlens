@@ -1,0 +1,7 @@
+audit
+{fixtures}/generated/packages/kicad-style
+--profile
+jlcpcb
+--checks
+mask_bridge
+--json
