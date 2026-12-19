@@ -3,7 +3,7 @@
 //! 诊断码按域拆分：每个域一个文件 `diag/<域>.rs`，用 [`diag_codes!`](crate::diag_codes) 定义该域
 //! 的 typed 枚举，变体只由该域的所有者任务追加；本文件只在新增域时修改。除 common 外，
 //! 各域的 code 字符串以 `<域>_` 开头（ingest_、gbrjob_、gerber_、excellon_、layer_、geom_、
-//! measure_、render_），全局唯一。
+//! measure_、render_、audit_），全局唯一。
 //!
 //! 诊断的 JSON 形状（字段顺序固定）：
 //!
@@ -26,6 +26,7 @@ use serde::{Serialize, Serializer};
 use crate::json::{checked_json_int, serialize_json_int};
 use crate::source::{Provenance, Source, Span};
 
+mod audit;
 mod common;
 mod excellon;
 mod gbrjob;
@@ -36,6 +37,7 @@ mod layer;
 mod measure;
 mod render;
 
+pub use audit::AuditCode;
 pub use common::CommonCode;
 pub use excellon::ExcellonCode;
 pub use gbrjob::GbrJobCode;
@@ -183,6 +185,7 @@ diag_domains! {
     Geom(GeomCode),
     Measure(MeasureCode),
     Render(RenderCode),
+    Audit(AuditCode),
 }
 
 impl Serialize for DiagCode {
