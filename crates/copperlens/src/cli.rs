@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use clap::builder::PossibleValuesParser;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use copperlens_spec::command_spec::{
-    find_command, ARC_MODE, DRILL_PLATING, EXCELLON_FORMAT, GERBER_FORMAT, GERBER_UNITS,
-    IMAGE_POLARITY, INPUTS, JSON, LAYER_ROLE, MEASURE_KINDS, REGION_FILL,
+    find_command, ARC_MODE, AUDIT_CHECKS, DRILL_PLATING, EXCELLON_FORMAT, GERBER_FORMAT,
+    GERBER_UNITS, IMAGE_POLARITY, INPUTS, JSON, LAYER_ROLE, MEASURE_KINDS, REGION_FILL,
 };
 use copperlens_spec::envelope::CommandError;
 use copperlens_spec::request::{ArgValue, ArgValues, Request};
@@ -102,6 +102,29 @@ pub struct OverrideArgs {
     pub region_fill: Vec<String>,
 }
 
+/// audit 与 annotate 共用的 profile、选择器、检查与层过滤参数（覆盖参数另由 [`OverrideArgs`] 提供）。
+#[derive(Debug, Args)]
+pub struct AuditOptions {
+    #[arg(long, value_parser = possible("audit", "profile"), help = help("audit", "profile"))]
+    pub profile: Option<String>,
+    #[arg(long, help = help("audit", "profile_file"))]
+    pub profile_file: Option<PathBuf>,
+    #[arg(long, value_parser = possible("audit", "copper_weight"),
+          help = help("audit", "copper_weight"))]
+    pub copper_weight: Option<String>,
+    #[arg(long, value_parser = possible("audit", "mask_color"),
+          help = help("audit", "mask_color"))]
+    pub mask_color: Option<String>,
+    #[arg(long, value_parser = possible("audit", "edge_type"),
+          help = help("audit", "edge_type"))]
+    pub edge_type: Option<String>,
+    #[arg(long, action = ArgAction::Append, value_parser = possible("audit", "checks"),
+          default_values = AUDIT_CHECKS.iter().copied(), help = help("audit", "checks"))]
+    pub checks: Vec<String>,
+    #[arg(long, action = ArgAction::Append, help = help("audit", "layer"))]
+    pub layer: Vec<String>,
+}
+
 #[derive(Debug, Args)]
 pub struct InspectArgs {
     #[arg(required = true, help = INPUTS.description)]
@@ -182,6 +205,10 @@ pub struct RenderArgs {
 pub struct AuditArgs {
     #[arg(required = true, help = INPUTS.description)]
     pub inputs: Vec<PathBuf>,
+    #[command(flatten)]
+    pub audit: AuditOptions,
+    #[command(flatten)]
+    pub overrides: OverrideArgs,
     #[arg(long, help = JSON.description)]
     pub json: bool,
 }
@@ -202,6 +229,21 @@ pub struct AnnotateArgs {
     pub inputs: Vec<PathBuf>,
     #[arg(long, help = help("annotate", "out"))]
     pub out: PathBuf,
+    #[command(flatten)]
+    pub audit: AuditOptions,
+    #[arg(long, default_value = "top", value_parser = possible("annotate", "side"),
+          help = help("annotate", "side"))]
+    pub side: String,
+    #[arg(long, default_value = "600", allow_negative_numbers = true,
+          help = help("annotate", "dpi"))]
+    pub dpi: i64,
+    #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true,
+          help = help("annotate", "bbox"))]
+    pub bbox: Option<String>,
+    #[arg(long, help = help("annotate", "force"))]
+    pub force: bool,
+    #[command(flatten)]
+    pub overrides: OverrideArgs,
     #[arg(long, help = JSON.description)]
     pub json: bool,
 }
@@ -227,6 +269,27 @@ impl OverrideArgs {
         for (name, raw) in fields {
             values.insert(name, ArgValue::Texts(raw));
         }
+    }
+}
+
+impl AuditOptions {
+    fn insert_into(self, values: &mut ArgValues) {
+        let choices = [
+            ("profile", self.profile),
+            ("copper_weight", self.copper_weight),
+            ("mask_color", self.mask_color),
+            ("edge_type", self.edge_type),
+        ];
+        for (name, choice) in choices {
+            if let Some(text) = choice {
+                values.insert(name, ArgValue::Text(text));
+            }
+        }
+        if let Some(path) = self.profile_file {
+            values.insert("profile_file", ArgValue::Path(path));
+        }
+        values.insert("checks", ArgValue::Texts(self.checks));
+        values.insert("layer", ArgValue::Texts(self.layer));
     }
 }
 
@@ -289,6 +352,8 @@ impl CliCommand {
             }
             CliCommand::Audit(a) => {
                 v.insert("inputs", ArgValue::Paths(a.inputs));
+                a.audit.insert_into(&mut v);
+                a.overrides.insert_into(&mut v);
                 ("audit", a.json)
             }
             CliCommand::Diff(a) => {
@@ -299,6 +364,14 @@ impl CliCommand {
             CliCommand::Annotate(a) => {
                 v.insert("inputs", ArgValue::Paths(a.inputs));
                 v.insert("out", ArgValue::Path(a.out));
+                a.audit.insert_into(&mut v);
+                v.insert("side", ArgValue::Text(a.side));
+                v.insert("dpi", ArgValue::Int(a.dpi));
+                if let Some(bbox) = a.bbox {
+                    v.insert("bbox", ArgValue::Text(bbox));
+                }
+                v.insert("force", ArgValue::Bool(a.force));
+                a.overrides.insert_into(&mut v);
                 ("annotate", a.json)
             }
             CliCommand::Doctor(a) => ("doctor", a.json),
@@ -447,7 +520,7 @@ mod tests {
     /// 等价的 CLI 参数与 MCP arguments 组装出相同的 Request（含默认值与 CLI 独有的 force）。
     #[test]
     fn cli_and_mcp_build_the_same_request() {
-        let cases: [(&[&str], &str, serde_json::Value); 7] = [
+        let cases: [(&[&str], &str, serde_json::Value); 10] = [
             (
                 &[
                     "inspect",
@@ -519,6 +592,62 @@ mod tests {
                 "pcb_diff",
                 serde_json::json!({"old": ["a", "b"], "new": ["c"]}),
             ),
+            (
+                &[
+                    "audit",
+                    "a.zip",
+                    "--profile",
+                    "jlcpcb",
+                    "--profile-file",
+                    "p.json",
+                    "--copper-weight",
+                    "2oz",
+                    "--mask-color",
+                    "white",
+                    "--edge-type",
+                    "vcut",
+                    "--checks",
+                    "acid_trap",
+                    "--checks",
+                    "copper_spacing",
+                    "--layer",
+                    "top.gbr",
+                    "--drill-plating",
+                    "d.drl=plated",
+                ],
+                "pcb_audit",
+                serde_json::json!({"inputs": ["a.zip"], "profile": "jlcpcb",
+                    "profile_file": "p.json", "copper_weight": "2oz", "mask_color": "white",
+                    "edge_type": "vcut", "checks": ["acid_trap", "copper_spacing"],
+                    "layer": ["top.gbr"], "drill_plating": ["d.drl=plated"]}),
+            ),
+            (
+                &["audit", "a.zip", "--profile-file", "p.json"],
+                "pcb_audit",
+                serde_json::json!({"inputs": ["a.zip"], "profile_file": "p.json"}),
+            ),
+            (
+                &[
+                    "annotate",
+                    "a.zip",
+                    "--out",
+                    "r.pdf",
+                    "--profile",
+                    "oshpark",
+                    "--side",
+                    "bottom",
+                    "--dpi",
+                    "300",
+                    "--bbox",
+                    "-5,-5,5,5",
+                    "--checks",
+                    "mask_bridge",
+                ],
+                "pcb_annotate",
+                serde_json::json!({"inputs": ["a.zip"], "out": "r.pdf", "profile": "oshpark",
+                    "side": "bottom", "dpi": 300, "bbox": "-5,-5,5,5",
+                    "checks": ["mask_bridge"]}),
+            ),
         ];
         for (argv, tool, mcp) in cases {
             let cli =
@@ -549,7 +678,7 @@ mod tests {
     /// 语义错误由共用的 Request::build 报出，CLI 与 MCP 文本相同。
     #[test]
     fn cli_and_mcp_report_the_same_semantic_errors() {
-        let cases: [(&[&str], &str, serde_json::Value); 4] = [
+        let cases: [(&[&str], &str, serde_json::Value); 6] = [
             (
                 &["query", "a", "--limit", "0"],
                 "pcb_query",
@@ -569,6 +698,16 @@ mod tests {
                 &["measure", "a", "--gerber-units", "top.gbr"],
                 "pcb_measure",
                 serde_json::json!({"inputs": ["a"], "gerber_units": ["top.gbr"]}),
+            ),
+            (
+                &["audit", "a", "--copper-weight", "1oz"],
+                "pcb_audit",
+                serde_json::json!({"inputs": ["a"], "copper_weight": "1oz"}),
+            ),
+            (
+                &["annotate", "a", "--out", "o.png"],
+                "pcb_annotate",
+                serde_json::json!({"inputs": ["a"], "out": "o.png"}),
             ),
         ];
         for (argv, tool, mcp) in cases {

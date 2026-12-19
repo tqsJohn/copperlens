@@ -14,13 +14,13 @@ use crate::command_spec::{
 use crate::request::json_value;
 
 /// 必须接受 8 个按文件覆盖参数的命令。
-const OVERRIDE_COMMANDS: [&str; 4] = ["inspect", "query", "measure", "render"];
+const OVERRIDE_COMMANDS: [&str; 6] = ["inspect", "query", "measure", "render", "audit", "annotate"];
 
 /// clap 自动生成的参数 id，CommandSpec 不能使用。
 const RESERVED_ARG_NAMES: [&str; 2] = ["help", "version"];
 
 /// 检查：命令名唯一；原语的 MCP 名为 `"pcb_" + name`，元命令没有 MCP 名；同一命令内参数名唯一且为
-/// snake_case；inspect / query / measure / render 都含 8 个消歧参数；`DiagCode::all()` 的每个
+/// snake_case；inspect / query / measure / render / audit / annotate 都含 8 个消歧参数；`DiagCode::all()` 的每个
 /// resolve 参数都是某个命令的参数；以及每个参数声明自洽（enum / range / default / 位置参数）。
 pub fn check_spec() -> Vec<String> {
     let mut problems = Vec::new();

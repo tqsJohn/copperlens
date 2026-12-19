@@ -232,10 +232,11 @@ fn domain_prefix(code: &DiagCode) -> Option<&'static str> {
         DiagCode::Geom(_) => Some("geom_"),
         DiagCode::Measure(_) => Some("measure_"),
         DiagCode::Render(_) => Some("render_"),
+        DiagCode::Audit(_) => Some("audit_"),
     }
 }
 
-const DOMAIN_PREFIXES: [&str; 8] = [
+const DOMAIN_PREFIXES: [&str; 9] = [
     "ingest_",
     "gbrjob_",
     "gerber_",
@@ -244,6 +245,7 @@ const DOMAIN_PREFIXES: [&str; 8] = [
     "geom_",
     "measure_",
     "render_",
+    "audit_",
 ];
 
 #[test]

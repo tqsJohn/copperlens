@@ -389,7 +389,7 @@ fn protocol_version_negotiation() {
         let out = session(&[
             &initialize(1, requested),
             INITIALIZED,
-            &call(2, "pcb_audit", json!({"inputs": ["x.gbr"]})),
+            &call(2, "pcb_diff", json!({"old": ["a.gbr"], "new": ["b.gbr"]})),
         ]);
         assert_eq!(out.len(), 2, "{requested}: {out:?}");
         assert_eq!(
@@ -561,7 +561,7 @@ fn handler_panic_is_an_internal_tool_error_and_the_session_continues() {
         &initialize(1, "2025-06-18"),
         &call(2, "pcb_inspect", json!({"inputs": ["a.gbr"]})),
         &ping(3),
-        &call(4, "pcb_audit", json!({"inputs": ["a.gbr"]})),
+        &call(4, "pcb_diff", json!({"old": ["a.gbr"], "new": ["b.gbr"]})),
     ]);
     let out = serve_bytes(&PanicOnInspect, &bytes, 7);
     assert_eq!(out.len(), 4, "{out:?}");

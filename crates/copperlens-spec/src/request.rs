@@ -147,9 +147,103 @@ impl Side {
     }
 }
 
+/// 定义一个取值为固定名字的枚举：`ALL`（声明顺序，也是 Ord 顺序）、`as_str()` 与 `from_name()`。
+/// 名字与 CommandSpec 中对应的取值常量一致（由 `tests::enum_names_match_command_spec` 断言）。
+macro_rules! named_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident[$n:literal] { $($variant:ident => $text:literal),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name {
+            $($variant,)*
+        }
+
+        impl $name {
+            pub const ALL: [Self; $n] = [$(Self::$variant),*];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)*
+                }
+            }
+
+            pub fn from_name(s: &str) -> Option<Self> {
+                Self::ALL.into_iter().find(|v| v.as_str() == s)
+            }
+        }
+    };
+}
+
+named_enum! {
+    /// audit 的检查项，snake_case 名即 `--checks` 的取值；声明顺序即输出顺序与计费顺序。
+    pub enum AuditCheck[6] {
+        CopperSpacing => "copper_spacing",
+        HoleToCopper => "hole_to_copper",
+        CopperToEdge => "copper_to_edge",
+        MaskBridge => "mask_bridge",
+        SilkOverPad => "silk_over_pad",
+        AcidTrap => "acid_trap",
+    }
+}
+
+named_enum! {
+    /// 内置厂商 profile（`--profile`）。
+    pub enum ProfileId[3] {
+        Jlcpcb => "jlcpcb",
+        Pcbway => "pcbway",
+        Oshpark => "oshpark",
+    }
+}
+
+named_enum! {
+    /// 铜厚选择器（`--copper-weight`）。
+    pub enum CopperWeight[2] {
+        Oz1 => "1oz",
+        Oz2 => "2oz",
+    }
+}
+
+named_enum! {
+    /// 阻焊颜色选择器（`--mask-color`）。
+    pub enum MaskColor[7] {
+        Green => "green",
+        Red => "red",
+        Yellow => "yellow",
+        Blue => "blue",
+        Purple => "purple",
+        Black => "black",
+        White => "white",
+    }
+}
+
+named_enum! {
+    /// 板边类型选择器（`--edge-type`）。
+    pub enum EdgeType[2] {
+        Routed => "routed",
+        Vcut => "vcut",
+    }
+}
+
+/// audit 与 annotate 共用的参数。profile 与 profile_file 至少有一个。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditParams {
+    pub inputs: Vec<PathBuf>,
+    pub overrides: Vec<FileOverride>,
+    pub profile: Option<ProfileId>,
+    pub profile_file: Option<PathBuf>,
+    pub copper_weight: Option<CopperWeight>,
+    pub mask_color: Option<MaskColor>,
+    pub edge_type: Option<EdgeType>,
+    /// 非空，按 [`AuditCheck`] 声明顺序排列、去重；默认全部。
+    pub checks: Vec<AuditCheck>,
+    pub layer: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRequest {
-    pub inputs: Vec<PathBuf>,
+    pub params: AuditParams,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,10 +252,16 @@ pub struct DiffRequest {
     pub new: Vec<PathBuf>,
 }
 
+/// out / format / side / dpi / bbox / force 的含义与 [`RenderRequest`] 相同。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotateRequest {
-    pub inputs: Vec<PathBuf>,
+    pub params: AuditParams,
     pub out: PathBuf,
+    pub format: RenderFormat,
+    pub side: Side,
+    pub dpi: u32,
+    pub bbox: Option<BBoxNm>,
+    pub force: bool,
 }
 
 /// 轴对齐框（nm），x0 < x1 且 y0 < y1，各值 |v| ≤ 2^53−1。
@@ -303,7 +403,7 @@ impl Request {
             }),
             "measure" => Request::Measure(MeasureRequest {
                 inputs: a.paths("inputs")?,
-                only: a.measure_kinds("only")?,
+                only: a.enum_list("only", MeasureKind::from_name)?,
                 layer: a.texts("layer")?,
                 overrides: a.overrides()?,
             }),
@@ -324,16 +424,30 @@ impl Request {
                 })
             }
             "audit" => Request::Audit(AuditRequest {
-                inputs: a.paths("inputs")?,
+                params: audit_params(&mut a)?,
             }),
             "diff" => Request::Diff(DiffRequest {
                 old: a.paths("old")?,
                 new: a.paths("new")?,
             }),
-            "annotate" => Request::Annotate(AnnotateRequest {
-                inputs: a.paths("inputs")?,
-                out: a.path("out")?,
-            }),
+            "annotate" => {
+                // 视图参数先读，audit_params 最后读：缺 profile 的判定在全部参数解析之后
+                let out = a.path("out")?;
+                let format = render_format(&out)?;
+                let side = a.side("side")?;
+                let dpi = a.u32("dpi")?;
+                let bbox = a.bbox("bbox")?;
+                let force = a.flag("force")?;
+                Request::Annotate(AnnotateRequest {
+                    params: audit_params(&mut a)?,
+                    out,
+                    format,
+                    side,
+                    dpi,
+                    bbox,
+                    force,
+                })
+            }
             "doctor" => Request::Doctor,
             "schema" => Request::Schema,
             other => {
@@ -415,6 +529,28 @@ pub(crate) fn json_value(arg: &ArgSpec, value: &Value) -> Result<ArgValue, Comma
 
 fn string_items(value: &Value) -> Option<Vec<&str>> {
     value.as_array()?.iter().map(Value::as_str).collect()
+}
+
+/// audit / annotate 共用参数，按 ArgSpec 顺序读取；全部解析完后才检查 profile 与 profile_file
+/// 至少有一个，所以 CLI 与 MCP 报同一个错误。
+fn audit_params(a: &mut Bound) -> Result<AuditParams, CommandError> {
+    let params = AuditParams {
+        inputs: a.paths("inputs")?,
+        profile: a.choice("profile", ProfileId::from_name)?,
+        profile_file: a.optional_path("profile_file")?,
+        copper_weight: a.choice("copper_weight", CopperWeight::from_name)?,
+        mask_color: a.choice("mask_color", MaskColor::from_name)?,
+        edge_type: a.choice("edge_type", EdgeType::from_name)?,
+        checks: a.enum_list("checks", AuditCheck::from_name)?,
+        layer: a.texts("layer")?,
+        overrides: a.overrides()?,
+    };
+    if params.profile.is_none() && params.profile_file.is_none() {
+        return Err(CommandError::invalid_args(
+            "one of the arguments 'profile' or 'profile_file' is required",
+        ));
+    }
+    Ok(params)
 }
 
 /// out 的扩展名决定渲染格式。
@@ -504,6 +640,14 @@ impl Bound {
         }
     }
 
+    fn optional_path(&mut self, name: &str) -> Result<Option<PathBuf>, CommandError> {
+        match self.take(name)? {
+            (_, Some(ArgValue::Path(path))) => Ok(Some(path)),
+            (_, None) => Ok(None),
+            (arg, Some(_)) => Err(wrong_type(arg)),
+        }
+    }
+
     fn texts(&mut self, name: &str) -> Result<Vec<String>, CommandError> {
         match self.take(name)? {
             (_, Some(ArgValue::Texts(texts))) => Ok(texts),
@@ -568,13 +712,37 @@ impl Bound {
         })
     }
 
-    /// EnumList → MeasureKind：非空，按声明顺序排列并去重。
-    fn measure_kinds(&mut self, name: &str) -> Result<Vec<MeasureKind>, CommandError> {
+    /// Enum → typed 值（from_name 为该枚举的名字解析）；未提供为 None。
+    fn choice<T>(
+        &mut self,
+        name: &str,
+        from_name: fn(&str) -> Option<T>,
+    ) -> Result<Option<T>, CommandError> {
+        let (arg, value) = match self.take(name)? {
+            (_, None) => return Ok(None),
+            (arg, Some(ArgValue::Text(text))) => (arg, text),
+            (arg, Some(_)) => return Err(wrong_type(arg)),
+        };
+        from_name(&value).map(Some).ok_or_else(|| {
+            CommandError::invalid_args(format!(
+                "argument '{}' must be one of: {}, got '{value}'",
+                arg.name,
+                arg.enum_values.join(", ")
+            ))
+        })
+    }
+
+    /// EnumList → typed 值（MeasureKind / AuditCheck）：非空，按声明顺序排列并去重。
+    fn enum_list<T: Ord>(
+        &mut self,
+        name: &str,
+        from_name: fn(&str) -> Option<T>,
+    ) -> Result<Vec<T>, CommandError> {
         let arg = self.spec.arg(name);
         let names = self.texts(name)?;
         let mut kinds = Vec::with_capacity(names.len());
         for kind_name in &names {
-            let kind = MeasureKind::from_name(kind_name).ok_or_else(|| {
+            let kind = from_name(kind_name).ok_or_else(|| {
                 CommandError::invalid_args(format!(
                     "argument '{name}' must be an array of: {}, got '{kind_name}'",
                     arg.map_or(String::new(), |a| a.enum_values.join(", "))
@@ -642,7 +810,10 @@ fn default_value(arg: &ArgSpec, json: &str) -> Result<ArgValue, CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command_spec::{all_commands, find_command, COMMAND_SPECS};
+    use crate::command_spec::{
+        all_commands, find_command, AUDIT_CHECKS, COMMAND_SPECS, COPPER_WEIGHTS, EDGE_TYPES,
+        MASK_COLORS, PROFILE_IDS,
+    };
     use copperlens_model::error::ErrorCode;
     use serde_json::json;
 
@@ -909,6 +1080,173 @@ mod tests {
             .map(|name| Side::from_name(name).unwrap().as_str())
             .collect();
         assert_eq!(sides, side.enum_values);
+
+        let names = |all: &[&'static str]| all.to_vec();
+        assert_eq!(
+            names(&AuditCheck::ALL.map(AuditCheck::as_str)),
+            AUDIT_CHECKS
+        );
+        assert_eq!(names(&ProfileId::ALL.map(ProfileId::as_str)), PROFILE_IDS);
+        assert_eq!(
+            names(&CopperWeight::ALL.map(CopperWeight::as_str)),
+            COPPER_WEIGHTS
+        );
+        assert_eq!(names(&MaskColor::ALL.map(MaskColor::as_str)), MASK_COLORS);
+        assert_eq!(names(&EdgeType::ALL.map(EdgeType::as_str)), EDGE_TYPES);
+        for command in ["audit", "annotate"] {
+            let spec = find_command(command).unwrap();
+            for (arg, values) in [
+                ("profile", PROFILE_IDS),
+                ("copper_weight", COPPER_WEIGHTS),
+                ("mask_color", MASK_COLORS),
+                ("edge_type", EDGE_TYPES),
+                ("checks", AUDIT_CHECKS),
+            ] {
+                assert_eq!(
+                    spec.arg(arg).unwrap().enum_values,
+                    values,
+                    "{command}.{arg}"
+                );
+            }
+        }
+        assert!(AuditCheck::ALL.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(CopperWeight::from_name("1oz"), Some(CopperWeight::Oz1));
+        assert_eq!(ProfileId::from_name("JLCPCB"), None);
+    }
+
+    #[test]
+    fn audit_params_defaults_and_checks_are_sorted_and_deduplicated() {
+        let req = Request::from_mcp(
+            "pcb_audit",
+            &args(json!({"inputs": ["a"], "profile": "pcbway"})),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            Request::Audit(AuditRequest {
+                params: AuditParams {
+                    inputs: vec![PathBuf::from("a")],
+                    overrides: vec![],
+                    profile: Some(ProfileId::Pcbway),
+                    profile_file: None,
+                    copper_weight: None,
+                    mask_color: None,
+                    edge_type: None,
+                    checks: AuditCheck::ALL.to_vec(),
+                    layer: vec![],
+                },
+            })
+        );
+        let req = Request::from_mcp(
+            "pcb_audit",
+            &args(json!({"inputs": ["a"], "profile_file": "p.json",
+                "checks": ["acid_trap", "copper_spacing", "acid_trap"], "copper_weight": "2oz",
+                "mask_color": "black", "edge_type": "vcut"})),
+        )
+        .unwrap();
+        let Request::Audit(AuditRequest { params }) = req else {
+            panic!("not an audit request: {req:?}")
+        };
+        assert_eq!(
+            params.checks,
+            [AuditCheck::CopperSpacing, AuditCheck::AcidTrap]
+        );
+        assert_eq!(
+            (
+                params.profile,
+                params.profile_file.as_deref(),
+                params.copper_weight,
+                params.mask_color,
+                params.edge_type
+            ),
+            (
+                None,
+                Some(Path::new("p.json")),
+                Some(CopperWeight::Oz2),
+                Some(MaskColor::Black),
+                Some(EdgeType::Vcut)
+            )
+        );
+        let req = Request::from_mcp(
+            "pcb_annotate",
+            &args(json!({"inputs": ["a"], "out": "r.PNG", "profile": "oshpark"})),
+        )
+        .unwrap();
+        let Request::Annotate(annotate) = req else {
+            panic!("not an annotate request: {req:?}")
+        };
+        assert_eq!(
+            (
+                annotate.format,
+                annotate.side,
+                annotate.dpi,
+                annotate.bbox,
+                annotate.force,
+                annotate.params.checks.len()
+            ),
+            (RenderFormat::Png, Side::Top, 600, None, false, 6)
+        );
+    }
+
+    #[test]
+    fn audit_params_reject_missing_profile_and_unknown_values() {
+        let missing = "one of the arguments 'profile' or 'profile_file' is required";
+        let cases = [
+            ("pcb_audit", json!({"inputs": ["a"]}), missing),
+            (
+                "pcb_audit",
+                json!({"inputs": ["a"], "profile": null}),
+                missing,
+            ),
+            (
+                "pcb_annotate",
+                json!({"inputs": ["a"], "out": "o.png"}),
+                missing,
+            ),
+            (
+                "pcb_audit",
+                json!({"inputs": ["a"], "profile": "acme"}),
+                "argument 'profile' must be one of: jlcpcb, pcbway, oshpark",
+            ),
+            (
+                "pcb_audit",
+                json!({"inputs": ["a"], "profile": "jlcpcb", "copper_weight": "3oz"}),
+                "argument 'copper_weight' must be one of: 1oz, 2oz",
+            ),
+            (
+                "pcb_audit",
+                json!({"inputs": ["a"], "profile": "jlcpcb", "checks": ["min_width"]}),
+                "argument 'checks' must be an array of: copper_spacing, hole_to_copper, \
+                 copper_to_edge, mask_bridge, silk_over_pad, acid_trap",
+            ),
+            (
+                "pcb_audit",
+                json!({"inputs": ["a"], "profile": "jlcpcb", "checks": []}),
+                "argument 'checks' must not be empty",
+            ),
+            (
+                "pcb_annotate",
+                json!({"inputs": ["a"], "out": "o.svg", "profile": "jlcpcb"}),
+                "argument 'out' must end with .png or .pdf, got 'o.svg'",
+            ),
+        ];
+        for (tool, value, message) in cases {
+            let err = mcp_err(tool, value.clone());
+            assert_eq!(err.code, ErrorCode::InvalidArgs, "{tool} {value}");
+            assert_eq!(err.message, message, "{tool} {value}");
+        }
+
+        // CLI 入口的取值已由 clap 校验；直接组装的 ArgValues 同样按 invalid_args 拒绝
+        let spec = find_command("audit").unwrap();
+        let mut values = ArgValues::new();
+        values.insert("inputs", ArgValue::Paths(vec![PathBuf::from("a")]));
+        values.insert("edge_type", ArgValue::Text("laser".to_owned()));
+        let err = Request::build(spec, values).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgs);
+        assert_eq!(
+            err.message,
+            "argument 'edge_type' must be one of: routed, vcut, got 'laser'"
+        );
     }
 
     /// dispatch 键 = CommandSpec：每个命令（mcp 除外）都能组装出 command_name 相同的 Request；
@@ -924,6 +1262,9 @@ mod tests {
                     other => panic!("unexpected required type {other:?}"),
                 };
                 values.insert(arg.name, value);
+            }
+            if spec.arg("profile").is_some() {
+                values.insert("profile", ArgValue::Text("jlcpcb".to_owned()));
             }
             match Request::build(spec, values) {
                 Ok(req) => assert_eq!(req.command_name(), spec.name),
@@ -948,14 +1289,24 @@ mod tests {
                 json!({"inputs": ["a"], "out": "o.png", "layer": ["l"], "side": "bottom",
                        "dpi": 72, "bbox": "0,0,1,1"}),
             ),
-            ("pcb_annotate", json!({"inputs": ["a"], "out": "o.png"})),
+            (
+                "pcb_audit",
+                json!({"inputs": ["a"], "profile": "jlcpcb", "profile_file": "p.json",
+                       "copper_weight": "1oz", "mask_color": "green", "edge_type": "routed",
+                       "checks": ["mask_bridge"], "layer": ["l"]}),
+            ),
+            (
+                "pcb_annotate",
+                json!({"inputs": ["a"], "out": "o.png", "profile": "jlcpcb",
+                       "profile_file": "p.json", "copper_weight": "1oz", "mask_color": "green",
+                       "edge_type": "routed", "checks": ["mask_bridge"], "layer": ["l"],
+                       "side": "bottom", "dpi": 72, "bbox": "0,0,1,1"}),
+            ),
         ];
         for (tool, value) in full {
             let mut value = value;
-            if tool != "pcb_annotate" {
-                for arg in FILE_OVERRIDE_ARGS {
-                    value[arg.name] = json!(["f.gbr=v"]);
-                }
+            for arg in FILE_OVERRIDE_ARGS {
+                value[arg.name] = json!(["f.gbr=v"]);
             }
             Request::from_mcp(tool, &args(value)).unwrap();
         }
@@ -964,14 +1315,16 @@ mod tests {
 
     #[test]
     fn build_reports_values_the_spec_does_not_declare() {
-        let spec = find_command("audit").unwrap();
+        let spec = find_command("diff").unwrap();
         let mut values = ArgValues::new();
-        values.insert("inputs", ArgValue::Paths(vec![PathBuf::from("a")]));
+        values.insert("old", ArgValue::Paths(vec![PathBuf::from("a")]));
+        values.insert("new", ArgValue::Paths(vec![PathBuf::from("b")]));
         values.insert("layer", ArgValue::Texts(vec![]));
         let err = Request::build(spec, values).unwrap_err();
         assert_eq!(err.code, ErrorCode::Internal);
         let mut values = ArgValues::new();
-        values.insert("inputs", ArgValue::Text("a".to_owned()));
+        values.insert("old", ArgValue::Text("a".to_owned()));
+        values.insert("new", ArgValue::Paths(vec![PathBuf::from("b")]));
         assert_eq!(
             Request::build(spec, values).unwrap_err().code,
             ErrorCode::Internal

@@ -2,4 +2,6 @@ annotate
 a.gbr
 --out
 a.png
+--profile
+jlcpcb
 --json

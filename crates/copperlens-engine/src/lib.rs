@@ -1,4 +1,6 @@
 #[deny(clippy::float_arithmetic)]
+pub mod audit;
+#[deny(clippy::float_arithmetic)]
 pub mod identify;
 #[deny(clippy::float_arithmetic)]
 pub mod ingest;
