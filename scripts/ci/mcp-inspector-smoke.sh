@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # MCP 冒烟：检查 --version，再用 MCP Inspector CLI（第三方客户端，版本写死）驱动 `copperlens mcp`：
 # tools/list（--strict：工具 schema 有可移植性错误时 Inspector 以退出码 6 结束）列出全部 7 个工具，
-# tools/call pcb_audit 返回 isError:true 的 unsupported_command（Inspector 退出码 5 = TOOL_ERROR）。
+# tools/call（Inspector 退出码 5 = TOOL_ERROR，即 isError:true）：仍未实现的 pcb_diff 返回 unsupported_command；
+# pcb_audit 缺 profile / profile_file 返回 invalid_args；带 profile=jlcpcb 走到真实审查路径，输入不存在时返回 input_not_found。
 # Inspector 版本取自 TASK-006 执行时的 `npm view @modelcontextprotocol/inspector version`；
 # 它要求 node ^22.23.4 || ^24.22.1 || >=26.12.1。
 set -euo pipefail
@@ -35,14 +36,22 @@ for tool in pcb_inspect pcb_query pcb_measure pcb_render pcb_audit pcb_diff pcb_
 done
 echo "ok: $INSPECTOR tools/list --strict lists the 7 pcb_* tools"
 
-if call="$(inspector --method tools/call --tool-name pcb_audit --tool-args-json '{"inputs":["x.gbr"]}')"; then
-  status=0
-else
-  status=$?
-fi
-if [ "$status" -ne 5 ] || ! grep -q '"error_code": "unsupported_command"' <<<"$call"; then
-  echo "tools/call pcb_audit: expected isError:true (Inspector exit 5) with unsupported_command, got exit $status:" >&2
-  echo "$call" >&2
-  exit 1
-fi
-echo "ok: $INSPECTOR tools/call pcb_audit -> isError:true unsupported_command"
+# expect_tool_error <tool> <args-json> <error_code>：断言 isError:true（Inspector 退出码 5）且 error_code 一致
+expect_tool_error() {
+  local tool="$1" args="$2" code="$3" call status
+  if call="$(inspector --method tools/call --tool-name "$tool" --tool-args-json "$args")"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [ "$status" -ne 5 ] || ! grep -q "\"error_code\": \"$code\"" <<<"$call"; then
+    echo "tools/call $tool $args: expected isError:true (Inspector exit 5) with $code, got exit $status:" >&2
+    echo "$call" >&2
+    exit 1
+  fi
+  echo "ok: $INSPECTOR tools/call $tool $args -> isError:true $code"
+}
+
+expect_tool_error pcb_diff '{"old":["a.gbr"],"new":["b.gbr"]}' unsupported_command
+expect_tool_error pcb_audit '{"inputs":["x.gbr"]}' invalid_args
+expect_tool_error pcb_audit '{"inputs":["x.gbr"],"profile":"jlcpcb"}' input_not_found
