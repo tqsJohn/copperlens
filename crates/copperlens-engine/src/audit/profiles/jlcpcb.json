@@ -1,0 +1,100 @@
+{
+  "profile_schema": 1,
+  "id": "jlcpcb",
+  "name": "JLCPCB PCB capabilities",
+  "sources": [
+    {"ref": "J1", "url": "https://jlcpcb.com/capabilities/pcb-capabilities", "fetched": "2026-12-19"}
+  ],
+  "rules": [
+    {
+      "check": "copper_spacing",
+      "when": {"copper_weight": "1oz", "layer_count": "1-2"},
+      "threshold": "0.10mm",
+      "source": {"ref": "J1", "snippet": "1- and 2-layer: 0.10 / 0.10 mm (4 / 4 mil)"}
+    },
+    {
+      "check": "copper_spacing",
+      "when": {"copper_weight": "1oz", "layer_count": "4+"},
+      "threshold": "0.09mm",
+      "source": {"ref": "J1", "snippet": "Multilayer: 0.09 / 0.09 mm (3.5 / 3.5 mil)"}
+    },
+    {
+      "check": "copper_spacing",
+      "when": {"copper_weight": "2oz", "layer_count": "2"},
+      "threshold": "0.16mm",
+      "source": {"ref": "J1", "snippet": "2-layer: 0.16 / 0.16 mm (6.5 / 6.5 mil)"}
+    },
+    {
+      "check": "copper_spacing",
+      "when": {"copper_weight": "2oz", "layer_count": "4+"},
+      "threshold": "0.15mm",
+      "source": {"ref": "J1", "snippet": "Multilayer: 0.15 / 0.15 mm (6 / 6 mil)"}
+    },
+    {
+      "check": "hole_to_copper",
+      "when": {"hole_class": "via"},
+      "threshold": "0.2mm",
+      "source": {"ref": "J1", "snippet": "Via hole to Track 0.2mm"}
+    },
+    {
+      "check": "hole_to_copper",
+      "when": {"hole_class": "pth"},
+      "threshold": "0.28mm",
+      "source": {"ref": "J1", "snippet": "PTH to Track 0.28mm 0.35mm is recommended, minimum 0.28mm"}
+    },
+    {
+      "check": "hole_to_copper",
+      "when": {"hole_class": "npth"},
+      "threshold": "0.2mm",
+      "source": {"ref": "J1", "snippet": "NPTH to Track 0.2mm"}
+    },
+    {
+      "check": "hole_to_copper",
+      "when": {"layer_position": "inner", "hole_class": "via"},
+      "threshold": "0.2mm",
+      "source": {"ref": "J1", "snippet": "Inner layer via hole to copper clearance 0.2mm Inner layer PTH pad hole to copper clearance 0.3mm"}
+    },
+    {
+      "check": "hole_to_copper",
+      "when": {"layer_position": "inner", "hole_class": "pth"},
+      "threshold": "0.3mm",
+      "source": {"ref": "J1", "snippet": "Inner layer via hole to copper clearance 0.2mm Inner layer PTH pad hole to copper clearance 0.3mm"}
+    },
+    {
+      "check": "copper_to_edge",
+      "when": {"edge_type": "routed"},
+      "threshold": "0.2mm",
+      "source": {"ref": "J1", "snippet": "Copper clearance from routed board edges: ≧0.2 mm"}
+    },
+    {
+      "check": "copper_to_edge",
+      "when": {"edge_type": "vcut"},
+      "threshold": "0.4mm",
+      "source": {"ref": "J1", "snippet": "Copper clearance from V-cut board edges: ≧0.4 mm"}
+    },
+    {
+      "check": "mask_bridge",
+      "when": {"copper_weight": "1oz", "mask_color": ["green", "red", "yellow", "blue", "purple"]},
+      "threshold": "0.10mm",
+      "source": {"ref": "J1", "snippet": "1oz: Min. pad spacing: 0.10 mm (green, red, yellow, blue, purple)"}
+    },
+    {
+      "check": "mask_bridge",
+      "when": {"copper_weight": "1oz", "mask_color": ["black", "white"]},
+      "threshold": "0.13mm",
+      "source": {"ref": "J1", "snippet": "Min. pad spacing: 0.13 mm (black, white)"}
+    },
+    {
+      "check": "mask_bridge",
+      "when": {"copper_weight": "2oz"},
+      "threshold": "0.20mm",
+      "source": {"ref": "J1", "snippet": "2oz: Min. pad spacing: 0.20 mm (any color)"}
+    },
+    {
+      "check": "silk_over_pad",
+      "threshold": "0.15mm",
+      "severity": "warning",
+      "source": {"ref": "J1", "snippet": "The Minimum Distance Between Pad and Silkscreen is 0.15mm."}
+    }
+  ]
+}
