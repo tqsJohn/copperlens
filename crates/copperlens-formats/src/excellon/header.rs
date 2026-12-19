@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use copperlens_model::attrs::FileAttribute;
 use copperlens_model::decimal::LengthUnit;
 use copperlens_model::diag::{Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX};
-use copperlens_model::drill::{Plating, ZeroMode};
+use copperlens_model::drill::{DrillFunction, Plating, ZeroMode};
 use copperlens_model::graphics::SrcPos;
 use copperlens_model::source::Source;
 
@@ -37,6 +37,8 @@ pub(super) struct Scan<'a> {
     pub claims: Vec<PlatingClaim>,
     /// `; #@! TF.*` 文件属性。
     pub file_attrs: Vec<FileAttribute>,
+    /// `TA.AperFunction` 第三字段给出的钻孔功能（ViaDrill / ComponentDrill），按 tool 号。
+    pub functions: BTreeMap<u32, DrillFunction>,
     /// 不含 `.` 且不全为 0 的坐标数字串的位数分布。
     pub digits: DigitStats,
     /// 第一条依赖格式的语句（tool 定义或坐标）。
@@ -63,11 +65,13 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             decls: Vec::new(),
             claims: Vec::new(),
             file_attrs: Vec::new(),
+            functions: BTreeMap::new(),
             digits: DigitStats::default(),
             first_dependent: None,
             diags: Vec::new(),
         },
         aper_plating: None,
+        aper_function: None,
         type_section: None,
         incremental: None,
         unknown: BTreeMap::new(),
@@ -93,6 +97,8 @@ struct Scanner<'a, 'p> {
     out: Scan<'a>,
     /// `TA.AperFunction` 给出的镀铜状态，作用于随后定义的 tool。
     aper_plating: Option<(Plating, SrcPos)>,
+    /// `TA.AperFunction` 第三字段给出的钻孔功能，作用于随后定义的 tool。
+    aper_function: Option<DrillFunction>,
     /// Altium `;TYPE=` 段。
     type_section: Option<(Plating, SrcPos)>,
     /// 第一次进入增量模式的位置与次数。
@@ -184,9 +190,12 @@ impl<'a> Scanner<'a, '_> {
         self.out.decls.push(Decl { comp, source, pos });
     }
 
-    /// tool 定义：记录 TA.AperFunction 与 `;TYPE=` 段给出的镀铜线索。
+    /// tool 定义：记录 TA.AperFunction 与 `;TYPE=` 段给出的镀铜线索与钻孔功能。
     fn tool_def(&mut self, number: u32, diameter: &'a [u8], select: bool, pos: SrcPos) {
         self.out.first_dependent.get_or_insert(pos);
+        if let Some(function) = self.aper_function {
+            self.out.functions.insert(number, function);
+        }
         for (current, source, detail) in [
             (
                 self.aper_plating,
@@ -262,8 +271,8 @@ impl<'a> Scanner<'a, '_> {
         }
     }
 
-    /// `; #@! TF.<name>,<fields>` → FileAttribute；`TA.AperFunction,Plated|NonPlated,…` 作用于随后定义的
-    /// tool；`TD` / `TD.AperFunction` 清除它。
+    /// `; #@! TF.<name>,<fields>` → FileAttribute；`TA.AperFunction,Plated|NonPlated,<类型>,ViaDrill|ComponentDrill`
+    /// 的镀铜与功能作用于随后定义的 tool；`TD` / `TD.AperFunction` 清除它们。
     fn attribute(&mut self, text: &[u8], pos: SrcPos) {
         let Ok(text) = std::str::from_utf8(text) else {
             return;
@@ -296,8 +305,14 @@ impl<'a> Scanner<'a, '_> {
             });
         } else if name == "TA.AperFunction" {
             self.aper_plating = plating.map(|value| (value, pos));
+            self.aper_function = match fields.get(2).map(String::as_str) {
+                Some("ViaDrill") => Some(DrillFunction::Via),
+                Some("ComponentDrill") => Some(DrillFunction::Component),
+                _ => None,
+            };
         } else if name == "TD" || name == "TD.AperFunction" {
             self.aper_plating = None;
+            self.aper_function = None;
         }
     }
 
@@ -544,6 +559,41 @@ mod tests {
             }
         ));
         assert_eq!(fritzing.digits.count, 0);
+    }
+
+    fn function_of(text: &[u8], tool: u32) -> Option<DrillFunction> {
+        scan_text(text).functions.get(&tool).copied()
+    }
+
+    #[test]
+    fn aper_function_via_drill() {
+        let text = b"M48\nMETRIC\n; #@! TA.AperFunction,Plated,PTH,ViaDrill\nT1C0.300\n%\nM30\n";
+        assert_eq!(function_of(text, 1), Some(DrillFunction::Via));
+    }
+
+    #[test]
+    fn aper_function_component_drill() {
+        let text =
+            b"M48\nMETRIC\n; #@! TA.AperFunction,Plated,PTH,ComponentDrill\nT1C1.000\n%\nM30\n";
+        assert_eq!(function_of(text, 1), Some(DrillFunction::Component));
+    }
+
+    #[test]
+    fn aper_function_without_third_field_is_none() {
+        let text = b"M48\nMETRIC\n; #@! TA.AperFunction,Plated,PTH\nT1C0.300\n%\nM30\n";
+        let scan = scan_text(text);
+        assert!(scan.functions.is_empty());
+        // 镀铜线索照常记录
+        assert_eq!(scan.claims.len(), 1);
+        assert_eq!(scan.claims[0].value, Plating::Plated);
+    }
+
+    #[test]
+    fn aper_function_cleared_by_td() {
+        let text = b"M48\nMETRIC\n; #@! TA.AperFunction,Plated,PTH,ViaDrill\nT1C0.300\n\
+                     ; #@! TD\nT2C0.400\n%\nM30\n";
+        assert_eq!(function_of(text, 1), Some(DrillFunction::Via));
+        assert_eq!(function_of(text, 2), None);
     }
 
     #[test]
