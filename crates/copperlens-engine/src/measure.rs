@@ -45,7 +45,7 @@ pub mod config;
 pub mod budget;
 
 mod annular;
-mod spacing;
+pub(crate) mod spacing;
 mod uncertain;
 mod width;
 
@@ -249,6 +249,11 @@ impl MinTracker {
             0
         };
         Some(Length::new(interval, d_nm, best.method, location, evidence))
+    }
+
+    /// 最小 lower2（audit 阈值模式用；upper2 为 UNBOUNDED2 时 finish 不可用）。
+    pub(crate) fn lower2(&self) -> Option<i128> {
+        self.lower2
     }
 }
 

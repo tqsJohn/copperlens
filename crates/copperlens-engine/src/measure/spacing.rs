@@ -58,7 +58,7 @@ pub(super) use copperlens_geom::spacing::region_needs_fill;
 const START_RADIUS: i64 = 1 << 16;
 
 /// 线距的输入：一层展开后的图元、该层的 region_fill 覆盖与 compose 的输出形状（布尔路径用）。
-pub(super) struct SpacingInput<'a> {
+pub(crate) struct SpacingInput<'a> {
     pub layer_path: &'a str,
     pub items: &'a [Item],
     pub region_fill: Option<RegionFill>,
@@ -301,7 +301,7 @@ fn pair_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Overflo
 
 /// 一对基元的间隙候选（2 倍缩放单位）：近似间隙 G = max(0, X − d_a − d_b)，真实值 ∈
 /// [max(0, G − E), G + E]，E = 2·(e_a + e_b)。
-fn pair_candidate(
+pub(crate) fn pair_candidate(
     input: &SpacingInput<'_>,
     prims: &[Prim],
     i: usize,

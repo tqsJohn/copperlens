@@ -27,6 +27,7 @@ pub mod legend_gate;
 pub mod mask_gate;
 pub mod prepare;
 pub mod profile;
+pub mod threshold_spacing;
 
 use copperlens_geom::flatten::FLATTEN_TOLERANCE_NM;
 use copperlens_model::diag::{assign_ids, sort_diagnostics, Diagnostic};
