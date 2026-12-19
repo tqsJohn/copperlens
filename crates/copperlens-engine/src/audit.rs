@@ -29,6 +29,7 @@ pub mod prepare;
 pub mod profile;
 pub mod threshold_spacing;
 
+use copperlens_geom::expand::WorkMeter;
 use copperlens_geom::flatten::FLATTEN_TOLERANCE_NM;
 use copperlens_model::diag::{assign_ids, sort_diagnostics, Diagnostic};
 use copperlens_spec::envelope::{CommandError, CommandOutput};
@@ -40,7 +41,7 @@ use self::findings::{AuditData, Scope, ScopeReport, ScopeResult};
 use self::judge::THRESHOLD_NOT_PROVIDED;
 use self::prepare::prepare;
 use self::profile::Profile;
-use crate::load::{load_board, LoadedBoard};
+use crate::load::{load_board, ExpandedLayers, LoadedBoard};
 use crate::measure::budget::Limits;
 
 /// [`evaluate`] 的结果：diagnostics 未排序、未分配 id（由调用方并入 load 诊断后统一处理）。
@@ -48,6 +49,10 @@ use crate::measure::budget::Limits;
 pub struct AuditEvaluation {
     pub data: AuditData,
     pub diagnostics: Vec<Diagnostic>,
+    /// 本次已展开（已计入 expand_meter）的层的图元，键为 layer path（annotate 交给 render 复用）。
+    pub expanded: ExpandedLayers,
+    /// 一条命令唯一的包级展开 meter（annotate 交给 render 继续计费）。
+    pub expand_meter: WorkMeter,
 }
 
 /// `copperlens audit` / `pcb_audit`。
@@ -59,17 +64,18 @@ pub fn run(req: &AuditRequest) -> Result<CommandOutput, CommandError> {
 pub fn run_with_limits(req: &AuditRequest, limits: &Limits) -> Result<CommandOutput, CommandError> {
     let profile = profile::resolve(&req.params)?;
     let loaded = load_board(&req.params.inputs, &req.params.overrides)?;
-    let eval = evaluate(&loaded, &req.params, &profile, limits)?;
+    let AuditEvaluation {
+        data,
+        diagnostics: found,
+        ..
+    } = evaluate(&loaded, &req.params, &profile, limits)?;
     let LoadedBoard {
         mut diagnostics, ..
     } = loaded;
-    diagnostics.extend(eval.diagnostics);
+    diagnostics.extend(found);
     sort_diagnostics(&mut diagnostics);
     assign_ids(&mut diagnostics);
-    Ok(
-        CommandOutput::new(&eval.data, diagnostics)?
-            .with_flatten_tolerance_nm(FLATTEN_TOLERANCE_NM),
-    )
+    Ok(CommandOutput::new(&data, diagnostics)?.with_flatten_tolerance_nm(FLATTEN_TOLERANCE_NM))
 }
 
 /// 对已加载的包运行 params.checks（annotate 复用）：
@@ -115,8 +121,17 @@ pub fn evaluate(
         reports.push((check, scopes));
     }
     let data = findings::assemble(profile, &context, reports)?;
+    let (expand_meter, mut expanded) = budget.into_expansion();
+    for layer in pkg.copper.into_iter().chain(pkg.masks).chain(pkg.legends) {
+        let path = layer.path.to_owned();
+        if let Some(items) = layer.into_expanded() {
+            expanded.entry(path).or_insert(items);
+        }
+    }
     Ok(AuditEvaluation {
         data,
         diagnostics: diags,
+        expanded,
+        expand_meter,
     })
 }

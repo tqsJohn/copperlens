@@ -70,6 +70,19 @@ pub struct PreparedLayer<'b> {
     pub geometry: LayerGeometry<'b>,
     /// 本层结算的合成 tick（未合成为 0）。
     pub compose_ticks: u64,
+    /// 已展开但几何不是 Ready（展开被阻断、准入拒绝或合成被阻断）时保留的展开结果；只在本模块内
+    /// 写入。
+    pub spare: Option<ResultValue<Vec<Item>>>,
+}
+
+impl PreparedLayer<'_> {
+    /// 本层已展开（已计入包级展开 meter）的图元：Ready 时为其 items，否则为 spare；未展开为 None。
+    pub fn into_expanded(self) -> Option<ResultValue<Vec<Item>>> {
+        match self.geometry {
+            LayerGeometry::Ready { items, .. } => Some(ResultValue::Known(items)),
+            LayerGeometry::Blocked | LayerGeometry::Skipped => self.spare,
+        }
+    }
 }
 
 /// 层几何。
@@ -317,22 +330,25 @@ impl<'b> Pending<'b> {
             region_fill: self.region_fill,
             geometry: LayerGeometry::Skipped,
             compose_ticks: 0,
+            spare: None,
         };
         if self.needed() {
-            (out.geometry, out.compose_ticks) = self.compose(stage, upstream, budget, diags);
+            (out.geometry, out.compose_ticks, out.spare) =
+                self.compose(stage, upstream, budget, diags);
         }
         out
     }
 
-    /// 展开、准入、合成、结算；返回几何与本层结算的合成 tick。失败时为 Blocked（阻断诊断已推入）；
-    /// 准入通过但 compose 的 shapes 被阻断时同样结算合成 tick（与 measure 一致）。
+    /// 展开、准入、合成、结算；返回几何、本层结算的合成 tick，以及已展开但几何不是 Ready 时的展开
+    /// 结果（见 [`PreparedLayer::spare`]）。失败时为 Blocked（阻断诊断已推入）；准入通过但 compose 的
+    /// shapes 被阻断时同样结算合成 tick（与 measure 一致）。
     fn compose(
         self,
         stage: Stage,
         upstream: &[Diagnostic],
         budget: &mut AuditBudget,
         diags: &mut Vec<Diagnostic>,
-    ) -> (LayerGeometry<'b>, u64) {
+    ) -> (LayerGeometry<'b>, u64, Option<ResultValue<Vec<Item>>>) {
         let layer = self.layer;
         let path = layer.path.as_str();
         let outputs = self.outputs;
@@ -348,7 +364,7 @@ impl<'b> Pending<'b> {
                 )
                 .with_span(file_start(path));
                 diags.push(d.blocking(outputs));
-                return (LayerGeometry::Blocked, 0);
+                return (LayerGeometry::Blocked, 0, None);
             }
         };
         let refused = match stage {
@@ -357,7 +373,7 @@ impl<'b> Pending<'b> {
         };
         if let Some(d) = refused {
             diags.push(d.blocking(outputs));
-            return (LayerGeometry::Blocked, 0);
+            return (LayerGeometry::Blocked, 0, None);
         }
         let stream = match &doc.geometry {
             ResultValue::Known(stream) => stream,
@@ -371,7 +387,7 @@ impl<'b> Pending<'b> {
                 )
                 .with_span(file_start(path));
                 diags.push(d.blocking(outputs));
-                return (LayerGeometry::Blocked, 0);
+                return (LayerGeometry::Blocked, 0, None);
             }
         };
         let expanded = expand::expand_layer_metered(
@@ -393,7 +409,7 @@ impl<'b> Pending<'b> {
                 )
                 .with_span(file_start(path));
                 diags.push(d.blocking(outputs));
-                return (LayerGeometry::Blocked, 0);
+                return (LayerGeometry::Blocked, 0, Some(ResultValue::Blocked(ids)));
             }
         };
         let cost = layer_cost(&items, false, budget.limits());
@@ -407,7 +423,7 @@ impl<'b> Pending<'b> {
                 &limits,
                 outputs,
             ));
-            return (LayerGeometry::Blocked, 0);
+            return (LayerGeometry::Blocked, 0, Some(ResultValue::Known(items)));
         }
         let composed = compose_layer(
             &items,
@@ -423,14 +439,21 @@ impl<'b> Pending<'b> {
             }
             diags.push(d);
         }
-        let geometry = match composed.shapes {
-            ResultValue::Known(shapes) => LayerGeometry::Ready {
-                stream,
-                items,
-                shapes,
-            },
-            ResultValue::Blocked(_) => LayerGeometry::Blocked,
-        };
-        (geometry, ticks)
+        match composed.shapes {
+            ResultValue::Known(shapes) => (
+                LayerGeometry::Ready {
+                    stream,
+                    items,
+                    shapes,
+                },
+                ticks,
+                None,
+            ),
+            ResultValue::Blocked(_) => (
+                LayerGeometry::Blocked,
+                ticks,
+                Some(ResultValue::Known(items)),
+            ),
+        }
     }
 }

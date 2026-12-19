@@ -109,7 +109,8 @@ struct Centerline<'a> {
     non_draw: bool,
 }
 
-/// 展开唯一的 Profile 层并取中心线；失败时返回 board scope 的结果（阻断诊断已推入 diags）。
+/// 展开唯一的 Profile 层并取中心线；失败时返回 board scope 的结果（阻断诊断已推入 diags）。展开结果
+/// （Known 或 Blocked）经 [`AuditBudget::keep_expanded`] 留给后续阶段复用。
 fn centerline<'a>(
     layer: &'a BoardLayer,
     budget: &mut AuditBudget,
@@ -124,11 +125,14 @@ fn centerline<'a>(
     let items = match expanded.items {
         ResultValue::Known(items) => items,
         ResultValue::Blocked(ids) => {
+            budget.keep_expanded(path, ResultValue::Blocked(ids.clone()));
             diags.push(geometry_blocked(path, &ids));
             return Err(ScopeResult::Blocked);
         }
     };
-    match Centerline::new(path, &items) {
+    let edge = Centerline::new(path, &items);
+    budget.keep_expanded(path, ResultValue::Known(items));
+    match edge {
         Ok(Some(edge)) => Ok(edge),
         Ok(None) => Err(ScopeResult::NotApplicable("no_profile_centerline")),
         Err(Overflow) => {

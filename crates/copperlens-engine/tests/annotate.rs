@@ -452,3 +452,85 @@ fn annotate_is_deterministic() {
     assert_eq!(first, second);
     assert_eq!(first_bytes, second_bytes);
 }
+
+/// 矩形描边的 Profile 层（4.6 格式，坐标即 nm），extra 追加在描边之后。
+fn profile_layer(extra: &str) -> String {
+    format!(
+        "%TF.FileFunction,Profile,NP*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n%ADD10C,0.1*%\nD10*\n\
+         X-2000000Y-2000000D02*\nX10000000Y-2000000D01*\nX10000000Y10000000D01*\n\
+         X-2000000Y10000000D01*\nX-2000000Y-2000000D01*\n{extra}M02*\n"
+    )
+}
+
+/// 零尺寸孔径 D11 flash 的铜层与矩形 Profile 层（与 rv-s2/corr/zsa 同构）。
+fn zero_size_package(dir: &Path, profile_extra: &str) -> Vec<PathBuf> {
+    vec![
+        write(
+            dir,
+            "top.gbr",
+            &copper(
+                "%ADD10C,0.5*%\n%ADD11C,0*%\nD10*\nX0Y0D03*\nX800000Y0D03*\nD11*\nX5000000Y5000000D03*\n",
+            ),
+        ),
+        write(dir, "edge.gbr", &profile_layer(profile_extra)),
+    ]
+}
+
+fn zero_size_diags(out: &Value) -> Vec<&Value> {
+    out["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "geom_zero_size_aperture")
+        .collect()
+}
+
+#[test]
+fn annotate_expansion_diagnostics_are_not_duplicated() {
+    let dir = scratch();
+    let inputs = zero_size_package(dir.path(), "");
+    let req = annotate_request(
+        params(inputs, profile(dir.path(), "0.1mm")),
+        dir.path().join("review.png"),
+        Side::Top,
+        254,
+    );
+    let out = annotate_json(&req);
+    assert_eq!(zero_size_diags(&out).len(), 1, "{out:#}");
+    assert!(
+        out["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| !d["id"].as_str().unwrap().ends_with("#2")),
+        "{out:#}"
+    );
+}
+
+#[test]
+fn annotate_profile_expansion_is_reused() {
+    let dir = scratch();
+    let inputs = zero_size_package(dir.path(), "%ADD12C,0*%\nD12*\nX0Y5000000D03*\n");
+    let profile_file = write(
+        dir.path(),
+        "edge-profile.json",
+        r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[{"check":"copper_to_edge","when":{},"threshold":"0.2mm"}]}"#,
+    );
+    let params = AuditParams {
+        checks: vec![AuditCheck::CopperToEdge],
+        ..params(inputs, profile_file)
+    };
+    let req = annotate_request(params, dir.path().join("review.png"), Side::Top, 254);
+    let out = annotate_json(&req);
+    let on_profile: Vec<&Value> = zero_size_diags(&out)
+        .into_iter()
+        .filter(|d| {
+            d["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["path"].as_str().unwrap().ends_with("edge.gbr"))
+        })
+        .collect();
+    assert_eq!(on_profile.len(), 1, "{out:#}");
+}
