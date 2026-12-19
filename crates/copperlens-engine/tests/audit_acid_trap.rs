@@ -7,12 +7,22 @@
 //!
 //! - C1 短边：G36 region 整体为 L 形，恰含 1 个空气侧 90° 的凹角，各边每 7 µm 一个顶点、交替 0 / 30 nm
 //!   的外法向偏移。θ = 170deg 时只有凹角处 1 条 fail，长边上 0 条 fail；θ = 60deg 时 0 fail、0 uncertain；
+//! - C1b 锯齿 / C1c 台阶（MNT-008）：C1b 为 L 形 region，凹角两侧各 28 µm 沿用 C1 的稀疏顶点，其余
+//!   边段每 56 nm 一个顶点、交替 0 / 100 nm 外偏；θ = 170deg 时只有凹角处 1 条 fail，θ = 60deg 时
+//!   0 fail、0 uncertain。C1c 为直角三角形 region，斜边由 56 nm × 56 nm 台阶构成；θ = 170deg 时 0 fail、
+//!   0 uncertain。两者都另以逐边方向的反向对照证明语料能区分走窗与逐边估计（逐边误报 > 100）；
 //! - C2 圆弧弦：0.25 mm 走线以 90° 接入直径 0.6 / 1.0 / 2.0 mm 的圆焊盘，另有 G75 凹圆弧缺口（半径
-//!   0.5 mm）的 region。θ = 60deg 时 0 fail（uncertain 计数打印、不断言）；
+//!   0.5 mm）的 region。θ = 60deg 时 0 fail、0 uncertain；
 //! - C3 45° 拐角：线宽 0.15 / 0.25 / 0.5 mm、段长 ≥ 1 mm 的折线，内角空气侧 135°。θ = 90deg 时 0 fail、
 //!   0 uncertain；θ = 179.9deg 时每个拐角恰 1 条 fail 且 |measured.value − α_true| ≤ 1_800_000；
 //! - C4 真酸角：两条 0.2 mm、长约 2 mm 的走线自同一起点沿 (1,0) 与 (12,5) / (4,3) / (1,1) / (3,4) 发散。
-//!   θ = 60deg 时四个楔角全部 fail，且 |measured.value − α_true| ≤ 1_800_000。
+//!   θ = 60deg 时四个楔角全部 fail，且 |measured.value − α_true| ≤ 1_800_000；
+//! - C5 / C6 小半径曲线（COR-006）：C5 为 0.1 mm 走线接 Ø0.3 mm 焊盘（真值 109.4712°，θ = 110deg），
+//!   C6 为 R = 0.15 mm 圆弧接直边（真值 45°，θ = 46deg）。交点处恰 1 条 finding，区间含真值、在
+//!   (0°, 180°) 内、不是 window_on_curve，宽度 ≤ 4 + 4·DIR + 4·(DIR + 2_583_015)（两侧 R_prefix =
+//!   150 µm）；
+//! - 小曲线：region 上边接 12 µm 走线，两个交点的前缀都含 R = 6 µm 端帽（L + 2δ ≥ 2R），θ = 60deg 时
+//!   都是 uncertain(window_on_curve)、区间 [0°, 180°]，0 fail。
 //!
 //! α_true = angle_bracket_udeg 作用于构造方向向量所得区间的中点。L_min = 128 通过 ⇔ 以上断言全部成立。
 //! 复测命令：`cargo test -p copperlens-engine --test audit_acid_trap --locked -- --nocapture`。
@@ -308,6 +318,206 @@ fn c4_true_acid_traps() -> (String, Vec<Wedge>) {
     (s, wedges)
 }
 
+/// C5 via：Ø0.3 mm 焊盘在原点 flash，0.1 mm 走线自 (0, 0) 画到 (1 mm, 0)（铜层逐字取自 rv-s2 的
+/// dd2/acid/via）。走线边与焊盘圆的交点 (√(150² − 50²) µm, ±50 µm)，空气侧真值
+/// 90° + asin(1/3) ≈ 109.471220°。
+fn c5_via() -> String {
+    String::from("%ADD10C,0.3*%\n%ADD11C,0.1*%\nD10*\nX0Y0D03*\nD11*\nX0Y0D02*\nX1000000Y0D01*\n")
+}
+
+/// C5 的两个交点（nm，取整）。
+const C5_JOINTS: [(i64, i64); 2] = [(141_421, 50_000), (141_421, -50_000)];
+
+/// C5 真值 109.4712206…°（µdeg）的整数下界与上界。
+const C5_TRUE_UDEG: (i64, i64) = (109_471_220, 109_471_221);
+
+/// C6 a150：region 自 (0, 0) 沿圆心 (0.15 mm, 0) 的 R = 0.15 mm 顺时针圆弧（G75 + G02）到
+/// (0.15 mm, 0.15 mm)，再接直边（铜层逐字取自 rv-s2 的 dd2/acid/a150）。(0, 0) 处圆弧切线 (0, 1)
+/// 与直边 (−1, 1) 之间的空气侧真值 45°。
+fn c6_a150() -> String {
+    String::from(
+        "G75*\nG36*\nX0Y0D02*\nG02*\nX150000Y150000I150000J0D01*\nG01*\nX2000000Y150000D01*\nX2000000Y-2000000D01*\nX-2000000Y-2000000D01*\nX-2000000Y1000000D01*\nX-1000000Y1000000D01*\nX0Y0D01*\nG37*\n",
+    )
+}
+
+/// C5 / C6 的区间宽度上界：4 + 4·DIR + 4·(DIR + 2_583_015)，即两侧都按 R_prefix = 150 µm 计。
+const C56_WIDTH_MAX: i64 = 4 + 4 * ACID_DIR_ERR_UDEG + 4 * (ACID_DIR_ERR_UDEG + 2_583_015);
+
+/// 距 at ≤ 2 µm 的 findings。
+fn near(out: &Value, at: (i64, i64)) -> Vec<&Value> {
+    findings(out)
+        .iter()
+        .filter(|f| dist2(location(f), at) <= i128::from(2 * UM) * i128::from(2 * UM))
+        .collect()
+}
+
+/// 曲线边界上一个交点的断言：恰 1 条 finding，区间含真值 [t_lo, t_hi]、在 (0, 180°) 内、不是
+/// window_on_curve，宽度 ≤ C56_WIDTH_MAX。
+fn curve_joint_check(
+    name: &str,
+    out: &Value,
+    at: (i64, i64),
+    truth: (i64, i64),
+) -> Result<(), String> {
+    let found = near(out, at);
+    if found.len() != 1 {
+        return Err(format!(
+            "{name}: expected exactly 1 finding within 2 µm of {at:?}, got {}",
+            found.len()
+        ));
+    }
+    let f = found[0];
+    let m = &f["measured"];
+    let (lower, upper) = (m["lower"].as_i64().unwrap(), m["upper"].as_i64().unwrap());
+    if !(lower <= truth.0 && upper >= truth.1) {
+        return Err(format!(
+            "{name}: [{lower}, {upper}] does not contain the true angle {truth:?}"
+        ));
+    }
+    if !(0 < lower && upper < 180_000_000) {
+        return Err(format!(
+            "{name}: [{lower}, {upper}] is not inside (0, 180°)"
+        ));
+    }
+    if upper - lower > C56_WIDTH_MAX {
+        return Err(format!("{name}: width {} > {C56_WIDTH_MAX}", upper - lower));
+    }
+    let reasons = m["uncertain_reasons"].as_array().unwrap();
+    if reasons.iter().any(|r| r == "window_on_curve") {
+        return Err(format!("{name}: unexpected window_on_curve"));
+    }
+    Ok(())
+}
+
+/// 小曲线语料：1 mm × 1 mm 逆时针 region（上边 y = 1 mm）加 12 µm 走线自 region 内 3 µm 处
+/// (0.5 mm, 0.997 mm) 沿 +y 画到 (0.5 mm, 2 mm)。走线边与 region 上边的两个交点都是 90° 凹角，
+/// 两侧前缀都与 R = 6 µm 的起点端帽相交，L + 2δ = 13_520 nm ≥ 2R：window_on_curve。
+fn small_curve() -> String {
+    let mut s = region_body(&[(0, 0), (MM, 0), (MM, MM), (0, MM)]);
+    s.push_str("%ADD40C,0.012*%\nD40*\nX500000Y997000D02*\nX500000Y2000000D01*\n");
+    s
+}
+
+/// 小曲线语料的两个交点（nm）。
+const SMALL_CURVE_JOINTS: [(i64, i64); 2] = [(494_000, MM), (506_000, MM)];
+
+/// 逆时针顶点序列的 G36 region（nm 坐标，首点 D02，回到首点闭合）。
+fn region_body(pts: &[(i64, i64)]) -> String {
+    let mut s = String::from("G36*\n");
+    s.push_str(&format!("{}D02*\n", pt(pts[0].0, pts[0].1)));
+    for &(x, y) in pts.iter().skip(1).chain(&pts[..1]) {
+        s.push_str(&format!("{}D01*\n", pt(x, y)));
+    }
+    s.push_str("G37*\n");
+    s
+}
+
+/// 一段轴向直边的顶点：自 a（含）到 b（不含），每 step 一个，自段起点计的序号 k 为奇数时向外法向
+/// （逆时针轮廓的前进方向右侧）偏移 off。
+fn edge_piece(a: (i64, i64), b: (i64, i64), step: i64, off: i64, out: &mut Vec<(i64, i64)>) {
+    let len = (b.0 - a.0).abs() + (b.1 - a.1).abs();
+    assert_eq!(len % step, 0, "piece length must be a multiple of the step");
+    let d = ((b.0 - a.0).signum(), (b.1 - a.1).signum());
+    let normal = (d.1, -d.0);
+    for k in 0..len / step {
+        let o = if k % 2 == 1 { off } else { 0 };
+        out.push((
+            a.0 + d.0 * step * k + normal.0 * o,
+            a.1 + d.1 * step * k + normal.1 * o,
+        ));
+    }
+}
+
+/// C1b 的凹角（nm）。
+const C1B_CORNER: (i64, i64) = (112 * UM, 112 * UM);
+
+/// C1b 锯齿：L 形 region（外框 224 µm、缺口 112 µm），逆时针角点 (0,0) → (224,0) → (224,112) →
+/// C1B_CORNER → (112,224) → (0,224)（µm），唯一凹角在 C1B_CORNER，空气侧 90°。凹角两侧各 28 µm 为
+/// 稀疏段（每 7 µm 一个顶点，距凹角 7 µm 序号为奇数时外偏 30 nm，同 C1）；其余边段为密集段（每 56 nm
+/// 一个顶点，自段起点计的序号为奇数时外偏 100 nm < δ），凸角与 28 µm 过渡点不偏移。
+fn c1b_sawtooth() -> Vec<(i64, i64)> {
+    let (dense, sparse) = ((56, 100), (7 * UM, 30));
+    let pieces = [
+        ((0, 0), (224 * UM, 0), dense),
+        ((224 * UM, 0), (224 * UM, 112 * UM), dense),
+        ((224 * UM, 112 * UM), (140 * UM, 112 * UM), dense),
+        // 序号 k 自 28 µm 过渡点起算，k 与距凹角的 7 µm 序号 4 − k 同奇偶
+        ((140 * UM, 112 * UM), C1B_CORNER, sparse),
+        (C1B_CORNER, (112 * UM, 140 * UM), sparse),
+        ((112 * UM, 140 * UM), (112 * UM, 224 * UM), dense),
+        ((112 * UM, 224 * UM), (0, 224 * UM), dense),
+        ((0, 224 * UM), (0, 0), dense),
+    ];
+    let mut pts = Vec::new();
+    for (a, b, (step, off)) in pieces {
+        edge_piece(a, b, step, off, &mut pts);
+    }
+    pts
+}
+
+/// C1c 台阶：直角三角形 region（直角边 112 µm），逆时针 (0,0) → (112 µm, 0) → 斜边 → (0, 112 µm)；
+/// 斜边由 56 nm × 56 nm 台阶构成（先 +y 后 −x），台阶外角偏离真实斜边 56/√2 ≈ 39.6 nm。
+fn c1c_staircase() -> Vec<(i64, i64)> {
+    let mut pts = vec![(0, 0)];
+    let (mut x, mut y) = (112 * UM, 0);
+    while x > 0 {
+        pts.push((x, y));
+        pts.push((x, y + 56));
+        x -= 56;
+        y += 56;
+    }
+    pts.push((0, 112 * UM));
+    pts
+}
+
+/// 逐边估计的反向对照：相邻两条边 u = p_{i+1} − p_i、w = p_{i−1} − p_i，统计 cross(w, u) > 0（凹）
+/// 且夹角上界 < 170° 的顶点数。
+fn naive_false_fails(pts: &[(i64, i64)]) -> usize {
+    let n = pts.len();
+    (0..n)
+        .filter(|&i| {
+            let p = pts[i];
+            let (a, b) = (pts[(i + 1) % n], pts[(i + n - 1) % n]);
+            let u = (i128::from(a.0 - p.0), i128::from(a.1 - p.1));
+            let w = (i128::from(b.0 - p.0), i128::from(b.1 - p.1));
+            let concave = w.0 * u.1 - w.1 * u.0 > 0;
+            concave && angle_bracket_udeg(u, w).expect("non-zero edges").1 < 170_000_000
+        })
+        .count()
+}
+
+/// 单凹角语料的断言（逻辑同 c1_check，凹角作参数）：170deg 下恰 1 条 fail 且在凹角处；60deg 下 0 fail、
+/// 0 uncertain。
+fn notch_check(label: &str, corner: (i64, i64), at170: &Value, at60: &Value) -> Result<(), String> {
+    let fails = with_verdict(at170, "fail");
+    let at_corner = fails
+        .iter()
+        .filter(|f| dist2(location(f), corner) <= i128::from(UM) * i128::from(UM))
+        .count();
+    if fails.len() != 1 || at_corner != 1 {
+        return Err(format!(
+            "{label} θ=170deg: expected exactly 1 fail at the notch corner, got {} fail(s), {at_corner} at the corner",
+            fails.len()
+        ));
+    }
+    let (f60, u60) = (
+        with_verdict(at60, "fail").len(),
+        with_verdict(at60, "uncertain").len(),
+    );
+    if f60 != 0 || u60 != 0 {
+        return Err(format!(
+            "{label} θ=60deg: expected 0 fail / 0 uncertain, got {f60} / {u60}"
+        ));
+    }
+    Ok(())
+}
+
+/// 带 measured.uncertain_reasons 的报告行。
+fn curve_row(case: &str, f: Option<&Value>) -> String {
+    let reasons = f.map_or(Value::Null, |f| f["measured"]["uncertain_reasons"].clone());
+    format!("{} uncertain_reasons={reasons}", row(case, None, f))
+}
+
 // ---------------------------------------------------------------------------
 // 报告
 
@@ -486,10 +696,8 @@ fn acid_corpus_arc_chords() {
     let out = audit_layer(&c2_arc_chords(), "60deg");
     let fails = with_verdict(&out, "fail");
     assert!(fails.is_empty(), "{out}");
-    println!(
-        "C2 θ=60deg uncertain = {}",
-        with_verdict(&out, "uncertain").len()
-    );
+    assert_eq!(with_verdict(&out, "uncertain").len(), 0, "{out}");
+    assert_eq!(out["data"]["checks"][0]["counts"]["uncertain"], 0, "{out}");
 }
 
 #[test]
@@ -507,6 +715,63 @@ fn acid_corpus_true_acid_traps() {
     for f in findings(&out) {
         assert_eq!(f["measured"]["uncertain"], false, "{f}");
     }
+}
+
+#[test]
+fn acid_corpus_small_radius_curves() {
+    let c5 = audit_layer(&c5_via(), "110deg");
+    for (i, &at) in C5_JOINTS.iter().enumerate() {
+        curve_joint_check(&format!("C5 joint {i}"), &c5, at, C5_TRUE_UDEG)
+            .unwrap_or_else(|e| panic!("{e}\n{c5}"));
+    }
+    let c6 = audit_layer(&c6_a150(), "46deg");
+    curve_joint_check("C6", &c6, (0, 0), (45_000_000, 45_000_000))
+        .unwrap_or_else(|e| panic!("{e}\n{c6}"));
+}
+
+#[test]
+fn acid_window_on_small_curve_is_uncertain() {
+    let out = audit_layer(&small_curve(), "60deg");
+    for at in SMALL_CURVE_JOINTS {
+        let found: Vec<&Value> = findings(&out)
+            .iter()
+            .filter(|f| dist2(location(f), at) <= i128::from(UM) * i128::from(UM))
+            .collect();
+        assert_eq!(found.len(), 1, "{at:?}\n{out}");
+        let f = found[0];
+        let m = &f["measured"];
+        assert_eq!(f["verdict"], "uncertain", "{f}");
+        assert_eq!(m["uncertain"], true, "{f}");
+        let reasons = m["uncertain_reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "window_on_curve"), "{f}");
+        assert_eq!(m["lower"], 0, "{f}");
+        assert_eq!(m["upper"], 180_000_000, "{f}");
+    }
+    assert!(with_verdict(&out, "fail").is_empty(), "{out}");
+}
+
+#[test]
+fn acid_corpus_nm_sawtooth() {
+    let pts = c1b_sawtooth();
+    let naive = naive_false_fails(&pts);
+    assert!(naive > 100, "per-edge false fails = {naive}");
+    let body = region_body(&pts);
+    let (at170, at60) = (audit_layer(&body, "170deg"), audit_layer(&body, "60deg"));
+    notch_check("C1b", C1B_CORNER, &at170, &at60)
+        .unwrap_or_else(|e| panic!("{e}\n{at170}\n{at60}"));
+}
+
+#[test]
+fn acid_corpus_nm_staircase() {
+    let pts = c1c_staircase();
+    let naive = naive_false_fails(&pts);
+    assert!(naive > 100, "per-edge false fails = {naive}");
+    let out = audit_layer(&region_body(&pts), "170deg");
+    let (fails, uncertain) = (
+        with_verdict(&out, "fail").len(),
+        with_verdict(&out, "uncertain").len(),
+    );
+    assert_eq!((fails, uncertain), (0, 0), "{out}");
 }
 
 #[test]
@@ -583,6 +848,38 @@ fn acid_corpus_report() {
     }
     lines.push(summary("C4 θ=60deg", &c4));
     verdicts.push(("C4", c4_check(&wedges, &c4)));
+
+    let c5 = audit_layer(&c5_via(), "110deg");
+    for (i, &at) in C5_JOINTS.iter().enumerate() {
+        lines.push(curve_row(
+            &format!("C5 via joint {i} θ=110deg"),
+            near(&c5, at).first().copied(),
+        ));
+    }
+    lines.push(summary("C5 θ=110deg", &c5));
+    let c6 = audit_layer(&c6_a150(), "46deg");
+    lines.push(curve_row(
+        "C6 a150 θ=46deg",
+        near(&c6, (0, 0)).first().copied(),
+    ));
+    lines.push(summary("C6 θ=46deg", &c6));
+    let c1b = region_body(&c1b_sawtooth());
+    let (c1b170, c1b60) = (audit_layer(&c1b, "170deg"), audit_layer(&c1b, "60deg"));
+    for f in findings(&c1b170) {
+        lines.push(curve_row("C1b sawtooth θ=170deg", Some(f)));
+    }
+    lines.push(summary("C1b θ=170deg", &c1b170));
+    lines.push(summary("C1b θ=60deg", &c1b60));
+    let c1c = audit_layer(&region_body(&c1c_staircase()), "170deg");
+    for f in findings(&c1c) {
+        lines.push(curve_row("C1c staircase θ=170deg", Some(f)));
+    }
+    lines.push(summary("C1c θ=170deg", &c1c));
+    let small = audit_layer(&small_curve(), "60deg");
+    for f in findings(&small) {
+        lines.push(curve_row("small curve θ=60deg", Some(f)));
+    }
+    lines.push(summary("small curve θ=60deg", &small));
 
     for (case, v) in &verdicts {
         lines.push(match v {
