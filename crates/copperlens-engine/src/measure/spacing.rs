@@ -14,11 +14,15 @@
 //!   possible 另外合并间隙下界为 0 的对。候选只取 certain 中不同岛的对（下界）；其中 possible 同岛的对
 //!   上界取 UNBOUNDED2，不参与上界，所以区间包含真实最小值。全部候选都是这种对时为 Blocked
 //!   （measure_spacing_contact_undecided）；
-//! - 布尔路径（其余层）：compose_layer 输出的每个 ScaledShape 为一个岛，岛间边距离 g。每个岛边界在
+//! - 布尔路径（其余层）：compose_layer 输出的每个 ScaledShape 为一个候选岛，岛间边距离 g。每个岛边界在
 //!   任一方向上偏离真实边界至多 s + D_EMP_NM（s 为全部图元 TASK-013 多边形相对真实形状的偏差上界
 //!   [`Deviations`] 的最大值；Off 部件与多轮廓圆弧 region 会使多边形超出真实形状），所以间隙两侧
 //!   对称放宽 2·(s + D_EMP_NM)：真实间隙 ∈ [g − 2·(s + D), g + 2·(s + D)]，bound_kind = empirical，
-//!   method = "boolean_e6"。
+//!   method = "boolean_e6"。形状不一定等于真实岛（ISS-20261219-001）：放宽后间隙下界为 0 的形状对
+//!   并入同一 possible 岛（[`boolean_possible_islands`]），这种对的上界取 UNBOUNDED2，全部候选都是
+//!   这种对时为 Blocked（measure_spacing_contact_undecided）；Clear 图元、含 Off 部件的 Dark Group
+//!   或多轮廓圆弧 region 的偏差 > 0 时（[`outward_deviation`]），合成可能把真实分开的岛合并成一个
+//!   形状、漏测其间的间隙，整层下界取 0。
 //!
 //! 候选对用 rstar 索引（[`ItemIndex`]）按包围盒筛选：搜索半径 R 从 2^16 缩放单位起逐次加倍，直到已找到
 //! 的最小上界 ≤ R（未检查的对包围盒相距 > R，间隙必然更大）或 R 覆盖整层。平局按
@@ -34,9 +38,10 @@ use copperlens_geom::expand::Item;
 use copperlens_geom::index::{inflate, ItemIndex};
 use copperlens_geom::polygon::ScaledShape;
 use copperlens_geom::spacing::{
-    boxes_meet, build_prims, closest_pair, core_distance, gap_point_from, has_off_parts, ovf,
-    pair_terms, poly_poly, prim_islands, scale, search_limit, span_of, unscale, within, CoreDist,
-    Deviations, IslandScan, Islands, Overflow, Poly, Prim, Side, P, UNBOUNDED2,
+    boolean_possible_islands, boxes_meet, build_prims, closest_pair, core_distance, gap_point_from,
+    has_off_parts, outward_deviation, ovf, pair_terms, poly_poly, prim_islands, scale,
+    search_limit, shape_polys, span_of, unscale, within, CoreDist, Deviations, IslandScan, Islands,
+    Overflow, PossibleScan, Prim, Side, P, UNBOUNDED2,
 };
 use copperlens_model::diag::{CommonCode, Diagnostic, MeasureCode};
 use copperlens_model::graphics::{BBox, Polarity};
@@ -104,6 +109,25 @@ pub(super) fn min_spacing(
             );
             MeasureValue::Blocked
         }
+        Ok(Spacing::UndecidedShapes { evidence }) => {
+            let span = |k: usize| evidence.get(k).cloned().unwrap_or_else(|| file_start(path));
+            let (sa, sb) = (span(0), span(1));
+            let at = |s: &Span| format!("{}:{}:{}", s.path, s.line, s.col);
+            diags.push(
+                Diagnostic::new(
+                    MeasureCode::SpacingContactUndecided,
+                    format!(
+                        "copper shapes near {} and {} may touch (their contact depends on arc discretization); island connectivity cannot be decided, min_spacing is not computed",
+                        at(&sa),
+                        at(&sb)
+                    ),
+                )
+                .with_span(sa)
+                .with_span(sb)
+                .blocking([format!("layer:{path}/min_spacing")]),
+            );
+            MeasureValue::Blocked
+        }
         Ok(Spacing::BudgetExceeded) => {
             diags.push(
                 Diagnostic::new(
@@ -130,11 +154,18 @@ pub(super) fn min_spacing(
 }
 
 /// 一条路径的结果：最小线距；没有可比的岛对；全部候选都是可能接触的对（a、b 为最小候选的图元
-/// 下标）；或核心距离求值次数超过 pair_max。
+/// 下标；布尔路径为形状对，见 UndecidedShapes）；或核心距离求值次数超过 pair_max。
 enum Spacing {
     Found(Length),
     NoPair,
-    Undecided { a: u32, b: u32 },
+    Undecided {
+        a: u32,
+        b: u32,
+    },
+    /// 布尔路径：全部候选都是可能同岛的形状对（evidence 为最小候选两侧最近点处的图元）。
+    UndecidedShapes {
+        evidence: Vec<Span>,
+    },
     BudgetExceeded,
 }
 
@@ -317,17 +348,9 @@ fn pair_candidate(
 // ---------------------------------------------------------------------------
 // 布尔路径
 
-/// pair_max：核心距离求值次数上限（半径循环合计）。
+/// pair_max：边距离求值次数上限（possible 分岛扫描与半径循环合计）。
 fn boolean_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Overflow> {
-    let shapes: Vec<Poly> = input
-        .shapes
-        .iter()
-        .map(|s| {
-            let mut contours = vec![s.outer.clone()];
-            contours.extend(s.holes.iter().cloned());
-            Poly::new(contours, false)
-        })
-        .collect();
+    let shapes = shape_polys(input.shapes);
     if shapes.len() < 2 {
         return Ok(Spacing::NoPair);
     }
@@ -340,9 +363,17 @@ fn boolean_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Over
     let d_emp = i128::from(ovf(scale(D_EMP_NM))?);
     // 两个岛的边界都可能在真实边界的任一侧：每侧 2·(s + D)，2 倍单位
     let widen = 4 * (i128::from(s) + d_emp);
+    let mut evals = 0u64;
+    // 真实分岛 ⪯ possible：放宽后间隙下界为 0 的形状对可能是同一个真实岛
+    let mut possible =
+        match boolean_possible_islands(&shapes, &boxes, &index, widen, pair_max, &mut evals)? {
+            PossibleScan::Done(found) => found,
+            PossibleScan::BudgetExceeded => return Ok(Spacing::BudgetExceeded),
+        };
+    // 合成多边形可能向外超出真实形状：真实分开的岛可能被合成一个形状，其间的间隙没有被测到
+    let s_out = outward_deviation(input.items, &mut Deviations::new(ovf(scale(D_EMP_NM))?))?;
     let extent = ovf(boxes.iter().copied().reduce(BBox::union))?;
     let mut radius = START_RADIUS;
-    let mut evals = 0u64;
     loop {
         let mut tracker = MinTracker::default();
         for i in 0..shapes.len() {
@@ -362,7 +393,7 @@ fn boolean_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Over
                 };
                 let floor = ovf(i128::try_from(cd.bound.floor).ok())?;
                 let ceil = ovf(i128::try_from(cd.bound.ceil).ok())?;
-                tracker.push(Candidate {
+                let mut candidate = Candidate {
                     floor2: floor,
                     exact: cd.bound.is_exact(),
                     lower2: (floor - widen).max(0),
@@ -371,7 +402,12 @@ fn boolean_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Over
                     method: "boolean_e6",
                     key: [i as u64, j as u64, 0, 0, 0, 0],
                     pair: (i, j),
-                });
+                };
+                // 可能同岛：间隙只能作为下界
+                if possible.find(i) == possible.find(j) {
+                    candidate.upper2 = UNBOUNDED2;
+                }
+                tracker.push(candidate);
             }
         }
         if tracker
@@ -386,8 +422,14 @@ fn boolean_path(input: &SpacingInput<'_>, pair_max: u64) -> Result<Spacing, Over
             // 最佳对的边距离（不计入 pair_max）确定 closest_pair 的搜索范围；只算一次最近点
             let near = poly_poly(a, b, radius, 0, true)?.map(|cd| cd.bound);
             let (dist, pa, pb) = closest_pair(Side::Poly(a), Side::Poly(b), search_limit(near))?;
-            let location = gap_point_from(dist, pa, pb, 0, 0)?;
             let evidence = covering_items(input, [pa, pb])?;
+            if tracker.upper2() == Some(UNBOUNDED2) {
+                return Ok(Spacing::UndecidedShapes { evidence });
+            }
+            let location = gap_point_from(dist, pa, pb, 0, 0)?;
+            if s_out > 0 {
+                tracker.clamp_lower_to_zero();
+            }
             return ovf(tracker.finish(location, evidence)).map(Spacing::Found);
         }
         radius = ovf(radius.checked_mul(2))?;

@@ -2,7 +2,8 @@
 //!
 //! 缩放坐标（[`SCALE_S`]）上的整数 checked 几何：坐标换算与包围盒、填充多边形 [`Poly`]、TASK-013
 //! 多边形的偏差上界 [`Deviations`]、图元对路径的基元 [`Prim`] 与核心距离、分岛扫描
-//! [`prim_islands`]、最近点 [`closest_pair`] 与间隙中点 [`gap_point_from`]。溢出统一为 [`Overflow`]。
+//! [`prim_islands`]、最近点 [`closest_pair`] 与间隙中点 [`gap_point_from`]，以及布尔路径的 possible
+//! 分岛 [`boolean_possible_islands`] 与外扩偏差 [`outward_deviation`]。溢出统一为 [`Overflow`]。
 
 use std::collections::HashMap;
 
@@ -20,7 +21,7 @@ use crate::distance::{
 use crate::expand::{Exposure, Item, Shape};
 use crate::flatten::{concave_arc_vertices, convex_arc_vertices, ArcSpan};
 use crate::index::{inflate, ItemIndex};
-use crate::polygon::{polygonize, ScaledPoint, SCALE_S};
+use crate::polygon::{polygonize, ScaledPoint, ScaledShape, SCALE_S};
 use crate::precheck::CheckedEngineInput;
 
 pub type P = ScaledPoint;
@@ -1121,6 +1122,87 @@ fn project(p: P, a: P, b: P) -> Result<P, Overflow> {
         x: along(a.x, e.0)?,
         y: along(a.y, e.1)?,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 布尔路径（compose 输出的形状）
+
+/// compose 输出的每个形状（外轮廓 + 孔）为一个填充多边形（NonZero）。
+pub fn shape_polys(shapes: &[ScaledShape]) -> Vec<Poly> {
+    shapes
+        .iter()
+        .map(|s| {
+            let mut contours = vec![s.outer.clone()];
+            contours.extend(s.holes.iter().cloned());
+            Poly::new(contours, false)
+        })
+        .collect()
+}
+
+/// [`boolean_possible_islands`] 的结果：完成（possible 分岛），或边距离求值次数超过 pair_max。
+pub enum PossibleScan {
+    Done(UnionFind),
+    BudgetExceeded,
+}
+
+/// 布尔路径的 possible 分岛：两个形状的 2 倍边距离下界 ≤ widen2（放宽后间隙下界为 0）时真实形状
+/// 可能相接，合并为同一 possible 岛（真实分岛 ⪯ possible）。widen2 为两侧对称放宽量
+/// 4·(s + D)（2 倍单位）。只对包围盒相距 ≤ widen2 / 2 + 1、possible 中尚不同岛的对求值一次
+/// （evals 加 1，超过 pair_max 时返回 BudgetExceeded）；evals 由调用方持有并继续累加。
+pub fn boolean_possible_islands(
+    polys: &[Poly],
+    boxes: &[BBox],
+    index: &ItemIndex,
+    widen2: i128,
+    pair_max: u64,
+    evals: &mut u64,
+) -> Result<PossibleScan, Overflow> {
+    let reach = ovf(i64::try_from(widen2 / 2)
+        .ok()
+        .and_then(|r| r.checked_add(1)))?;
+    let mut possible = UnionFind::new(polys.len());
+    for (i, &b) in boxes.iter().enumerate() {
+        for j in index.intersecting(inflate(b, reach)) {
+            let j = j as usize;
+            if j <= i || possible.find(i) == possible.find(j) {
+                continue;
+            }
+            *evals += 1;
+            if *evals > pair_max {
+                return Ok(PossibleScan::BudgetExceeded);
+            }
+            if let Some(cd) = poly_poly(&polys[i], &polys[j], reach, 0, true)? {
+                if ovf(i128::try_from(cd.bound.floor).ok())? <= widen2 {
+                    possible.union(i, j);
+                }
+            }
+        }
+    }
+    Ok(PossibleScan::Done(possible))
+}
+
+/// 可能使布尔合成的多边形向外超出真实形状的图元的偏差最大值（缩放单位），没有时为 0：Clear 极性
+/// 的图元（内接的 Clear 多边形挖去的比真实少）、含 Off 部件的 Dark Group、轮廓数 ≥ 2 且含圆弧的
+/// Dark Region。> 0 表示合成可能把真实分开的岛合并成一个形状。
+pub fn outward_deviation(items: &[Item], dev: &mut Deviations) -> Result<i64, Overflow> {
+    let mut s = 0i64;
+    for item in items {
+        let outward = match (item.polarity, &item.shape) {
+            (Polarity::Clear, _) => true,
+            (Polarity::Dark, shape @ Shape::Group { .. }) => has_off_parts(shape),
+            (Polarity::Dark, Shape::Region { contours, .. }) => {
+                contours.len() >= 2
+                    && contours
+                        .iter()
+                        .any(|c| c.segments.iter().any(|g| matches!(g, Segment::Arc(_))))
+            }
+            (Polarity::Dark, _) => false,
+        };
+        if outward {
+            s = s.max(ovf(dev.of(&item.shape))?);
+        }
+    }
+    Ok(s)
 }
 
 // ---------------------------------------------------------------------------
