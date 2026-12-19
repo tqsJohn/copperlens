@@ -23,6 +23,16 @@
 //!   150 µm）；
 //! - 小曲线：region 上边接 12 µm 走线，两个交点的前缀都含 R = 6 µm 端帽（L + 2δ ≥ 2R），θ = 60deg 时
 //!   都是 uncertain(window_on_curve)、区间 [0°, 180°]，0 fail。
+//! - 弧形走线不放宽远处凹顶点（RV2-COR-005）：notch40 region（空气侧 40° 凹口在 (−1 mm, 0)）加 0.2 mm
+//!   线宽、R = 5.5 mm 的 G75 + G03 圆弧走线（圆心 (−2.8, −2.8) mm），凹口在圆弧包围盒内但远离侧边与
+//!   端帽。θ = 38deg 时 258 个实体全部 pass、无 finding；θ = 42deg 时凹口恰 1 条 fail，区间
+//!   [38_209_421, 41_790_622]，与不加圆弧时相同；
+//! - 细弧只在端点附近 uncertain（RV2-COR-005）：同一圆弧改为 0.01 mm 线宽，θ = 38deg 时 0 fail、凹口
+//!   无 finding、uncertain 全部列出（listed = counts.uncertain），每条 finding 都在圆弧两端点 50 µm 内；
+//! - ArcStroke 侧边区间含真值（RV2-COR-005）：region 左边 x = 150 µm 与 R = 175 µm、w = 150 µm 右半
+//!   圆弧走线的外侧圆交于 (150 µm, ±200 µm)，空气侧真值 acos(0.6) ≈ 53.130102°。θ = 60deg 时每个交点
+//!   恰 1 条 uncertain，区间含真值、在 (0°, 180°) 内、不是 window_on_curve，宽度 w 满足 w > 2·DIR、
+//!   w > 8·DIR + 4 且 w ≤ 4 + 8·DIR + 4·3_876_161（两侧 R_prefix = r − ⌈w/2⌉ = 100 µm）。
 //!
 //! α_true = angle_bracket_udeg 作用于构造方向向量所得区间的中点。L_min = 128 通过 ⇔ 以上断言全部成立。
 //! 复测命令：`cargo test -p copperlens-engine --test audit_acid_trap --locked -- --nocapture`。
@@ -748,6 +758,106 @@ fn acid_window_on_small_curve_is_uncertain() {
         assert_eq!(m["upper"], 180_000_000, "{f}");
     }
     assert!(with_verdict(&out, "fail").is_empty(), "{out}");
+}
+
+/// notch40 的 G36 region（逐字取自 rv2-s2 的 acid-x/notch40/top.gbr）：空气侧 40° 凹口在 NOTCH。
+const NOTCH40: &str = "G36*\nX-2500000Y-1500000D02*\nX-200000Y-1500000D01*\nX-200000Y-205212D01*\nX-436185Y-205212D01*\nX-1000000Y0D01*\nX-436185Y205212D01*\nX-200000Y205212D01*\nX-200000Y1500000D01*\nX-2500000Y1500000D01*\nX-2500000Y-1500000D01*\nG37*\n";
+
+/// NOTCH40 加线宽 width（mm）的 R = 5.5 mm 圆弧走线：G75 + G03 自 (2.7, −2.8) mm 到 (−2.8, 2.7) mm，
+/// 圆心 (−2.8, −2.8) mm。copper(notch_arc("0.2")) 与 acid-x/notch40_arctrace/top.gbr 逐字节相同，
+/// "0.01" 对应 notch40_thinarc。
+fn notch_arc(width: &str) -> String {
+    format!(
+        "{NOTCH40}%ADD12C,{width}*%\nD12*\nG75*\nX2700000Y-2800000D02*\nG03*\nX-2800000Y2700000I-5500000J0D01*\nG01*\n"
+    )
+}
+
+/// notch40 的凹口（nm）。
+const NOTCH: (i64, i64) = (-1_000_000, 0);
+
+/// notch_arc 圆弧走线的两个端点（nm）。
+const ARC_ENDS: [(i64, i64); 2] = [(2_700_000, -2_800_000), (-2_800_000, 2_700_000)];
+
+/// ArcStroke 侧边语料：矩形 region（左边 x = 150 µm）加 0.15 mm 线宽、圆心原点、R = 175 µm 的右半
+/// 圆弧走线（G75 + G03 自 (0, −175 µm) 到 (0, 175 µm)）。外侧半径 250 µm、内侧 100 µm；矩形左边与外侧
+/// 圆交于 ARC_SIDE_JOINTS，内侧圆不触及矩形，端帽在 x ≤ 75 µm。
+fn arc_side_joint() -> String {
+    let mut s = region_body(&[(150_000, -MM), (MM, -MM), (MM, MM), (150_000, MM)]);
+    s.push_str("%ADD12C,0.15*%\nD12*\nG75*\nX0Y-175000D02*\nG03*\nX0Y175000I0J175000D01*\nG01*\n");
+    s
+}
+
+/// ArcStroke 侧边语料的两个交点（nm）。
+const ARC_SIDE_JOINTS: [(i64, i64); 2] = [(150_000, 200_000), (150_000, -200_000)];
+
+/// ArcStroke 侧边语料的区间宽度上界：两侧 R_prefix = r_lo − ⌈w/2⌉ = 100 µm，曲率项 ≤ 3_876_161 µdeg
+/// （lib 单测 arc_side_ring_filters_queries 守护）。
+const ARC_SIDE_WIDTH_MAX: i64 = 4 + 8 * ACID_DIR_ERR_UDEG + 4 * 3_876_161;
+
+#[test]
+fn acid_arc_trace_keeps_notch_precision() {
+    let at38 = audit_layer(&notch_arc("0.2"), "38deg");
+    let check = &at38["data"]["checks"][0];
+    assert_eq!(check["verdict"], "pass", "{at38}");
+    assert_eq!(
+        check["counts"],
+        serde_json::json!({"pass": 258, "fail": 0, "uncertain": 0}),
+        "{at38}"
+    );
+    assert!(findings(&at38).is_empty(), "{at38}");
+
+    let at42 = audit_layer(&notch_arc("0.2"), "42deg");
+    let found = near(&at42, NOTCH);
+    assert_eq!(found.len(), 1, "{at42}");
+    let f = found[0];
+    let m = &f["measured"];
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert_eq!(m["lower"], 38_209_421, "{f}");
+    assert_eq!(m["upper"], 41_790_622, "{f}");
+    assert_eq!(m["uncertain_reasons"], serde_json::json!([]), "{f}");
+
+    let plain = audit_layer(NOTCH40, "42deg");
+    let base = near(&plain, NOTCH);
+    assert_eq!(base.len(), 1, "{plain}");
+    assert_eq!(m["lower"], base[0]["measured"]["lower"], "{f}\n{plain}");
+    assert_eq!(m["upper"], base[0]["measured"]["upper"], "{f}\n{plain}");
+}
+
+#[test]
+fn acid_thin_arc_trace_only_near_endpoints() {
+    let out = audit_layer(&notch_arc("0.01"), "38deg");
+    let check = &out["data"]["checks"][0];
+    assert_eq!(check["counts"]["fail"], 0, "{out}");
+    assert!(near(&out, NOTCH).is_empty(), "{out}");
+    assert_eq!(check["listed"], check["counts"]["uncertain"], "{out}");
+    let r2 = i128::from(50 * UM) * i128::from(50 * UM);
+    for f in findings(&out) {
+        let at = location(f);
+        assert!(ARC_ENDS.iter().any(|&e| dist2(at, e) <= r2), "{f}");
+    }
+}
+
+#[test]
+fn acid_arcstroke_side_interval_contains_truth() {
+    let out = audit_layer(&arc_side_joint(), "60deg");
+    // (0, 1) 为矩形边向上，(−4, 3)/5 为外侧圆在 (150, 200) µm 处的逆时针切线
+    let truth = angle_bracket_udeg((0, 5), (-4, 3)).expect("non-zero directions");
+    for at in ARC_SIDE_JOINTS {
+        let found = near(&out, at);
+        assert_eq!(found.len(), 1, "{at:?}\n{out}");
+        let f = found[0];
+        let m = &f["measured"];
+        assert_eq!(f["verdict"], "uncertain", "{f}");
+        let (lower, upper) = (m["lower"].as_i64().unwrap(), m["upper"].as_i64().unwrap());
+        assert!(lower <= truth.0 && upper >= truth.1, "{truth:?}\n{f}");
+        assert!(0 < lower && upper < 180_000_000, "{f}");
+        let reasons = m["uncertain_reasons"].as_array().unwrap();
+        assert!(!reasons.iter().any(|r| r == "window_on_curve"), "{f}");
+        let w = upper - lower;
+        assert!(w > 2 * ACID_DIR_ERR_UDEG, "{w}\n{f}");
+        assert!(w > 8 * ACID_DIR_ERR_UDEG + 4, "{w}\n{f}");
+        assert!(w <= ARC_SIDE_WIDTH_MAX, "{w} > {ARC_SIDE_WIDTH_MAX}\n{f}");
+    }
 }
 
 #[test]

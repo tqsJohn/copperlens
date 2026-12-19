@@ -11,7 +11,10 @@
 //! - 走窗跨过真实拐角或弧（中间顶点偏离弦超过 2δ）时该顶点为 spans_corner：pass / fail 一律改判
 //!   uncertain（`window_spans_corner`）；
 //! - 曲率误差（DD-G13 前缀截断）：本层每个图元（Dark 与 Clear）登记曲线特征（包围盒 + 半径下界：
-//!   圆、圆头端帽、圆弧走线侧边、region 圆弧；Group 部件递归，嵌套 Group 半径不可定）。每侧取两个
+//!   圆、圆头端帽、圆弧走线侧边、region 圆弧；Group 部件递归，嵌套 Group 半径不可定）。圆弧走线的
+//!   侧边登记为圆环特征（圆心 c、径向范围 [ρ_lo, ρ_hi] = [r_lo − ⌈w/2⌉, r_hi + ⌈w/2⌉]）：包围盒粗筛后
+//!   按查询盒到圆心的距离区间 [dmin, dmax] 与 [ρ_lo, ρ_hi] 是否相交精确判定；真实侧边点到圆心的距离
+//!   必在 [ρ_lo, ρ_hi] 内，过滤只排除不可能含侧边的盒，(1)–(3) 的推导不变。每侧取两个
 //!   包围盒：整窗 v、p_1…p_k，前缀 v、p_1…p_{k−1} 与 q 取整盒（q 为最后一条窗口边上距 v 恰为 L 的
 //!   唯一点，整数二分求取，舍入只扩大包围盒）；外扩 δ + 1 后查与之相交的曲线特征。设 v*、q*、p_k*
 //!   为对应的真实边界点（各自位移 ≤ δ），T 为 v* 处真实切线，ℓ 为直线 (v, p_k)：
@@ -408,18 +411,58 @@ fn groups(pts: &[ScaledPoint], verts: &[Vertex], l2: u128) -> Result<Vec<Vec<usi
 // ---------------------------------------------------------------------------
 // 曲率项（模块文档的 (1)–(3)）
 
-/// 本层的曲线特征：第 i 个特征的半径下界 radius_nm[i]（nm，None 为半径不可定），index 按其包围盒
-/// （nm）检索。
+/// ArcStroke 侧边所在的圆环：真实侧边上的点到 center 的距离 ∈ [rho_lo, rho_hi]（nm）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ring {
+    center: Point,
+    rho_lo: i64,
+    rho_hi: i64,
+}
+
+/// 曲线特征：包围盒（nm）、曲率半径下界（None = 未知）、ArcStroke 侧边圆环。
+type CurveFeature = (BBox, Option<i64>, Option<Ring>);
+
+impl Ring {
+    /// 包围盒 b（nm）与圆环相交：b 到 center 的最近距离 ≤ rho_hi 且最远距离 ≥ rho_lo（平方比较，i128
+    /// checked，溢出返回 Err(Overflow)）。盒连通且距离函数连续，故盒与圆环相交 ⇔ [dmin, dmax] 与
+    /// [rho_lo, rho_hi] 相交。
+    fn meets(&self, b: BBox) -> Result<bool, Overflow> {
+        // 每轴：(最近距离分量, 最远距离分量)
+        let axis = |lo: i64, hi: i64, c: i64| -> (i128, i128) {
+            let (lo, hi, c) = (i128::from(lo), i128::from(hi), i128::from(c));
+            let near = if c < lo {
+                lo - c
+            } else if c > hi {
+                c - hi
+            } else {
+                0
+            };
+            (near, (lo - c).abs().max((hi - c).abs()))
+        };
+        let (nx, fx) = axis(b.min.x.0, b.max.x.0, self.center.x.0);
+        let (ny, fy) = axis(b.min.y.0, b.max.y.0, self.center.y.0);
+        let sum_sq = |x: i128, y: i128| x.checked_mul(x)?.checked_add(y.checked_mul(y)?);
+        let sq = |r: i64| i128::from(r).checked_mul(i128::from(r));
+        let (dmin2, dmax2) = (ovf(sum_sq(nx, ny))?, ovf(sum_sq(fx, fy))?);
+        let (lo2, hi2) = (ovf(sq(self.rho_lo))?, ovf(sq(self.rho_hi))?);
+        Ok(dmin2 <= hi2 && dmax2 >= lo2)
+    }
+}
+
+/// 本层的曲线特征：第 i 个特征的半径下界 radius_nm[i]（nm，None 为半径不可定）与侧边圆环 rings[i]，
+/// index 按其包围盒（nm）检索。
 struct Curves {
     radius_nm: Vec<Option<i64>>,
+    rings: Vec<Option<Ring>>,
     index: ItemIndex,
 }
 
 impl Curves {
-    fn new(features: &[(BBox, Option<i64>)]) -> Curves {
-        let boxes: Vec<BBox> = features.iter().map(|&(b, _)| b).collect();
+    fn new(features: &[CurveFeature]) -> Curves {
+        let boxes: Vec<BBox> = features.iter().map(|&(b, _, _)| b).collect();
         Curves {
-            radius_nm: features.iter().map(|&(_, r)| r).collect(),
+            radius_nm: features.iter().map(|&(_, r, _)| r).collect(),
+            rings: features.iter().map(|&(_, _, ring)| ring).collect(),
             index: ItemIndex::new(&boxes),
         }
     }
@@ -430,8 +473,8 @@ fn curve_features(items: &[Item]) -> Result<Curves, Overflow> {
     Ok(Curves::new(&curve_list(items)?))
 }
 
-/// 本层全部图元的曲线特征 (包围盒, 半径下界)，按图元顺序。
-fn curve_list(items: &[Item]) -> Result<Vec<(BBox, Option<i64>)>, Overflow> {
+/// 本层全部图元的曲线特征 (包围盒, 半径下界, 侧边圆环)，按图元顺序。
+fn curve_list(items: &[Item]) -> Result<Vec<CurveFeature>, Overflow> {
     let mut out = Vec::new();
     for item in items {
         shape_curves(item, &item.shape, Point::default(), &mut out)?;
@@ -440,13 +483,14 @@ fn curve_list(items: &[Item]) -> Result<Vec<(BBox, Option<i64>)>, Overflow> {
 }
 
 /// 形状平移 at 后的曲线特征推入 out：圆（直径 > 0）→ 圆本身；Stroke / ArcStroke（线宽 > 0）→ 两个
-/// 圆端帽，ArcStroke 另加侧边（图元包围盒，半径 r_side）；region 的每段圆弧；Polygon 与直线段没有；
+/// 圆端帽，ArcStroke 另加侧边（图元包围盒 + 圆环，半径 r_side = r_lo − ⌈w/2⌉，r_lo ≤ ⌈w/2⌉ 时
+/// ⌊w/2⌋）；region 的每段圆弧；Polygon 与直线段没有；
 /// Group 的部件（On 与 Off 都计）平移 at 后递归，部件本身是 Group 时登记其包围盒、半径不可定。
 fn shape_curves(
     item: &Item,
     shape: &Shape,
     at: Point,
-    out: &mut Vec<(BBox, Option<i64>)>,
+    out: &mut Vec<CurveFeature>,
 ) -> Result<(), Overflow> {
     match shape {
         Shape::Circle { center, diameter } => {
@@ -466,15 +510,25 @@ fn shape_curves(
                 for p in [arc.start, arc.end] {
                     out.push(disc(add_nm(p, at)?, width.0)?);
                 }
-                // 侧边：外侧半径 r + w/2，内侧 r − w/2（r 足够大时）；r_lo ≤ ⌈w/2⌉ 时内侧退化，只剩端帽
-                let (r_lo, _) = arc_radii(arc)?;
+                // 侧边：内侧半径 ≥ r_lo − ⌈w/2⌉，外侧 ≥ r_lo + ⌊w/2⌋；r_lo ≤ ⌈w/2⌉ 时内侧退化，沿用
+                // ⌊w/2⌋。真实侧边点到圆心的距离 ∈ [r_lo − ⌈w/2⌉, r_hi + ⌈w/2⌉]（下界向下、上界向上取整）
+                let (r_lo, r_hi) = arc_radii(arc)?;
                 let (half_lo, half_hi) = (width.0 / 2, ovf(width.0.checked_add(1))? / 2);
                 let r_side = if r_lo > half_hi {
-                    half_lo.min(r_lo - half_hi)
+                    r_lo - half_hi
                 } else {
                     half_lo
                 };
-                out.push((add_box(part_bbox(item, shape), at)?, Some(r_side)));
+                let ring = Ring {
+                    center: add_nm(arc.center, at)?,
+                    rho_lo: (r_lo - half_hi).max(0),
+                    rho_hi: ovf(r_hi.checked_add(half_hi))?,
+                };
+                out.push((
+                    add_box(part_bbox(item, shape), at)?,
+                    Some(r_side),
+                    Some(ring),
+                ));
             }
         }
         Shape::Polygon { .. } => {}
@@ -482,7 +536,7 @@ fn shape_curves(
             for seg in contours.iter().flat_map(|c| &c.segments) {
                 if let Segment::Arc(arc) = seg {
                     let (r_lo, r_hi) = arc_radii(arc)?;
-                    out.push((square(add_nm(arc.center, at)?, r_hi)?, Some(r_lo)));
+                    out.push((square(add_nm(arc.center, at)?, r_hi)?, Some(r_lo), None));
                 }
             }
         }
@@ -492,7 +546,7 @@ fn shape_curves(
             let at = add_nm(*local, at)?;
             for (_, part) in parts.iter() {
                 if matches!(part, Shape::Group { .. }) {
-                    out.push((add_box(part_bbox(item, part), at)?, None));
+                    out.push((add_box(part_bbox(item, part), at)?, None, None));
                 } else {
                     shape_curves(item, part, at, out)?;
                 }
@@ -513,8 +567,12 @@ fn part_bbox(item: &Item, shape: &Shape) -> BBox {
 }
 
 /// 直径 d 的圆：(center ± ⌈d/2⌉, ⌊d/2⌋)。
-fn disc(center: Point, d: i64) -> Result<(BBox, Option<i64>), Overflow> {
-    Ok((square(center, ovf(d.checked_add(1))? / 2)?, Some(d / 2)))
+fn disc(center: Point, d: i64) -> Result<CurveFeature, Overflow> {
+    Ok((
+        square(center, ovf(d.checked_add(1))? / 2)?,
+        Some(d / 2),
+        None,
+    ))
 }
 
 /// 圆弧两端半径的 (⌊较小者⌋, ⌈较大者⌉)（nm）。
@@ -697,7 +755,14 @@ fn side_radius(curves: &Curves, b: (ScaledPoint, ScaledPoint)) -> Result<SideRad
     );
     let mut out = SideRadius::NoCurve;
     for k in curves.index.intersecting(query) {
-        let Some(r) = curves.radius_nm[k as usize] else {
+        let k = k as usize;
+        // 侧边圆环：查询盒与圆环不相交时盒内不可能有真实侧边点，不计该特征
+        if let Some(ring) = curves.rings[k] {
+            if !ring.meets(query)? {
+                continue;
+            }
+        }
+        let Some(r) = curves.radius_nm[k] else {
             return Ok(SideRadius::Unknown);
         };
         out = SideRadius::Radius(match out {
@@ -1235,29 +1300,94 @@ mod tests {
             SideRadius::NoCurve
         );
         let two = [
-            (bb(0, 0, 5, 5), Some(150_000)),
-            (bb(5, 5, 20, 20), Some(50_000)),
+            (bb(0, 0, 5, 5), Some(150_000), None),
+            (bb(5, 5, 20, 20), Some(50_000), None),
         ];
         assert_eq!(
             side_radius(&Curves::new(&two), b).unwrap(),
             SideRadius::Radius(50_000)
         );
         // 外扩 δ + 1 = 105 nm：距 105 nm 的特征仍是候选，106 nm 的不是
-        let far = [(bb(115, 0, 200, 10), None)];
+        let far = [(bb(115, 0, 200, 10), None, None)];
         assert_eq!(
             side_radius(&Curves::new(&far), b).unwrap(),
             SideRadius::Unknown
         );
-        let farther = [(bb(116, 0, 200, 10), None)];
+        let farther = [(bb(116, 0, 200, 10), None, None)];
         assert_eq!(
             side_radius(&Curves::new(&farther), b).unwrap(),
             SideRadius::NoCurve
         );
-        let mixed = [two[0], (bb(1, 1, 2, 2), None), two[1]];
+        let mixed = [two[0], (bb(1, 1, 2, 2), None, None), two[1]];
         assert_eq!(
             side_radius(&Curves::new(&mixed), b).unwrap(),
             SideRadius::Unknown
         );
+    }
+
+    #[test]
+    fn ring_meets_box_cases() {
+        let ring = Ring {
+            center: nm(0, 0),
+            rho_lo: 100_000,
+            rho_hi: 250_000,
+        };
+        // 跨外圆
+        assert!(ring.meets(bb(140_000, 190_000, 160_000, 210_000)).unwrap());
+        // 在内孔中
+        assert!(!ring.meets(bb(-10, -10, 10, 10)).unwrap());
+        // 在外圆外
+        assert!(!ring.meets(bb(300_000, 0, 310_000, 10)).unwrap());
+        // 跨内圆
+        assert!(ring.meets(bb(0, 0, 120_000, 10)).unwrap());
+        // 包住整环
+        assert!(ring
+            .meets(bb(-300_000, -300_000, 300_000, 300_000))
+            .unwrap());
+        // dmin = rho_hi：闭区间
+        assert!(ring.meets(bb(250_000, 0, 260_000, 0)).unwrap());
+        assert!(!ring.meets(bb(250_001, 0, 260_000, 0)).unwrap());
+        // dmax² = 9_999_808_200 < 10^10
+        assert!(!ring.meets(bb(0, 0, 70_710, 70_710)).unwrap());
+        // dmax² = 10_000_091_042 ≥ 10^10
+        assert!(ring.meets(bb(0, 0, 70_711, 70_711)).unwrap());
+    }
+
+    #[test]
+    fn arc_side_ring_filters_queries() {
+        // 与 curve_features_cover_shapes 同一 1/4 圆弧：r = 1 mm、w = 0.2 mm、圆心原点
+        let arc = item(
+            Polarity::Dark,
+            Shape::ArcStroke {
+                arc: Arc {
+                    start: nm(1_000_000, 0),
+                    end: nm(0, 1_000_000),
+                    center: nm(0, 0),
+                    dir: ArcDir::Ccw,
+                    full_circle: false,
+                },
+                width: Nm(200_000),
+            },
+        );
+        let curves = curve_features(&[arc]).unwrap();
+        // 在圆弧包围盒内、圆环内孔中
+        assert_eq!(
+            side_radius(&curves, (sp(300_000, 300_000), sp(310_000, 310_000))).unwrap(),
+            SideRadius::NoCurve
+        );
+        // 在圆环上
+        assert_eq!(
+            side_radius(&curves, (sp(700_000, 700_000), sp(710_000, 710_000))).unwrap(),
+            SideRadius::Radius(900_000)
+        );
+        // 端帽 disc 更小
+        assert_eq!(
+            side_radius(&curves, (sp(1_000_000, 0), sp(1_000_010, 10))).unwrap(),
+            SideRadius::Radius(100_000)
+        );
+        // asin(13_520 / 200_000) = 3_876_150.71 µdeg（集成测试 ARC_SIDE_WIDTH_MAX 的依据）
+        let a = curve_err_udeg(100_000).unwrap().unwrap();
+        assert!((3_876_151..=3_876_161).contains(&a), "{a}");
     }
 
     #[test]
@@ -1320,7 +1450,11 @@ mod tests {
         );
         assert_eq!(
             curve_list(&[circle]).unwrap(),
-            vec![(bb(-150_000, -150_000, 150_000, 150_000), Some(150_000))]
+            vec![(
+                bb(-150_000, -150_000, 150_000, 150_000),
+                Some(150_000),
+                None
+            )]
         );
         let stroke = item(
             Polarity::Clear,
@@ -1333,11 +1467,11 @@ mod tests {
         assert_eq!(
             curve_list(&[stroke]).unwrap(),
             vec![
-                (bb(-50_000, -50_000, 50_000, 50_000), Some(50_000)),
-                (bb(950_000, -50_000, 1_050_000, 50_000), Some(50_000)),
+                (bb(-50_000, -50_000, 50_000, 50_000), Some(50_000), None),
+                (bb(950_000, -50_000, 1_050_000, 50_000), Some(50_000), None),
             ]
         );
-        // 1/4 圆弧 r = 1 mm、w = 0.2 mm：端帽 100_000，侧边 min(100_000, 1_000_000 − 100_000)
+        // 1/4 圆弧 r = 1 mm、w = 0.2 mm：端帽 100_000，侧边 r_lo − ⌈w/2⌉ = 900_000，圆环 [900_000, 1_100_000]
         let arc = item(
             Polarity::Dark,
             Shape::ArcStroke {
@@ -1355,9 +1489,25 @@ mod tests {
         assert_eq!(
             curve_list(&[arc]).unwrap(),
             vec![
-                (bb(900_000, -100_000, 1_100_000, 100_000), Some(100_000)),
-                (bb(-100_000, 900_000, 100_000, 1_100_000), Some(100_000)),
-                (side, Some(100_000)),
+                (
+                    bb(900_000, -100_000, 1_100_000, 100_000),
+                    Some(100_000),
+                    None
+                ),
+                (
+                    bb(-100_000, 900_000, 100_000, 1_100_000),
+                    Some(100_000),
+                    None
+                ),
+                (
+                    side,
+                    Some(900_000),
+                    Some(Ring {
+                        center: nm(0, 0),
+                        rho_lo: 900_000,
+                        rho_hi: 1_100_000,
+                    })
+                ),
             ]
         );
         let region = item(
@@ -1387,7 +1537,7 @@ mod tests {
         );
         assert_eq!(
             curve_list(&[region]).unwrap(),
-            vec![(bb(0, -150_000, 300_000, 150_000), Some(150_000))]
+            vec![(bb(0, -150_000, 300_000, 150_000), Some(150_000), None)]
         );
         let polygon = item(
             Polarity::Dark,
@@ -1447,8 +1597,12 @@ mod tests {
         assert_eq!(
             curve_list(&[group]).unwrap(),
             vec![
-                (bb(4_700_000, 600_000, 5_500_000, 1_400_000), Some(400_000)),
-                (bb(5_000_000, 999_000, 5_002_000, 1_001_000), None),
+                (
+                    bb(4_700_000, 600_000, 5_500_000, 1_400_000),
+                    Some(400_000),
+                    None
+                ),
+                (bb(5_000_000, 999_000, 5_002_000, 1_001_000), None, None),
             ]
         );
     }
