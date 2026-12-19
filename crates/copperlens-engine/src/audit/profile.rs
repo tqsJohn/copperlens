@@ -23,9 +23,11 @@
 //! 规则匹配（[`Profile::thresholds`]）：查询中未知、但被该检查任一规则引用的选择器按取值域展开，
 //! 每个组合收集匹配规则，全部候选交 judge 做集合比较；不取最严。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use serde::de::{Deserializer as _, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use copperlens_spec::envelope::CommandError;
@@ -425,6 +427,7 @@ fn merge(mut base: Profile, overlay: Profile, file: &str) -> Result<Profile, Com
 /// 错误文案以 JSON 指针开头；JSON 语法错误带 line / column。
 pub fn parse(text: &str, builtin: bool) -> Result<Profile, String> {
     let root: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    reject_duplicate_keys(text)?;
     if !root.is_object() {
         return Err("invalid profile: the top level must be a JSON object".to_owned());
     }
@@ -790,6 +793,63 @@ fn child(ptr: &str, key: &str) -> String {
     format!("{ptr}/{}", key.replace('~', "~0").replace('/', "~1"))
 }
 
+/// 重复键扫描：[`Value`] 解析对同一对象内的重复键静默取后者，这里在其后按原文再走一遍结构，
+/// 第一处重复报 `<pointer>: duplicate key '<k>'`（指针指向重复键）。
+fn reject_duplicate_keys(text: &str) -> Result<(), String> {
+    let raw: &RawValue = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    scan_duplicate_keys(raw, "")
+}
+
+/// 只对对象 / 数组递归；值一律借为 [`RawValue`]（只截取原文），标量不解析。
+fn scan_duplicate_keys(raw: &RawValue, ptr: &str) -> Result<(), String> {
+    let text = raw.get();
+    match text.trim_start().as_bytes().first() {
+        Some(b'{') => {
+            let mut de = serde_json::Deserializer::from_str(text);
+            let entries = (&mut de)
+                .deserialize_map(Entries)
+                .map_err(|e| format!("invalid JSON: {e}"))?;
+            let mut seen = BTreeSet::new();
+            for (key, value) in entries {
+                let key_ptr = child(ptr, &key);
+                if !seen.insert(key.clone()) {
+                    return Err(at(&key_ptr, &format!("duplicate key '{key}'")));
+                }
+                scan_duplicate_keys(value, &key_ptr)?;
+            }
+            Ok(())
+        }
+        Some(b'[') => {
+            let items: Vec<&RawValue> =
+                serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+            for (i, item) in items.into_iter().enumerate() {
+                scan_duplicate_keys(item, &format!("{ptr}/{i}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 对象的 (键, 原文值) 序列，保留重复键；只接受 JSON 对象。
+struct Entries;
+
+impl<'de> Visitor<'de> for Entries {
+    type Value = Vec<(String, &'de RawValue)>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(entry) = map.next_entry::<String, &'de RawValue>()? {
+            out.push(entry);
+        }
+        Ok(out)
+    }
+}
+
 /// 一个 JSON 对象及其 JSON 指针；构造时拒绝 fields 以外的键。
 struct Obj<'a> {
     map: &'a Map<String, Value>,
@@ -1133,7 +1193,13 @@ mod tests {
                 "P1",
                 E,
             ),
-            ("mask_bridge", "copper_weight=2oz", 127_000, "P1", E),
+            (
+                "mask_bridge",
+                "copper_weight=2oz;mask_color=green",
+                127_000,
+                "P1",
+                E,
+            ),
         ];
         let oshpark: Vec<(&str, &str, i128, &str, RuleSeverity)> = vec![
             (
@@ -1750,5 +1816,129 @@ mod tests {
             resolve(&params(Some(ProfileId::Pcbway), None)).unwrap(),
             builtin(ProfileId::Pcbway)
         );
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected_with_pointer() {
+        // 原始字符串：json! 宏会合并重复键
+        let cases = [
+            (
+                r#"{"profile_schema":1,"id":"user","name":"u","rules":[],"rules":[]}"#,
+                "/rules: duplicate key 'rules'",
+            ),
+            (
+                r#"{"profile_schema":1,"id":"user","name":"u","rules":[{"check":"copper_spacing","threshold":"4mil","threshold":"1mil"}]}"#,
+                "/rules/0/threshold: duplicate key 'threshold'",
+            ),
+            (
+                r#"{"profile_schema":1,"id":"user","name":"u","rules":[{"check":"copper_spacing","threshold":"4mil","when":{"copper_weight":"1oz","copper_weight":"2oz"}}]}"#,
+                "/rules/0/when/copper_weight: duplicate key 'copper_weight'",
+            ),
+            (
+                r#"{"profile_schema":1,"id":"user","name":"u","sources":[{"ref":"A","ref":"B","url":"u","fetched":"f"}],"rules":[]}"#,
+                "/sources/0/ref: duplicate key 'ref'",
+            ),
+        ];
+        for (text, prefix) in cases {
+            match parse(text, false) {
+                Ok(_) => panic!("expected {prefix:?}, got Ok for {text}"),
+                Err(err) => assert_prefix(&err, prefix),
+            }
+        }
+        // 不同对象里的同名键不算重复
+        let ok = r#"{"profile_schema":1,"id":"user","name":"u","rules":[{"check":"copper_spacing","threshold":"4mil"},{"check":"mask_bridge","threshold":"4mil"}]}"#;
+        assert!(parse(ok, false).is_ok());
+    }
+
+    #[test]
+    fn resolve_rejects_duplicate_keys_in_profile_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup.json");
+        std::fs::write(
+            &path,
+            r#"{"profile_schema":1,"id":"user","name":"u","rules":[{"check":"copper_spacing","threshold":"4mil","threshold":"1mil"}]}"#,
+        )
+        .unwrap();
+        let err = match resolve(&params(None, Some(&path))) {
+            Ok(_) => panic!("expected duplicate key error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, CommandError::invalid_args("").code);
+        assert_prefix(
+            &err.message,
+            "profile_file dup.json: /rules/0/threshold: duplicate key 'threshold'",
+        );
+    }
+
+    #[test]
+    fn pcbway_2oz_mask_bridge_is_green_only() {
+        let p = builtin(ProfileId::Pcbway);
+        let sel = |color| Selectors {
+            copper_weight: Some(CopperWeight::Oz2),
+            mask_color: Some(color),
+            ..no_selectors()
+        };
+        let set = p.thresholds(AuditCheck::MaskBridge, &sel(MaskColor::Green));
+        assert_eq!(values(&set), vec![Some(127_000)]);
+        let set = p.thresholds(AuditCheck::MaskBridge, &sel(MaskColor::Black));
+        assert_eq!(set.candidates, vec![missing(AuditCheck::MaskBridge)]);
+    }
+
+    #[test]
+    fn pcbway_snippets_match_verified_rows() {
+        // pcbway-rows.txt（Advanced PCB 表，Normal process 列）第 11 / 12 / 13 行原文
+        let routed = "19 Line to board edge distance CNC milling 0.25mm 0.20mm <0.20mm";
+        let green_1oz = "green solder mask Bridge（mil） copper thicknesss<2OZ 4（spacing between \
+                         ICs is 8 mil, green oil），variegated or black oil≥4.5mil 3-4（spacing \
+                         between ICs is 7-8 mil, green oil），variegated or black oil≥4mil";
+        let oz2 = "copper thicknesss≥2OZ 5 4";
+        let root: Value = serde_json::from_str(include_str!("profiles/pcbway.json")).unwrap();
+        let rules = root["rules"].as_array().unwrap();
+        let snippet = |pred: &dyn Fn(&Value) -> bool| -> String {
+            let hits: Vec<&Value> = rules.iter().filter(|r| pred(r)).collect();
+            assert_eq!(hits.len(), 1);
+            hits[0]["source"]["snippet"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(
+            snippet(&|r| r["check"] == "copper_to_edge" && r["when"]["edge_type"] == "routed"),
+            routed
+        );
+        assert_eq!(
+            snippet(&|r| r["check"] == "mask_bridge"
+                && r["when"] == json!({"copper_weight": "1oz", "mask_color": "green"})),
+            green_1oz
+        );
+        assert_eq!(
+            snippet(&|r| r["check"] == "mask_bridge" && r["when"]["copper_weight"] == "2oz"),
+            oz2
+        );
+    }
+
+    #[test]
+    fn duplicate_scan_keeps_float_pointer_errors() {
+        let cases = [
+            (
+                r#"{"profile_schema":1.5,"id":"user","name":"u","rules":[]}"#,
+                Some("/profile_schema: unsupported"),
+            ),
+            (
+                r#"{"profile_schema":1,"id":"user","name":"u","rules":[{"check":"copper_spacing","threshold":0.1}]}"#,
+                Some("/rules/0/threshold: expected a string"),
+            ),
+            (
+                r#"{"profile_schema":1,"id":"user","name":"u","rules":[{"check":"copper_spacing","threshold":"0.1mm","when":{"copper_weight":1e3}}]}"#,
+                None,
+            ),
+        ];
+        for (text, prefix) in cases {
+            let err = match parse(text, false) {
+                Ok(_) => panic!("expected an error for {text}"),
+                Err(err) => err,
+            };
+            assert!(!err.starts_with("invalid JSON"), "{err}");
+            if let Some(prefix) = prefix {
+                assert_prefix(&err, prefix);
+            }
+        }
     }
 }

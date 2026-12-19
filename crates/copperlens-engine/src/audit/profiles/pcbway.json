@@ -34,13 +34,13 @@
       "check": "copper_to_edge",
       "when": {"edge_type": "routed"},
       "threshold": "0.25mm",
-      "source": {"ref": "P1", "snippet": "Line to board edge distance CNC milling 0.25mm 0.20mm"}
+      "source": {"ref": "P1", "snippet": "19 Line to board edge distance CNC milling 0.25mm 0.20mm <0.20mm"}
     },
     {
       "check": "mask_bridge",
       "when": {"copper_weight": "1oz", "mask_color": "green"},
       "threshold": "4mil",
-      "source": {"ref": "P1", "snippet": "4（… green oil）"}
+      "source": {"ref": "P1", "snippet": "green solder mask Bridge（mil） copper thicknesss<2OZ 4（spacing between ICs is 8 mil, green oil），variegated or black oil≥4.5mil 3-4（spacing between ICs is 7-8 mil, green oil），variegated or black oil≥4mil"}
     },
     {
       "check": "mask_bridge",
@@ -50,7 +50,7 @@
     },
     {
       "check": "mask_bridge",
-      "when": {"copper_weight": "2oz"},
+      "when": {"copper_weight": "2oz", "mask_color": "green"},
       "threshold": "5mil",
       "source": {"ref": "P1", "snippet": "copper thicknesss≥2OZ 5 4"}
     }
