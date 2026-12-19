@@ -1,0 +1,58 @@
+{
+  "profile_schema": 1,
+  "id": "pcbway",
+  "name": "PCBWay PCB capabilities",
+  "sources": [
+    {"ref": "P1", "url": "https://www.pcbway.com/capabilities.html", "fetched": "2026-12-19"}
+  ],
+  "rules": [
+    {
+      "check": "copper_spacing",
+      "when": {"copper_weight": "1oz", "layer_position": "outer"},
+      "threshold": "6mil",
+      "source": {"ref": "P1", "snippet": "copper thickness 35um ≥5/6 mil … 70um ≥7/8mil"}
+    },
+    {
+      "check": "copper_spacing",
+      "when": {"copper_weight": "2oz", "layer_position": "outer"},
+      "threshold": "8mil",
+      "source": {"ref": "P1", "snippet": "copper thickness 35um ≥5/6 mil … 70um ≥7/8mil"}
+    },
+    {
+      "check": "hole_to_copper",
+      "when": {"layer_position": "inner", "layer_count": "4"},
+      "threshold": "7mil",
+      "source": {"ref": "P1", "snippet": "4L ≥7MIL … ≥10L ≥10MIL"}
+    },
+    {
+      "check": "hole_to_copper",
+      "when": {"layer_position": "inner", "layer_count": "10+"},
+      "threshold": "10mil",
+      "source": {"ref": "P1", "snippet": "4L ≥7MIL … ≥10L ≥10MIL"}
+    },
+    {
+      "check": "copper_to_edge",
+      "when": {"edge_type": "routed"},
+      "threshold": "0.25mm",
+      "source": {"ref": "P1", "snippet": "Line to board edge distance CNC milling 0.25mm 0.20mm"}
+    },
+    {
+      "check": "mask_bridge",
+      "when": {"copper_weight": "1oz", "mask_color": "green"},
+      "threshold": "4mil",
+      "source": {"ref": "P1", "snippet": "4（… green oil）"}
+    },
+    {
+      "check": "mask_bridge",
+      "when": {"copper_weight": "1oz", "mask_color": ["red", "yellow", "blue", "purple", "black", "white"]},
+      "threshold": "4.5mil",
+      "source": {"ref": "P1", "snippet": "variegated or black oil≥4.5mil"}
+    },
+    {
+      "check": "mask_bridge",
+      "when": {"copper_weight": "2oz"},
+      "threshold": "5mil",
+      "source": {"ref": "P1", "snippet": "copper thicknesss≥2OZ 5 4"}
+    }
+  ]
+}
