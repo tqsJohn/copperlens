@@ -2,7 +2,7 @@
 //!
 //! 逐铜层（scope = 层，path 字节序）用阈值模式线距（[`scan_same_layer`]）列出间距可能低于阈值的
 //! 铜岛对：实体为 possible 分岛的岛对，basis 为 net_basis = "geometric_island"、route = "pairs" |
-//! "boolean"；半径外的岛对计 pass。没有铜层时 board scope 为 not_applicable(no_copper_layer)。
+//! "boolean"；半径外的岛对按 judge_beyond 计数（候选缺阈值 → uncertain）。没有铜层时 board scope 为 not_applicable(no_copper_layer)。
 //! 检查不另行合成（所用几何已在 prepare 中准入、合成并结算）；工作量按每层 SPACING_PAIR_EVAL_MAX
 //! 封顶（先计数后求值），超限该层 blocked（measure_work_budget_exceeded），不输出部分列表。
 
@@ -100,7 +100,7 @@ fn evaluate(
     if pairs.hidden_merge {
         sink.coverage_loss(BOOLEAN_HIDDEN_MERGE_POSSIBLE);
     }
-    sink.count_pass(pairs.pass_beyond);
+    sink.count_beyond(pairs.pass_beyond, set, pairs.hidden_merge);
     let entities = std::mem::take(&mut pairs.entities);
     for tracker in entities.into_values() {
         let meta = EntityMeta {
@@ -185,7 +185,7 @@ mod tests {
             vec![format!("layer:{}/audit/copper_spacing", layer.path)]
         );
 
-        // 上限足够时该层正常评估：A–B 为 fail，其余两对按 pass 计
+        // 上限足够时该层正常评估：A–B 为 fail，其余两对按 judge_beyond 计数
         let mut diags = Vec::new();
         let mut ctx = CheckCtx {
             check: CHECK,

@@ -14,7 +14,8 @@
 //!   集合比较（不一致时 uncertain，原因 edge_type_undeclared）。basis：edge_basis =
 //!   "profile_centerline"、edge_type = routed | vcut | undeclared。
 //! - 搜索半径 R = scale(阈值上端) + slack + max(dev) + 1（缩放单位）：包围盒相距 > R 或核心距离 > R 的
-//!   （岛, 中心线基元）对，真实距离 > 阈值上端；没有候选的岛计 pass。
+//!   （岛, 中心线基元）对，真实距离 > 阈值上端；每对的核心距离上限用该对自身的偏差
+//!   （[`pair_limit`]：scale(阈值上端) + slack + 本基元 dev + 1）；没有候选的岛按 judge_beyond 计数。
 //! - board scope：没有铜层 → not_applicable(no_copper_layer)；没有 Profile 层 →
 //!   not_applicable(no_profile_layer)；多于一个 → blocked(audit_profile_layer_ambiguous)；Profile 几何
 //!   被阻断 → blocked(audit_layer_geometry_blocked)；没有中心线 → not_applicable(no_profile_centerline)。
@@ -255,7 +256,9 @@ fn evaluate(
                 return Ok(None);
             }
             let prim = &edge.prims[k];
-            let Some(cd) = core_distance(&prim.core, core, radius, 0)? else {
+            // 每对的上限与下方 widen 用同一偏差：核心距离 > 该上限的对真实距离 > 阈值上端
+            let limit = pair_limit(radius_nm, slack, prim.dev)?;
+            let Some(cd) = core_distance(&prim.core, core, limit, 0)? else {
                 continue;
             };
             let floor = ovf(i128::try_from(cd.bound.floor).ok())?;
@@ -282,7 +285,11 @@ fn evaluate(
         sink.coverage_loss(PROFILE_NON_DRAW_ITEMS);
     }
     let beyond = cores.len().saturating_sub(trackers.len());
-    sink.count_pass(u64::try_from(beyond).unwrap_or(u64::MAX));
+    sink.count_beyond(
+        u64::try_from(beyond).unwrap_or(u64::MAX),
+        set,
+        edge.non_draw,
+    );
     for tracker in trackers.into_values() {
         let meta = EntityMeta {
             layers: vec![copper.path.to_owned(), edge.path.to_owned()],
@@ -296,6 +303,15 @@ fn evaluate(
         })?;
     }
     Ok(Some(sink))
+}
+
+/// （铜岛, 中心线基元）对的核心距离上限（缩放单位）= scale(radius_nm) + slack + dev + 1：铜侧单侧偏差
+/// slack 与该基元自身的偏差 dev；核心距离超过它的对，真实距离 > radius_nm。
+fn pair_limit(radius_nm: i64, slack: i64, dev: i64) -> Result<i64, Overflow> {
+    ovf(scale(radius_nm)
+        .and_then(|r| r.checked_add(slack))
+        .and_then(|r| r.checked_add(dev))
+        .and_then(|r| r.checked_add(1)))
 }
 
 /// 候选 c（pair = (岛, 中心线基元)）的位置与证据：中心线与铜岛最近点连线的中点（中心线侧半径取 0，
@@ -537,5 +553,15 @@ mod tests {
         let (data, diags) = run_on(&loaded, 2);
         assert_eq!(data["checks"][0]["verdict"], "fail", "{data}");
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn pair_limit_uses_prim_dev() {
+        // 上限只含本基元的 dev，不含全局 dev_max
+        let base = scale(150_000).unwrap();
+        assert_eq!(pair_limit(150_000, 7, 0), Ok(base + 8));
+        assert_eq!(pair_limit(150_000, 7, 30), Ok(base + 38));
+        assert_eq!(pair_limit(i64::MAX, 0, 0), Err(Overflow));
+        assert_eq!(pair_limit(0, i64::MAX, 1), Err(Overflow));
     }
 }

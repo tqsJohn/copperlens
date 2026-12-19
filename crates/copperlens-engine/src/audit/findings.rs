@@ -24,7 +24,8 @@ use copperlens_spec::request::AuditCheck;
 
 use super::context::{Basis, SelectorContext, SelectorValue};
 use super::judge::{
-    CheckVerdict, Comparator, DecidedOn, Judgement, RuleSeverity, Threshold, ThresholdSet, Unit,
+    judge_beyond, CheckVerdict, Comparator, DecidedOn, Judgement, RuleSeverity, Threshold,
+    ThresholdSet, Unit,
 };
 use super::profile::Profile;
 use crate::measure::Length;
@@ -176,7 +177,7 @@ impl ThresholdOut {
 
 /// 检查推入 sink 的一条发现（每个被评估的实体一条）。
 ///
-/// rank_key 越小越差：min 型阈值用 2·lower，max 型用 −2·upper（平局时依次比较 location 与 tie_key）。
+/// rank_key 越小越差：2·measured.lower（平局时依次比较 location 与 tie_key）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindingDraft {
     pub layers: Vec<String>,
@@ -222,6 +223,15 @@ fn worse_first(a: &FindingDraft, b: &FindingDraft) -> Ordering {
     key(a).cmp(&key(b))
 }
 
+/// scope 级原因的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Note {
+    /// 覆盖缺失（[`FindingSink::coverage_loss`]），输出到 coverage_loss。
+    CoverageLoss,
+    /// 半径外实体非 pass 时的判定原因（[`FindingSink::count_beyond`]），输出到 scope reasons。
+    Beyond,
+}
+
 /// 一个 (检查, scope) 的发现收集器。
 #[derive(Debug)]
 pub struct FindingSink {
@@ -230,7 +240,9 @@ pub struct FindingSink {
     pass: u64,
     fail: u64,
     uncertain: u64,
-    coverage_loss: BTreeSet<&'static str>,
+    /// scope 级原因 (种类, 原因)：去重，同一种类内按字典序输出。两类合为一个集合，使 FindingSink（经
+    /// [`ScopeResult::Evaluated`] 作为 Err 返回）不超过 clippy result_large_err 的上限。
+    notes: BTreeSet<(Note, &'static str)>,
     /// (推入序号, draft)；超过 2 × FINDINGS_PER_SCOPE_MAX 时截到最差的 FINDINGS_PER_SCOPE_MAX 条。
     kept: Vec<(u64, FindingDraft)>,
     pushed: u64,
@@ -244,7 +256,7 @@ impl FindingSink {
             pass: 0,
             fail: 0,
             uncertain: 0,
-            coverage_loss: BTreeSet::new(),
+            notes: BTreeSet::new(),
             kept: Vec::new(),
             pushed: 0,
         }
@@ -288,12 +300,29 @@ impl FindingSink {
 
     /// 记录一项覆盖缺失（去重、按字典序输出）：该 scope 不能判 pass。
     pub fn coverage_loss(&mut self, reason: &'static str) {
-        self.coverage_loss.insert(reason);
+        self.notes.insert((Note::CoverageLoss, reason));
     }
 
-    /// 批量计 pass（阈值模式中半径外未逐个评估的实体），不产生 finding。
+    /// 批量累加 pass 计数（只用于已由 judge 判定为 pass 的实体，如 acid_trap 的已判定轮廓）；
+    /// 半径外未逐个评估的实体用 [`FindingSink::count_beyond`]。不产生 finding。
     pub fn count_pass(&mut self, n: u64) {
         self.pass = self.pass.saturating_add(n);
+    }
+
+    /// 阈值模式中半径外、未逐个评估的 n 个实体：按 [`judge_beyond`] 判定后批量计数，不产生 finding。
+    /// 非 pass 时计入 uncertain，判定原因记入 scope reasons。n = 0 时不做任何事。
+    pub fn count_beyond(&mut self, n: u64, set: &ThresholdSet, coverage_loss: bool) {
+        if n == 0 {
+            return;
+        }
+        let j = judge_beyond(set, coverage_loss);
+        if j.verdict == CheckVerdict::Pass {
+            self.pass = self.pass.saturating_add(n);
+        } else {
+            self.uncertain = self.uncertain.saturating_add(n);
+            self.notes
+                .extend(j.reasons.into_iter().map(|r| (Note::Beyond, r)));
+        }
     }
 
     /// 排序并只留最差的 FINDINGS_PER_SCOPE_MAX 条。
@@ -303,16 +332,34 @@ impl FindingSink {
         self.kept.truncate(FINDINGS_PER_SCOPE_MAX);
     }
 
-    /// (检查级结果, 按最差优先排好的列出项)。
-    fn finish(mut self) -> (Counts, Vec<&'static str>, Vec<FindingDraft>) {
+    /// (计数, coverage_loss, 半径外实体的判定原因, 按最差优先排好的列出项)。
+    fn finish(
+        mut self,
+    ) -> (
+        Counts,
+        Vec<&'static str>,
+        Vec<&'static str>,
+        Vec<FindingDraft>,
+    ) {
         self.truncate();
         let counts = Counts {
             pass: self.pass,
             fail: self.fail,
             uncertain: self.uncertain,
         };
-        let listed = self.kept.into_iter().map(|(_, d)| d).collect();
-        (counts, self.coverage_loss.into_iter().collect(), listed)
+        let notes = |kind: Note| {
+            self.notes
+                .iter()
+                .filter(|&&(k, _)| k == kind)
+                .map(|&(_, r)| r)
+                .collect()
+        };
+        (
+            counts,
+            notes(Note::CoverageLoss),
+            notes(Note::Beyond),
+            self.kept.into_iter().map(|(_, d)| d).collect(),
+        )
     }
 }
 
@@ -477,7 +524,7 @@ pub fn assemble(
                         report.scope.name()
                     )));
                 }
-                let (counts, coverage_loss, listed) = sink.finish();
+                let (counts, coverage_loss, beyond_reasons, listed) = sink.finish();
                 let first = findings.len();
                 findings.extend(
                     listed
@@ -489,6 +536,7 @@ pub fn assemble(
                     report.scope,
                     counts,
                     coverage_loss,
+                    beyond_reasons,
                     &findings[first..],
                 )
             }
@@ -589,18 +637,20 @@ impl CheckEntry {
         }
     }
 
-    /// listed：该 scope 列出的 findings（最差优先）。
+    /// listed：该 scope 列出的 findings（最差优先）；beyond_reasons：半径外实体的判定原因，fail /
+    /// uncertain 时作为 scope reasons。
     fn evaluated(
         check: AuditCheck,
         scope: Scope,
         counts: Counts,
         coverage_loss: Vec<&'static str>,
+        beyond_reasons: Vec<&'static str>,
         listed: &[Finding],
     ) -> CheckEntry {
         let (verdict, reasons) = if counts.fail > 0 {
-            (CheckVerdict::Fail, Vec::new())
+            (CheckVerdict::Fail, beyond_reasons)
         } else if counts.uncertain > 0 || !coverage_loss.is_empty() {
-            (CheckVerdict::Uncertain, Vec::new())
+            (CheckVerdict::Uncertain, beyond_reasons)
         } else if counts.pass > 0 {
             (CheckVerdict::Pass, Vec::new())
         } else {
@@ -832,6 +882,45 @@ mod tests {
                 uncertain: 0
             })
         );
+    }
+
+    #[test]
+    fn count_beyond_reports_scope_reasons() {
+        // 缺阈值的候选集合：半径外实体不能计为通过
+        let partial = ThresholdSet {
+            candidates: [Some("0.2mm"), None]
+                .into_iter()
+                .map(|t| ThresholdCandidate {
+                    threshold: t.map(|t| parse_threshold(t).unwrap()),
+                    comparator: Comparator::MinInclusive,
+                    severity: RuleSeverity::Error,
+                    rule: None,
+                    source: None,
+                })
+                .collect(),
+            ambiguity: vec!["edge_type_undeclared"],
+        };
+        let mut sink = FindingSink::new(AuditCheck::CopperSpacing, layer());
+        sink.count_beyond(0, &partial, false);
+        assert_eq!((sink.pass, sink.fail, sink.uncertain), (0, 0, 0));
+        assert!(sink.notes.is_empty());
+        sink.count_beyond(3, &partial, false);
+        let data = assemble_one(sink);
+        let entry = &data.checks[0];
+        assert_eq!(entry.verdict, CheckVerdict::Uncertain);
+        assert_eq!(
+            entry.counts,
+            Some(Counts {
+                pass: 0,
+                fail: 0,
+                uncertain: 3
+            })
+        );
+        assert_eq!(
+            entry.reasons,
+            ["edge_type_undeclared", "threshold_not_provided"]
+        );
+        assert!(data.findings.is_empty());
     }
 
     #[test]

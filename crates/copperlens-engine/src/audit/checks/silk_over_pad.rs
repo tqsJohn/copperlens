@@ -4,7 +4,7 @@
 //! compose 输出的每个形状（legend 岛），取它到同面全部阻焊层开窗形状的最小跨层距离。两侧来自不同层，
 //! 可能重叠或嵌套，所以用 [`poly_poly`] 的非 disjoint 模式（顶点 winding 包含 + 边相交，接触即 0），
 //! 不只算边距离。区间为两侧单侧偏差（[`shape_slack`]）之和的双向放宽（empirical，boolean_e6）。
-//! 半径内没有开窗的 legend 岛计 pass；basis 为 operand = "mask_opening"、containment = "winding"。
+//! 半径内没有开窗的 legend 岛按 judge_beyond 计数；basis 为 operand = "mask_opening"、containment = "winding"。
 //! severity 由 profile 给出（silk_over_pad 固定 warning），本检查不覆盖。
 //!
 //! 没有丝印层时 board scope 为 not_applicable(no_legend_layer)；丝印层 side 未知为
@@ -15,7 +15,9 @@
 //!
 //! 搜索半径 R = scale(radius_nm) + slack_l + max(slack_m) + 1（缩放单位）：形状边距离 > R 的对，
 //! 真实间隙 > R − slack_l − slack_m > scale(radius_nm)；真实形状接触而近似形状分开时，近似边距离
-//! ≤ slack_l + slack_m < R，一定被求值。
+//! ≤ slack_l + slack_m < R，一定被求值。R 只用于索引查询与 poly_poly 的搜索上限；每对的接受上限用该对
+//! 自身的偏差（[`pair_limit`]：scale(radius_nm) + slack_l + 该开窗所属阻焊层的 slack_m + 1），与该对的
+//! 区间放宽一致。
 
 use std::collections::BTreeMap;
 
@@ -175,15 +177,17 @@ fn evaluate(
             if evals > pair_max {
                 return Ok(None);
             }
+            let owner = open.owner[j];
+            // 每对的接受上限与下方 widen 用同一偏差：边距离 > 该上限的对真实间隙 > radius_nm
+            let limit = pair_limit(radius_nm, slack_l, slack_m[owner])?;
             // 非 disjoint：包含（顶点 winding）或边相交时 bound 为 0
             let found = poly_poly(poly, &open.polys[j], radius, 0, false)?
-                .filter(|d| within(d.bound, radius));
+                .filter(|d| within(d.bound, limit));
             let Some(cd) = found else {
                 continue;
             };
             let floor = ovf(i128::try_from(cd.bound.floor).ok())?;
             let ceil = ovf(i128::try_from(cd.bound.ceil).ok())?;
-            let owner = open.owner[j];
             // 两侧边界各可能在真实边界的任一侧：2·slack_l + 2·slack_m（2 倍单位）
             let widen = 2 * (i128::from(slack_l) + i128::from(slack_m[owner]));
             trackers.entry(i).or_default().push(Candidate {
@@ -201,7 +205,7 @@ fn evaluate(
 
     let mut sink = FindingSink::new(CHECK, Scope::Layer(silk.path.to_owned()));
     let quiet = legend_polys.len() - trackers.len();
-    sink.count_pass(u64::try_from(quiet).unwrap_or(u64::MAX));
+    sink.count_beyond(u64::try_from(quiet).unwrap_or(u64::MAX), set, false);
     for tracker in trackers.into_values() {
         let (_, j) = ovf(tracker.best().map(|c| c.pair))?;
         let mask = &masks[open.owner[j]];
@@ -217,6 +221,15 @@ fn evaluate(
         })?;
     }
     Ok(Some(sink))
+}
+
+/// (legend 岛, 开窗) 对的接受上限（缩放单位）= scale(radius_nm) + slack_l + slack_m + 1：丝印侧单侧偏差
+/// slack_l 与该开窗所属阻焊层的单侧偏差 slack_m；边距离超过它的对，真实间隙 > radius_nm。
+fn pair_limit(radius_nm: i64, slack_l: i64, slack_m: i64) -> Result<i64, Overflow> {
+    ovf(scale(radius_nm)
+        .and_then(|r| r.checked_add(slack_l))
+        .and_then(|r| r.checked_add(slack_m))
+        .and_then(|r| r.checked_add(1)))
 }
 
 /// 候选 c 的位置与证据：legend 岛与开窗边界的最近点（gap_point_from(…, 0, 0)）；证据为 legend 侧
@@ -332,5 +345,15 @@ mod tests {
             "{report:?}"
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn pair_limit_uses_owner_slack() {
+        // 上限只含该开窗所属阻焊层的 slack_m，不含全部阻焊层的最大值
+        let base = scale(100_000).unwrap();
+        assert_eq!(pair_limit(100_000, 5, 0), Ok(base + 6));
+        assert_eq!(pair_limit(100_000, 5, 40), Ok(base + 46));
+        assert_eq!(pair_limit(i64::MAX, 0, 0), Err(Overflow));
+        assert_eq!(pair_limit(0, 1, i64::MAX), Err(Overflow));
     }
 }

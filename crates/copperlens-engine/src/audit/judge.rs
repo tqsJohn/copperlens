@@ -128,13 +128,13 @@ pub enum Unit {
     Udeg,
 }
 
-/// 阈值的比较方式：min_* 要求测量值不小于（大于）阈值，max_inclusive 要求不大于阈值。
+/// 阈值的比较方式：min_inclusive 要求测量值不小于阈值，min_exclusive 要求大于阈值（距离 / 角度
+/// 下限类检查只有这两种）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Comparator {
     MinInclusive,
     MinExclusive,
-    MaxInclusive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -293,7 +293,6 @@ fn sorted(mut reasons: Vec<&'static str>) -> Vec<&'static str> {
 ///
 /// - min_inclusive：fail ⇔ upper < t.lo；pass ⇔ lower ≥ t.hi；
 /// - min_exclusive：fail ⇔ upper ≤ t.lo；pass ⇔ lower > t.hi；
-/// - max_inclusive：fail ⇔ lower > t.hi；pass ⇔ upper ≤ t.lo；
 ///
 /// 无上界时 upper 相关的条件都不成立。pass 且 coverage_loss → uncertain(`coverage_loss`)；
 /// 其余 → uncertain(`interval_straddles_threshold`)。fail 不受 coverage_loss 影响。
@@ -318,10 +317,6 @@ pub fn judge_one(
             upper_is(Rational::le, &t.lo).then_some(DecidedOn::Upper),
             (m.lower > t.hi).then_some(DecidedOn::Lower),
         ),
-        Comparator::MaxInclusive => (
-            (m.lower > t.hi).then_some(DecidedOn::Lower),
-            upper_is(Rational::le, &t.lo).then_some(DecidedOn::Upper),
-        ),
     };
     match (fail, pass) {
         (Some(on), _) => Judgement::new(CheckVerdict::Fail, Some(on), Vec::new()),
@@ -344,6 +339,25 @@ pub fn judge_one(
 /// - 各候选判定一致 → 取之（reasons 合并，decided_on 取第一个候选的）；
 /// - 不一致 → uncertain（ambiguity；为空时 `rule_overlap`），不取最严。
 pub fn judge(m: &MeasuredInterval, set: &ThresholdSet, coverage_loss: bool) -> Judgement {
+    judge_set(set, |t, cmp| judge_one(m, t, cmp, coverage_loss))
+}
+
+/// 搜索半径外、未逐个评估的实体：前提是真值 > radius_nm ≥ 每个候选的 hi（radius_nm 为
+/// `threshold_spacing::radius_nm` 的结果）。每个有阈值的候选都是下限类比较，
+/// 必然满足（pass；coverage_loss 时 uncertain(`coverage_loss`)）；候选集合规则与 [`judge`] 相同
+/// （部分缺阈值 → uncertain，全部缺 → not_applicable）。
+pub fn judge_beyond(set: &ThresholdSet, coverage_loss: bool) -> Judgement {
+    judge_set(set, |_, _| {
+        if coverage_loss {
+            Judgement::new(CheckVerdict::Uncertain, None, vec![COVERAGE_LOSS])
+        } else {
+            Judgement::new(CheckVerdict::Pass, Some(DecidedOn::Lower), Vec::new())
+        }
+    })
+}
+
+/// 候选集合规则（[`judge`] 与 [`judge_beyond`] 共用）；one 给出单个有阈值候选的判定。
+fn judge_set(set: &ThresholdSet, one: impl Fn(&Threshold, Comparator) -> Judgement) -> Judgement {
     let provided: Vec<&Threshold> = set
         .candidates
         .iter()
@@ -365,7 +379,7 @@ pub fn judge(m: &MeasuredInterval, set: &ThresholdSet, coverage_loss: bool) -> J
         .candidates
         .iter()
         .zip(&provided)
-        .map(|(c, t)| judge_one(m, t, c.comparator, coverage_loss))
+        .map(|(c, t)| one(t, c.comparator))
         .collect();
     let first = &judgements[0];
     if judgements.iter().all(|j| j.verdict == first.verdict) {
@@ -482,26 +496,13 @@ mod tests {
     }
 
     #[test]
-    fn max_inclusive_boundaries_and_unbounded_upper() {
-        let cmp = Comparator::MaxInclusive;
-        let j = verdict(&nm(100_001, 100_002), "0.1mm", cmp);
-        assert_eq!(
-            (j.verdict, j.decided_on),
-            (CheckVerdict::Fail, Some(DecidedOn::Lower))
-        );
-        let j = verdict(&nm(0, 100_000), "0.1mm", cmp);
-        assert_eq!(
-            (j.verdict, j.decided_on),
-            (CheckVerdict::Pass, Some(DecidedOn::Upper))
-        );
+    fn unbounded_upper_never_fails_min() {
         let unbounded = MeasuredInterval::from_scaled2(0, UNBOUNDED2).unwrap();
         assert_eq!(unbounded.upper, None);
-        let j = verdict(&unbounded, "0.1mm", cmp);
-        assert_eq!(j.verdict, CheckVerdict::Uncertain);
-        assert_eq!(j.reasons, vec![INTERVAL_STRADDLES_THRESHOLD]);
-        // 无上界时 min 型也不能判 fail
+        // 无上界时 min 型不能判 fail
         let j = verdict(&unbounded, "0.1mm", Comparator::MinInclusive);
         assert_eq!(j.verdict, CheckVerdict::Uncertain);
+        assert_eq!(j.reasons, vec![INTERVAL_STRADDLES_THRESHOLD]);
     }
 
     #[test]
@@ -541,7 +542,7 @@ mod tests {
 
     #[test]
     fn unit_mismatch_is_blocked() {
-        let j = verdict(&nm(0, 1), "45deg", Comparator::MaxInclusive);
+        let j = verdict(&nm(0, 1), "45deg", Comparator::MinInclusive);
         assert_eq!(j.verdict, CheckVerdict::Blocked);
         assert_eq!(j.reasons, vec![UNIT_MISMATCH]);
     }
@@ -605,6 +606,37 @@ mod tests {
         let j = judge(&nm(200_000, 200_000), &two, true);
         assert_eq!(j.verdict, CheckVerdict::Uncertain);
         assert_eq!(j.reasons, vec![COVERAGE_LOSS]);
+    }
+
+    #[test]
+    fn judge_beyond_follows_set_semantics() {
+        // 全部候选有阈值 → pass
+        let one = set(&[Some("0.2mm")], Vec::new());
+        let j = judge_beyond(&one, false);
+        assert_eq!(
+            (j.verdict, j.decided_on),
+            (CheckVerdict::Pass, Some(DecidedOn::Lower))
+        );
+        assert!(j.reasons.is_empty());
+        // coverage_loss → uncertain(coverage_loss)
+        let j = judge_beyond(&one, true);
+        assert_eq!(j.verdict, CheckVerdict::Uncertain);
+        assert_eq!(j.decided_on, None);
+        assert_eq!(j.reasons, vec![COVERAGE_LOSS]);
+        // 部分缺阈值 → uncertain（ambiguity + threshold_not_provided）
+        let partial = set(&[Some("0.2mm"), None], vec!["edge_type_undeclared"]);
+        let j = judge_beyond(&partial, false);
+        assert_eq!(j.verdict, CheckVerdict::Uncertain);
+        assert_eq!(
+            j.reasons,
+            vec!["edge_type_undeclared", THRESHOLD_NOT_PROVIDED]
+        );
+        // 不同阈值的候选在半径外判定一致 → pass
+        let two = set(
+            &[Some("0.1mm"), Some("0.2mm")],
+            vec!["edge_type_undeclared"],
+        );
+        assert_eq!(judge_beyond(&two, false).verdict, CheckVerdict::Pass);
     }
 
     #[test]

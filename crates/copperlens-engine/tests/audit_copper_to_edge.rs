@@ -82,13 +82,22 @@ fn audit_text(inputs: &[PathBuf], profile_file: &Path, edge_type: Option<EdgeTyp
 
 /// 一个铜层 + 给定的 Profile 层（各为 (文件名, 文本)）的 audit 输出。
 fn audit(layers: &[(&str, String)], edge_type: Option<EdgeType>) -> Value {
+    audit_with(layers, profile, edge_type)
+}
+
+/// 同 [`audit`]，profile 文件由 make_profile 在临时目录中写出。
+fn audit_with(
+    layers: &[(&str, String)],
+    make_profile: impl Fn(&Path) -> PathBuf,
+    edge_type: Option<EdgeType>,
+) -> Value {
     let dir = scratch();
     let inputs: Vec<PathBuf> = layers
         .iter()
         .map(|(name, text)| write(dir.path(), name, text))
         .collect();
     let out: Value =
-        serde_json::from_str(&audit_text(&inputs, &profile(dir.path()), edge_type)).unwrap();
+        serde_json::from_str(&audit_text(&inputs, &make_profile(dir.path()), edge_type)).unwrap();
     assert!(
         out["diagnostics"]
             .as_array()
@@ -325,4 +334,74 @@ fn audit_copper_to_edge_is_deterministic() {
     let profile = profile(dir.path());
     let first = audit_text(&inputs, &profile, None);
     assert_eq!(first, audit_text(&inputs, &profile, None));
+}
+
+#[test]
+fn beyond_radius_partial_thresholds_are_uncertain() {
+    // profile 只有 routed 阈值、edge_type 未声明：vcut 候选缺阈值；焊盘离板框 ≥ 4.5 mm，在半径外，
+    // 与半径内的实体一样按候选集合规则判 uncertain，不判 pass
+    let (x, y) = near_left(5_000_000);
+    let out = audit_with(
+        &[
+            ("l1.gbr", copper(x, y)),
+            ("edge.gbr", profile_layer(SQUARE)),
+        ],
+        |dir| {
+            write(
+                dir,
+                "profile.json",
+                r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[
+                    {"check":"copper_to_edge","when":{"edge_type":"routed"},"threshold":"0.2mm"}]}"#,
+            )
+        },
+        None,
+    );
+    let e = entry(&out);
+    assert!(e["scope"].as_str().unwrap().ends_with("l1.gbr"), "{e}");
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+    assert_eq!(
+        e["reasons"],
+        json!(["edge_type_undeclared", "threshold_not_provided"])
+    );
+}
+
+/// 直线段（y = −1001098 nm）与大半径圆弧组成的板框（复现输入 x1098/edge.gbr，逐字节）。
+const X1098_EDGE: &str = "%TF.FileFunction,Profile,NP*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n\
+    %ADD10C,0.100000*%\nD10*\nG01*\nX500000Y-1001098D02*\nX1000000Y-1001098D01*\nG75*\n\
+    X86638Y-1743489D02*\nG03*\nX-1742989Y87504I-4330127J-2500000D01*\nM02*\n";
+
+/// 1 mm × 1 mm 铜 region（复现输入 x1098/top.gbr，逐字节）。
+const X1098_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n\
+    G36*\nX0Y0D02*\nX1000000Y0D01*\nX1000000Y1000000D01*\nX0Y1000000D01*\nX0Y0D01*\nG37*\nM02*\n";
+
+#[test]
+fn per_pair_limit_drops_overreaching_line_candidate() {
+    // 每对的候选上限只用该对中心线基元自身的偏差：routed 1 mm 下，直线对（core 1_001_098）与圆弧对
+    // 都超出各自的每对上限，实体在半径外，按 judge_beyond 计数；Profile 层远处的 flash 带来
+    // coverage_loss，实体计 uncertain 且不列出区间排除可能真值的 finding
+    let edge = X1098_EDGE.replace("M02*\n", "X20000000Y20000000D03*\nM02*\n");
+    let out = audit_with(
+        &[("top.gbr", X1098_TOP.to_owned()), ("edge.gbr", edge)],
+        |dir| {
+            write(
+                dir,
+                "profile.json",
+                r#"{"profile_schema":1,"id":"e","name":"e","sources":[],"rules":[{"check":"copper_to_edge","when":{"edge_type":"routed"},"threshold":"1mm"}]}"#,
+            )
+        },
+        Some(EdgeType::Routed),
+    );
+    assert!(findings(&out).is_empty(), "{out}");
+    let e = entry(&out);
+    assert_eq!(
+        e["counts"],
+        json!({"pass": 0, "fail": 0, "uncertain": 1}),
+        "{out}"
+    );
+    assert_eq!(
+        e["coverage_loss"],
+        json!(["profile_non_draw_items"]),
+        "{out}"
+    );
 }
