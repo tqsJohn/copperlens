@@ -9,8 +9,8 @@
 //!   ANALYTIC_COORD_BOUND_NM、无含 Off 部件的 Group → 图元对路径，否则布尔路径；
 //! - 实体为 possible 分岛的根对 `(min(root_a, root_b), max(root_a, root_b))`，每个实体一个
 //!   [`MinTracker`]；possible 同根的对（键两端相同）上界为 UNBOUNDED2，只给下界；
-//! - 未访问的 possible 不同岛对计为 pass（[`SameLayerPairs::pass_beyond`] =
-//!   k·(k − 1)/2 − 已访问的不同根键数，k 为 possible 根数）；
+//! - 未访问的 possible 不同岛对（真实间隙 > radius_nm ≥ 每个候选 hi）按 judge_beyond 计数
+//!   （[`SameLayerPairs::pass_beyond`] = k·(k − 1)/2 − 已访问的不同根键数，k 为 possible 根数）；
 //! - 布尔路径的合成可能隐藏合并（[`outward_deviation`] > 0）时 [`SameLayerPairs::hidden_merge`]
 //!   为真，使用者记 coverage_loss（该 scope 不能判 pass）；
 //! - 核心距离 / 边距离求值次数（分岛与半径扫描合计）超过 pair_max 时整层 BudgetExceeded，不给部分结果。
@@ -181,13 +181,13 @@ pub(crate) enum SameLayerScan {
     Evaluated(SameLayerPairs),
 }
 
-/// 半径内的岛对（按 possible 根对聚合）与半径外按 pass 计的岛对数。
+/// 半径内的岛对（按 possible 根对聚合）与半径外按 judge_beyond 计数的岛对数。
 pub(crate) struct SameLayerPairs {
     /// "pairs" | "boolean"。
     pub route: &'static str,
     /// (min 根, max 根) → 该岛对的最小间距；两端相同为 possible 同岛（上界 UNBOUNDED2）。
     pub entities: BTreeMap<(usize, usize), MinTracker>,
-    /// 未访问的 possible 不同岛对数（真实间隙 > radius_nm）。
+    /// 未访问的 possible 不同岛对数（真实间隙 > radius_nm ≥ 每个候选 hi），使用者按 judge_beyond 计数。
     pub pass_beyond: u64,
     /// 布尔路径的合成可能隐藏合并。
     pub hidden_merge: bool,
@@ -556,7 +556,7 @@ mod tests {
         });
         assert_eq!(pairs.route, "pairs");
         assert!(!pairs.hidden_merge);
-        // 只有 0.3 mm 的 A–B 在半径内；B–C（0.6 mm）与 A–C（1.2 mm）按 pass 计
+        // 只有 0.3 mm 的 A–B 在半径内；B–C（0.6 mm）与 A–C（1.2 mm）按 judge_beyond 计数
         assert_eq!(pairs.entities.len(), 1);
         let (&(a, b), tracker) = pairs.entities.iter().next().unwrap();
         assert_ne!(a, b);

@@ -14,7 +14,7 @@
 //! - 角度只用整数：dot 与 Q62 CORDIC 的 cos φ（[`cos_sin_deg`]，误差 ≤ 2^8）做 256 位精确比较，二分
 //!   得到夹角的 µdeg 区间 [lo, hi]，再按 2·ACID_DIR_ERR_UDEG 放宽后交给 [`judge`]；
 //! - 实体为凹顶点组：同一轮廓上下标相邻且与组首距离 < L 的凹顶点为一组，只取 lo 最小者（平局取下标
-//!   小）；没有凹顶点的轮廓计 1 个 pass；
+//!   小）；没有凹顶点的轮廓按 judge_beyond 计 1 个实体；
 //! - 走窗绕回 v 仍未达到 L 的轮廓 excluded：不判角，scope 记 coverage_loss
 //!   `acid_trap_contours_excluded`（该层不能 pass）并出 audit_acid_trap_excluded（info）。
 //!
@@ -439,7 +439,7 @@ fn evaluate(
             };
             let groups = groups(pts, &verts, walker.l2)?;
             if groups.is_empty() {
-                sink.count_pass(1);
+                sink.count_beyond(1, set, false);
                 continue;
             }
             for group in groups {

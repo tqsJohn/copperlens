@@ -35,8 +35,8 @@ use copperlens_spec::request::{
 
 use super::context::{HoleClass, LayerPosition, Selectors};
 use super::judge::{
-    parse_threshold, Comparator, RuleSeverity, Threshold, ThresholdCandidate, ThresholdSet, Unit,
-    RULE_OVERLAP,
+    parse_threshold, Comparator, Rational, RuleSeverity, Threshold, ThresholdCandidate,
+    ThresholdSet, Unit, RULE_OVERLAP,
 };
 
 /// 支持的 profile_schema。
@@ -76,11 +76,13 @@ const HOLE_CLASSES: [(HoleClass, &str); 3] = [
     (HoleClass::Pth, "pth"),
     (HoleClass::Npth, "npth"),
 ];
-const COMPARATORS: [(Comparator, &str); 3] = [
+/// 6 个检查都是距离 / 角度下限类规则，只接受下限比较（半径外实体的批量判定以此为前提）。
+const COMPARATORS: [(Comparator, &str); 2] = [
     (Comparator::MinInclusive, "min_inclusive"),
     (Comparator::MinExclusive, "min_exclusive"),
-    (Comparator::MaxInclusive, "max_inclusive"),
 ];
+/// acid_trap 阈值上限（µdeg）：拐角内角不超过 180deg。
+const ACID_THRESHOLD_MAX_UDEG: i64 = 180_000_000;
 
 /// 解析并合并后的 profile。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,6 +566,16 @@ fn parse_rule(
             )
         })?,
     };
+    let acid_max = Rational::from_int(ACID_THRESHOLD_MAX_UDEG);
+    if check == AuditCheck::AcidTrap
+        && (threshold.hi > acid_max
+            || (comparator == Comparator::MinExclusive && threshold.hi >= acid_max))
+    {
+        return Err(at(
+            &obj.ptr("threshold"),
+            "acid_trap thresholds must not exceed 180deg (and must be below 180deg with min_exclusive)",
+        ));
+    }
     let severity = match obj.string("severity")? {
         None => default_severity(check),
         Some("warning") => RuleSeverity::Warning,
@@ -1180,6 +1192,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.rules[0].severity, RuleSeverity::Warning);
+    }
+
+    #[test]
+    fn max_inclusive_comparator_is_rejected() {
+        // 6 个检查都是下限类规则：上限比较会让半径外的批量判定反向
+        let err = rule_err(
+            json!({"check": "copper_spacing", "threshold": "0.1mm", "comparator": "max_inclusive"}),
+        );
+        assert_prefix(
+            &err,
+            "/rules/0/comparator: invalid comparator 'max_inclusive'",
+        );
+    }
+
+    #[test]
+    fn acid_threshold_is_at_most_180deg() {
+        let err = rule_err(json!({"check": "acid_trap", "threshold": "180.000001deg"}));
+        assert_prefix(&err, "/rules/0/threshold: ");
+        let exclusive = parse(
+            &minimal(json!([{"check": "acid_trap", "threshold": "180deg",
+                             "comparator": "min_exclusive"}])),
+            false,
+        );
+        assert!(exclusive.is_err(), "{exclusive:?}");
+        assert!(parse(
+            &minimal(json!([{"check": "acid_trap", "threshold": "180deg"}])),
+            false
+        )
+        .is_ok());
     }
 
     #[test]

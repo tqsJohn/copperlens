@@ -749,7 +749,7 @@ fn evaluate(
             }
         }
         if tracker.best().is_none() {
-            sink.count_pass(1);
+            sink.count_beyond(1, &class.set, hidden_merge);
             continue;
         }
         push_entity(&mut sink, &class.set, tracker, hidden_merge, meta(), |c| {

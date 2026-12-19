@@ -4,7 +4,8 @@
 //! 阻焊桥：桥 = 同一阻焊层上不同开窗岛之间的阻焊材料，即开窗岛间的线距。开窗几何为 prepare 在极性
 //! 闸门放行后合成的 compose(L)（Negative 或未声明文件极性，dark = 开窗）；重叠的开窗合并为一个岛
 //! （没有桥）。实体为 possible 分岛的开窗岛对，basis 为 net_basis = "geometric_island"、route、
-//! opening_operand = "compose"、mask_polarity = "negative" | "unspecified"；半径外的岛对计 pass。
+//! opening_operand = "compose"、mask_polarity = "negative" | "unspecified"；半径外的岛对按 judge_beyond 计数
+//! （候选缺阈值 → uncertain）。
 //! 没有阻焊层时 board scope 为 not_applicable(no_mask_layer)。检查不另行合成（所用几何已在 prepare
 //! 中准入、合成并结算）；工作量按每层 SPACING_PAIR_EVAL_MAX 封顶（先计数后求值），超限该层 blocked
 //! （measure_work_budget_exceeded），不输出部分列表。开窗内部的 sliver 与开窗到板边的阻焊不检查。
@@ -114,7 +115,7 @@ fn evaluate(
     if pairs.hidden_merge {
         sink.coverage_loss(BOOLEAN_HIDDEN_MERGE_POSSIBLE);
     }
-    sink.count_pass(pairs.pass_beyond);
+    sink.count_beyond(pairs.pass_beyond, set, pairs.hidden_merge);
     let entities = std::mem::take(&mut pairs.entities);
     for tracker in entities.into_values() {
         let meta = EntityMeta {

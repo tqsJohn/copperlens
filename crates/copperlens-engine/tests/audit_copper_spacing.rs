@@ -1,4 +1,4 @@
-//! audit copper_spacing 端到端：阈值模式线距的判定、区间包含构造真值、半径外岛对计 pass、
+//! audit copper_spacing 端到端：阈值模式线距的判定、区间包含构造真值、半径外岛对按 judge_beyond 计数、
 //! possible 同岛对为 uncertain、每 scope 最多列出 100 条、无铜层 / 单岛为 not_applicable、同输入输出
 //! 逐字节一致。Gerber 与 profile 都在测试内生成（tempdir）；辅助函数照抄 tests/measure_interval.rs 与
 //! tests/audit_run.rs。所有者：TASK-009
@@ -67,10 +67,15 @@ fn audit_text(inputs: &[PathBuf], profile_file: &Path) -> String {
 
 /// 单个铜层（body）在阈值 threshold 下的 audit 输出。
 fn audit_layer(body: &str, threshold: &str) -> Value {
+    audit_layer_with(body, |dir| profile(dir, threshold))
+}
+
+/// 同 [`audit_layer`]，profile 文件由 make_profile 在临时目录中写出。
+fn audit_layer_with(body: &str, make_profile: impl Fn(&Path) -> PathBuf) -> Value {
     let dir = scratch();
     let layer = write(dir.path(), "l1.gbr", &copper(body));
-    let out: Value = serde_json::from_str(&audit_text(&[layer], &profile(dir.path(), threshold)))
-        .expect("valid JSON");
+    let out: Value =
+        serde_json::from_str(&audit_text(&[layer], &make_profile(dir.path()))).expect("valid JSON");
     assert!(
         out["diagnostics"]
             .as_array()
@@ -228,9 +233,30 @@ fn listing_caps_at_100() {
     assert_eq!(e["suppressed"], 50, "{e}");
     assert_eq!(e["counts"]["fail"], 150, "{e}");
     assert_eq!(e["counts"]["uncertain"], 0, "{e}");
-    // 300 个岛：其余 300·299/2 − 150 个岛对在半径外，计 pass
+    // 300 个岛：其余 300·299/2 − 150 个岛对在半径外，按 judge_beyond 计数（全部候选有阈值 → pass）
     assert_eq!(e["counts"]["pass"], 300 * 299 / 2 - 150, "{e}");
     assert_eq!(findings(&out).len(), 100);
+}
+
+#[test]
+fn beyond_radius_partial_thresholds_are_uncertain() {
+    // profile 只有 1oz 阈值、copper_weight 未声明（无 --copper-weight、无 gbrjob）：其余铜厚候选缺阈值；
+    // 两圆相距 5 mm，在半径外，与半径内的岛对一样按候选集合规则判 uncertain，不判 pass
+    let out = audit_layer_with(&two_circles(5_000_000), |dir| {
+        write(
+            dir,
+            "profile.json",
+            r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[
+                {"check":"copper_spacing","when":{"copper_weight":"1oz"},"threshold":"0.1mm"}]}"#,
+        )
+    });
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"]["uncertain"], 1, "{e}");
+    assert_eq!(
+        e["reasons"],
+        json!(["copper_weight_undeclared", "threshold_not_provided"])
+    );
 }
 
 #[test]
