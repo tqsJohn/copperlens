@@ -33,6 +33,7 @@ use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions};
 use copperlens_geom::distance::{point_point_dist2, point_seg_dist, DistBound};
 use copperlens_geom::expand::{Exposure, Item, Shape};
 use copperlens_geom::index::ItemIndex;
+use copperlens_geom::spacing::{scale, scaled, shift, Deviations, Poly, P};
 use copperlens_model::board::{BoardModel, LayerContent};
 use copperlens_model::diag::{CommonCode, DiagId, Diagnostic, MeasureCode, ResolveArg};
 use copperlens_model::drill::{DrillDoc, Plating};
@@ -45,7 +46,6 @@ use serde::Serialize;
 
 use super::area::file_start;
 use super::config::D_EMP_NM;
-use super::spacing::{scale, scaled, shift, Deviations, Poly, P};
 use super::width::draw_positions;
 use super::{id_list, Candidate, Length, MeasureValue, MinTracker, NotApplicable};
 
@@ -518,7 +518,7 @@ impl<'a> Pads<'a> {
             return Some(None);
         }
         let x = poly.boundary_distance(h)?;
-        let mut deviations = Deviations::default();
+        let mut deviations = Deviations::new(scale(D_EMP_NM)?);
         let mut s = 0i64;
         for item in &items {
             s = s.max(deviations.of(&item.shape)?);
