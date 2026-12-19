@@ -37,7 +37,7 @@ const DIR_FRAC_BITS: u32 = 62;
 /// Q8 坐标点 (x, y)。
 pub(crate) type Q8Point = (i32, i32);
 
-fn nm_per_inch() -> i128 {
+pub(super) fn nm_per_inch() -> i128 {
     nm_per_unit(LengthUnit::Inch)
 }
 
