@@ -1,0 +1,7 @@
+audit
+{fixtures}/generated/packages/kicad-style
+--profile
+jlcpcb
+--checks
+copper_to_edge
+--json

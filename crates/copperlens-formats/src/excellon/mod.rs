@@ -98,6 +98,7 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
                     source: None,
                     detail: None,
                 }),
+                function: scan.functions.get(&number).copied(),
                 pos: entry.pos,
             };
             (number, tool)

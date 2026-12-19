@@ -1,0 +1,9 @@
+audit
+{fixtures}/generated/packages/kicad-style
+--profile
+jlcpcb
+--profile-file
+{fixtures}/handwritten/audit-profiles/overlay-acid.json
+--checks
+acid_trap
+--json

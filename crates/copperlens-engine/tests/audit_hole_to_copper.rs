@@ -1,0 +1,873 @@
+//! audit hole_to_copper 端到端：孔壁到其他铜的区间包含构造真值、owner 岛排除、possible 同岛只给下界、
+//! NPTH 铜环 warning、无功能字段的镀铜孔按 {via, pth} 集合比较（不取最严）、镀铜未知与放量区间、槽孔
+//! 按胶囊、tool 直径未定时整层 blocked、无孔为 not_applicable、同输入输出逐字节一致。铜层、Excellon 与
+//! profile 都在测试内生成（tempdir）；辅助函数照抄 tests/audit_copper_spacing.rs。所有者：TASK-013
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use copperlens_engine::audit::run;
+use copperlens_spec::envelope::success_json;
+use copperlens_spec::request::{AuditCheck, AuditParams, AuditRequest, ProfileId};
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn scratch() -> TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir")
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, text).expect("write test file");
+    path
+}
+
+/// 铜层 Gerber：顶层铜的 X2 角色 + 4.6 格式（坐标即 nm）+ body。
+fn copper(body: &str) -> String {
+    format!("%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n{body}M02*\n")
+}
+
+/// 一条 C0.2 水平走线：(-2 mm, y) → (2 mm, y)，y 为 nm。
+fn trace(y: i64) -> String {
+    format!("%ADD11C,0.2*%\nD11*\nX-2000000Y{y}D02*\nX2000000Y{y}D01*\n")
+}
+
+/// Excellon：M48 头、可选 TA.AperFunction 属性行（attr 为空时没有）、METRIC、T1C<diameter>，体为 body。
+fn excellon(attr: &str, diameter: &str, body: &str) -> String {
+    let attr = if attr.is_empty() {
+        String::new()
+    } else {
+        format!("; #@! TA.AperFunction,{attr}\n")
+    };
+    format!("M48\n{attr}METRIC\nT1C{diameter}\n%\nT1\n{body}M30\n")
+}
+
+const VIA_DRILL: &str = "Plated,PTH,ViaDrill";
+
+/// hole_to_copper 的三类规则：via 0.2 mm、pth 0.3 mm、npth 0.2 mm；allowance 为 Some 时加
+/// params.pth_drill_allowance。
+fn profile(dir: &Path, allowance: Option<(&str, &str)>) -> PathBuf {
+    profile_with(dir, "0.2mm", allowance)
+}
+
+fn profile_with(dir: &Path, via: &str, allowance: Option<(&str, &str)>) -> PathBuf {
+    let params = allowance.map_or_else(String::new, |(min, max)| {
+        format!(r#""params":{{"pth_drill_allowance":{{"min":"{min}","max":"{max}"}}}},"#)
+    });
+    write(
+        dir,
+        "profile.json",
+        &format!(
+            r#"{{"profile_schema":1,"id":"t","name":"t","sources":[],{params}"rules":[
+            {{"check":"hole_to_copper","when":{{"hole_class":"via"}},"threshold":"{via}"}},
+            {{"check":"hole_to_copper","when":{{"hole_class":"pth"}},"threshold":"0.3mm"}},
+            {{"check":"hole_to_copper","when":{{"hole_class":"npth"}},"threshold":"0.2mm"}}]}}"#
+        ),
+    )
+}
+
+/// audit --profile-file <profile> --checks hole_to_copper 的紧凑 JSON 文本。
+fn audit_text(inputs: &[PathBuf], profile_file: &Path) -> String {
+    let req = AuditRequest {
+        params: AuditParams {
+            inputs: inputs.to_vec(),
+            overrides: Vec::new(),
+            profile: None,
+            profile_file: Some(profile_file.to_path_buf()),
+            copper_weight: None,
+            mask_color: None,
+            edge_type: None,
+            checks: vec![AuditCheck::HoleToCopper],
+            layer: Vec::new(),
+        },
+    };
+    success_json("audit", run(&req).expect("audit runs")).expect("envelope serializes")
+}
+
+/// 一个铜层（copper body）+ 一个钻孔文件（holes.drl）的 audit 输出。
+fn audit_board(copper_body: &str, drill: &str, allowance: Option<(&str, &str)>) -> Value {
+    let dir = scratch();
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(copper_body)),
+        write(dir.path(), "holes.drl", drill),
+    ];
+    parse(&audit_text(&inputs, &profile(dir.path(), allowance)))
+}
+
+fn parse(text: &str) -> Value {
+    let out: Value = serde_json::from_str(text).expect("valid JSON");
+    assert!(
+        diagnostics(&out).iter().all(|d| d["code"] != "internal"),
+        "{out}"
+    );
+    out
+}
+
+fn diagnostics(out: &Value) -> &Vec<Value> {
+    out["diagnostics"].as_array().expect("diagnostics")
+}
+
+fn diagnostic<'a>(out: &'a Value, code: &str) -> &'a Value {
+    diagnostics(out)
+        .iter()
+        .find(|d| d["code"] == code)
+        .unwrap_or_else(|| panic!("no {code}: {out}"))
+}
+
+/// 唯一的检查级结果。
+fn entry(out: &Value) -> &Value {
+    let checks = out["data"]["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1, "{out}");
+    assert_eq!(checks[0]["check"], "hole_to_copper");
+    &checks[0]
+}
+
+fn findings(out: &Value) -> &Vec<Value> {
+    out["data"]["findings"].as_array().expect("findings")
+}
+
+/// 唯一的 finding。
+fn finding(out: &Value) -> &Value {
+    let f = findings(out);
+    assert_eq!(f.len(), 1, "{out}");
+    &f[0]
+}
+
+fn bounds(measured: &Value) -> (i64, Option<i64>) {
+    (
+        measured["lower"].as_i64().unwrap(),
+        measured["upper"].as_i64(),
+    )
+}
+
+/// 0.3 mm via 在 (0, 0)，C0.5 焊盘（与走线不相接），走线边到孔壁 gap（nm）。
+fn via_near_trace(gap: i64) -> String {
+    format!(
+        "%ADD10C,0.5*%\nD10*\nX0Y0D03*\n{}",
+        trace(150_000 + gap + 100_000)
+    )
+}
+
+#[test]
+fn via_near_trace_fails() {
+    let out = audit_board(
+        &via_near_trace(150_000),
+        &excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n"),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "fail");
+    assert_eq!(f["basis"]["hole_class"], "via");
+    assert_eq!(f["basis"]["function"], "via_drill");
+    assert_eq!(f["basis"]["plating"], "plated");
+    assert_eq!(f["basis"]["diameter_basis"], "tool_diameter");
+    let (lower, upper) = bounds(&f["measured"]);
+    let upper = upper.expect("bounded");
+    assert!(lower <= 150_000 && 150_000 <= upper, "{f}");
+    // 证据：孔的源位置 + 走线
+    let evidence = f["evidence"].as_array().unwrap();
+    assert_eq!(evidence[0]["path"], "holes.drl", "{f}");
+    assert!(
+        diagnostics(&out)
+            .iter()
+            .all(|d| d["code"] != "audit_drill_function_unknown"),
+        "{out}"
+    );
+}
+
+#[test]
+fn hole_at_threshold_straddles() {
+    // 走线边到孔壁恰为 via 阈值 0.2 mm：区间跨阈值，只能 uncertain
+    let t = 200_000;
+    let out = audit_board(
+        &via_near_trace(t),
+        &excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n"),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 0, "uncertain": 1}),
+        "{out}"
+    );
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    let reasons = f["reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|r| r == "interval_straddles_threshold"),
+        "{f}"
+    );
+    let (lower, upper) = bounds(&f["measured"]);
+    let upper = upper.expect("bounded");
+    assert!(lower < t && t <= upper, "{f}");
+}
+
+#[test]
+fn hole_beyond_widen_passes() {
+    let out = audit_board(
+        &via_near_trace(205_000),
+        &excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n"),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 1, "fail": 0, "uncertain": 0}),
+        "{out}"
+    );
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
+fn own_pad_is_excluded() {
+    let out = audit_board(
+        "%ADD10C,1.0*%\nD10*\nX0Y0D03*\n",
+        &excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n"),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"]["pass"], 1, "{out}");
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
+fn possible_owner_gives_lower_bound_only() {
+    // A、B 两个 C2.6 圆真实重叠约 40 nm，内接多边形分开（possible 同岛）；孔在 A 内靠近 B 处，
+    // 孔壁到 B 约 0.15 mm
+    let body = "%ADD10C,2.6*%\nD10*\nX0Y0D03*\nX2599764Y31906D03*\n";
+    let out = audit_board(body, &excellon(VIA_DRILL, "0.300", "X1.0Y0.0\n"), None);
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    assert!(f["measured"]["upper"].is_null(), "{f}");
+    let reasons = f["measured"]["uncertain_reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|r| r == "island_contact_undecided"),
+        "{f}"
+    );
+    assert!(f["measured"]["lower"].as_i64().unwrap() <= 150_100, "{f}");
+}
+
+#[test]
+fn npth_copper_ring_warns() {
+    let out = audit_board(
+        "%ADD10C,2.0*%\nD10*\nX0Y0D03*\n",
+        &excellon("NonPlated,NPTH,ComponentDrill", "1.000", "X0.0Y0.0\n"),
+        None,
+    );
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert_eq!(f["threshold"]["severity"], "warning", "{f}");
+    assert_eq!(f["threshold"]["candidates"][0]["rule"], "npth_copper_ring");
+    assert_eq!(f["threshold"]["comparator"], "min_exclusive");
+    assert_eq!(f["measured"]["lower"], 0);
+    assert_eq!(f["measured"]["upper"], 0);
+    assert_eq!(f["measured"]["bound_kind"], "proven");
+    assert_eq!(f["measured"]["method"], "containment");
+    assert_eq!(f["basis"]["hole_class"], "npth");
+    assert_eq!(f["location"]["x"], 0);
+    assert_eq!(f["location"]["y"], 0);
+}
+
+#[test]
+fn plated_without_function_uses_both_classes() {
+    // 孔壁到走线 0.25 mm：介于 via 0.2 mm 与 pth 0.3 mm 之间
+    let out = audit_board(
+        &via_near_trace(250_000),
+        &excellon("Plated,PTH", "0.300", "X0.0Y0.0\n"),
+        None,
+    );
+    let f = finding(&out);
+    assert_eq!(
+        f["threshold"]["candidates"].as_array().unwrap().len(),
+        2,
+        "{f}"
+    );
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    let reasons = f["reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r == "hole_class_undeclared"), "{f}");
+    assert_eq!(f["basis"]["hole_class"], "via|pth");
+    assert_eq!(f["basis"]["function"], "unknown");
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(lower <= 250_000 && 250_000 <= upper.unwrap(), "{f}");
+    diagnostic(&out, "audit_drill_function_unknown");
+}
+
+#[test]
+fn plating_unknown_uses_zero_to_max_allowance() {
+    let board = via_near_trace(150_000);
+    let drill = excellon("", "0.300", "X0.0Y0.0\n");
+    let plain = audit_board(&board, &drill, None);
+    let widened = audit_board(&board, &drill, Some(("0.05mm", "0.10mm")));
+    let d = diagnostic(&widened, "audit_drill_plating_unknown");
+    let resolve: Vec<&Value> = d["resolve_with"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["arg"] == "drill_plating")
+        .collect();
+    assert_eq!(resolve.len(), 2, "{d}");
+    let (f0, f1) = (finding(&plain), finding(&widened));
+    assert_eq!(f1["basis"]["plating"], "unknown");
+    assert_eq!(f1["basis"]["hole_class"], "via|pth|npth");
+    let (l0, u0) = bounds(&f0["measured"]);
+    let (l1, u1) = bounds(&f1["measured"]);
+    assert_eq!(l0 - l1, 50_000, "{f0}\n{f1}");
+    assert_eq!(u0, u1, "{f0}\n{f1}");
+}
+
+#[test]
+fn allowance_shifts_wall() {
+    let board = via_near_trace(150_000);
+    let drill = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let plain = audit_board(&board, &drill, None);
+    let widened = audit_board(&board, &drill, Some(("0.05mm", "0.10mm")));
+    let (f0, f1) = (finding(&plain), finding(&widened));
+    assert_eq!(f0["basis"]["diameter_basis"], "tool_diameter");
+    assert_eq!(
+        f1["basis"]["diameter_basis"],
+        "tool_diameter_plus_allowance"
+    );
+    let (l0, u0) = bounds(&f0["measured"]);
+    let (l1, u1) = bounds(&f1["measured"]);
+    assert_eq!(l0 - l1, 50_000, "{f0}\n{f1}");
+    assert_eq!(u0.unwrap() - u1.unwrap(), 25_000, "{f0}\n{f1}");
+}
+
+#[test]
+fn slot_is_capsule() {
+    // G85 槽孔 (-1, 0) → (1, 0)、宽 0.3 mm；短走线 (-0.2, 0.35) → (0.2, 0.35)、C0.2：槽段中部到走线边
+    // 0.1 mm，两端圆到走线远大于 0.2 mm
+    let body = "%ADD11C,0.2*%\nD11*\nX-200000Y350000D02*\nX200000Y350000D01*\n";
+    let out = audit_board(
+        body,
+        &excellon(VIA_DRILL, "0.300", "X-1.0Y0.0G85X1.0Y0.0\n"),
+        None,
+    );
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "fail", "{f}");
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(lower <= 100_000 && 100_000 <= upper.unwrap(), "{f}");
+    let (x, y) = (
+        f["location"]["x"].as_i64().unwrap(),
+        f["location"]["y"].as_i64().unwrap(),
+    );
+    assert!((-200_000..=200_000).contains(&x), "{f}");
+    assert!((150_000..=250_000).contains(&y), "{f}");
+}
+
+#[test]
+fn tool_diameter_blocked_blocks_layers() {
+    // measure-neg-headless-drill 的输入：没有 M48 头与格式声明的 Excellon
+    let headless = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/handwritten/negative/excellon-headless.drl");
+    let dir = scratch();
+    let bottom =
+        copper("%ADD10C,0.5*%\nD10*\nX0Y0D03*\n").replace("Copper,L1,Top", "Copper,L2,Bot");
+    let inputs = [
+        write(
+            dir.path(),
+            "l1.gbr",
+            &copper("%ADD10C,0.5*%\nD10*\nX0Y0D03*\n"),
+        ),
+        write(dir.path(), "l2.gbr", &bottom),
+        write(
+            dir.path(),
+            "excellon-headless.drl",
+            &fs::read_to_string(headless).expect("fixture"),
+        ),
+    ];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    let checks = out["data"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2, "{out}");
+    assert!(checks.iter().all(|c| c["verdict"] == "blocked"), "{out}");
+    let d = diagnostic(&out, "audit_hole_tool_diameter_blocked");
+    let affected: Vec<&str> = d["affected_outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        affected,
+        vec![
+            "layer:l1.gbr/audit/hole_to_copper",
+            "layer:l2.gbr/audit/hole_to_copper"
+        ],
+        "{d}"
+    );
+    assert!(
+        d["resolve_with"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["arg"] == "excellon_format"),
+        "{d}"
+    );
+    assert_eq!(out["status"], "blocked", "{out}");
+}
+
+#[test]
+fn no_holes_is_not_applicable() {
+    let dir = scratch();
+    let inputs = [write(
+        dir.path(),
+        "l1.gbr",
+        &copper("%ADD10C,0.5*%\nD10*\nX0Y0D03*\n"),
+    )];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    let e = entry(&out);
+    assert_eq!(e["scope"], "board", "{out}");
+    assert_eq!(e["verdict"], "not_applicable");
+    assert_eq!(e["reasons"], serde_json::json!(["no_measured_holes"]));
+}
+
+#[test]
+fn audit_hole_to_copper_is_deterministic() {
+    let dir = scratch();
+    let body = format!(
+        "{}%ADD12C,2.0*%\nD12*\nX3000000Y0D03*\n",
+        via_near_trace(150_000)
+    );
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(&body)),
+        write(
+            dir.path(),
+            "holes.drl",
+            &excellon(
+                "Plated,PTH",
+                "0.300",
+                "X0.0Y0.0\nX3.0Y0.0\nX-1.0Y-1.0G85X1.0Y-1.0\n",
+            ),
+        ),
+    ];
+    let profile_file = profile_with(dir.path(), "0.25mm", Some(("0.05mm", "0.10mm")));
+    let first = audit_text(&inputs, &profile_file);
+    let second = audit_text(&inputs, &profile_file);
+    assert_eq!(first, second);
+    let out = parse(&first);
+    assert!(!findings(&out).is_empty(), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// 带孔焊盘的 owner 三分（COR-003）：输入逐字复制自 rv-s2 复现用例（corr/ph、dd2/{aph,small,ctl,nring}）
+
+/// rv-s2 用例共用的板框（Profile 层）。
+const RV_EDGE: &str = "%TF.FileFunction,Profile,NP*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD10C,0.1*%
+D10*
+X-2000000Y-2000000D02*
+X10000000Y-2000000D01*
+X10000000Y10000000D01*
+X-2000000Y10000000D01*
+X-2000000Y-2000000D01*
+M02*
+";
+
+/// rv-s2 用例共用的 PTH 钻孔：ComponentDrill T1C0.8，(0, 0) 与 (5, 0) 各一孔。
+const RV_PTH_DRILL: &str = "M48
+; #@! TF.FileFunction,Plated,1,2,PTH
+METRIC
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+T1C0.8
+%
+G05
+T1
+X0Y0
+X5.0Y0
+M30
+";
+
+/// corr/ph：C1.5 焊盘 + %LPC% C0.8（钻孔位 clear），与钻孔同心。
+const RV_PH_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.8*%
+D11*
+X0Y0D03*
+X5000000Y0D03*
+%LPC*%
+D12*
+X0Y0D03*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/aph：光圈自带孔（%ADD10C,1.5X0.8*% 与 %ADD11R,1.5X1.5X0.8*%）。
+const RV_APH_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD10C,1.5X0.8*%
+%ADD11R,1.5X1.5X0.8*%
+D10*
+X0Y0D03*
+D11*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/small：C1.5 焊盘 + %LPC% C0.3（孔轮廓小于钻孔）。
+const RV_SMALL_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.3*%
+D11*
+X0Y0D03*
+X5000000Y0D03*
+%LPC*%
+D12*
+X0Y0D03*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/ctl：实心 C1.5 焊盘（对照）。
+const RV_CTL_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.8*%
+D11*
+X0Y0D03*
+X5000000Y0D03*
+M02*
+";
+
+/// dd2/nring：%ADD10C,3.0X1.0*% 铜环，孔轮廓（半径 0.5 mm）与 NPTH 孔壁之间留 0.1 mm 间隙。
+const RV_NRING_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD10C,3.0X1.0*%
+D10*
+X0Y0D03*
+M02*
+";
+
+/// dd2/nring 的 NPTH 钻孔：ComponentDrill T1C0.8，(0, 0) 一孔。
+const RV_NRING_DRILL: &str = "M48
+; #@! TF.FileFunction,NonPlated,1,2,NPTH
+METRIC
+; #@! TA.AperFunction,NonPlated,NPTH,ComponentDrill
+T1C0.8
+%
+G05
+T1
+X0Y0
+M30
+";
+
+/// top.gbr、edge.gbr 与钻孔文件写入 tempdir 后 audit --checks hole_to_copper；profile_json 为 None 时用
+/// 内置 jlcpcb，否则用该 profile 文件。
+fn audit_case(top: &str, drill: (&str, &str), profile_json: Option<&str>) -> Value {
+    let dir = scratch();
+    let inputs = vec![
+        write(dir.path(), "top.gbr", top),
+        write(dir.path(), "edge.gbr", RV_EDGE),
+        write(dir.path(), drill.0, drill.1),
+    ];
+    let profile_file = profile_json.map(|text| write(dir.path(), "profile.json", text));
+    let req = AuditRequest {
+        params: AuditParams {
+            inputs,
+            overrides: Vec::new(),
+            profile: profile_file.is_none().then_some(ProfileId::Jlcpcb),
+            profile_file,
+            copper_weight: None,
+            mask_color: None,
+            edge_type: None,
+            checks: vec![AuditCheck::HoleToCopper],
+            layer: Vec::new(),
+        },
+    };
+    parse(&success_json("audit", run(&req).expect("audit runs")).expect("envelope serializes"))
+}
+
+/// 铜层结果为 pass、counts.fail 为 0。
+fn assert_layer_passes(out: &Value) {
+    let e = entry(out);
+    assert_eq!(e["scope"], "layer:top.gbr", "{out}");
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"]["fail"], 0, "{out}");
+}
+
+/// 自家焊环不当作外来铜：2 个孔都不 fail、没有 finding。clear 图元 / 带孔光圈使该层带 coverage_loss
+/// boolean_hidden_merge_possible，按既有 scope 汇总规则（coverage_loss 非空 → uncertain）该层为 uncertain。
+fn assert_owner_ring_not_foreign(out: &Value) {
+    let e = entry(out);
+    assert_eq!(e["scope"], "layer:top.gbr", "{out}");
+    assert_ne!(e["verdict"], "fail", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 0, "uncertain": 2}),
+        "{out}"
+    );
+    assert!(findings(out).is_empty(), "{out}");
+    assert_eq!(
+        e["coverage_loss"],
+        serde_json::json!(["boolean_hidden_merge_possible"]),
+        "{out}"
+    );
+    assert_eq!(e["reasons"], serde_json::json!(["coverage_loss"]), "{out}");
+}
+
+#[test]
+fn pad_clear_hole_is_owner() {
+    let out = audit_case(RV_PH_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_owner_ring_not_foreign(&out);
+}
+
+#[test]
+fn aperture_hole_pad_is_owner() {
+    let out = audit_case(RV_APH_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_owner_ring_not_foreign(&out);
+}
+
+#[test]
+fn small_clear_hole_is_owner() {
+    let out = audit_case(RV_SMALL_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_owner_ring_not_foreign(&out);
+}
+
+#[test]
+fn pad_hole_between_bounds_is_possible() {
+    // 孔轮廓半径 0.45 mm 介于孔半径区间 [0.4, 0.5] mm（放量 [0, 0.2] mm）之间：焊环可能被钻掉一部分，
+    // 只给下界
+    let top = RV_PH_TOP.replace("%ADD12C,0.8*%", "%ADD12C,0.9*%");
+    let profile = r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"params":{"pth_drill_allowance":{"min":"0mm","max":"0.2mm"}},"rules":[{"check":"hole_to_copper","when":{},"threshold":"0.1mm"}]}"#;
+    let out = audit_case(&top, ("board-PTH.drl", RV_PTH_DRILL), Some(profile));
+    let f = findings(&out);
+    assert_eq!(f.len(), 2, "{out}");
+    let mut xs: Vec<i64> = Vec::new();
+    for f in f {
+        assert_eq!(f["verdict"], "uncertain", "{f}");
+        assert!(f["measured"]["upper"].is_null(), "{f}");
+        assert_eq!(
+            f["measured"]["uncertain_reasons"],
+            serde_json::json!(["island_contact_undecided"]),
+            "{f}"
+        );
+        // 每个孔恰一条：evidence[0] 为孔的源位置
+        assert_eq!(f["evidence"][0]["path"], "board-PTH.drl", "{f}");
+        xs.push(f["location"]["x"].as_i64().unwrap());
+    }
+    xs.sort_unstable();
+    assert!(xs[0] < 2_500_000 && xs[1] > 2_500_000, "{out}");
+}
+
+#[test]
+fn npth_pad_hole_uses_pad_hole_method() {
+    let drill = RV_PTH_DRILL
+        .replace(
+            "; #@! TF.FileFunction,Plated,1,2,PTH",
+            "; #@! TF.FileFunction,NonPlated,1,2,NPTH",
+        )
+        .replace(
+            "TA.AperFunction,Plated,PTH,ComponentDrill",
+            "TA.AperFunction,NonPlated,NPTH,ComponentDrill",
+        );
+    let out = audit_case(RV_PH_TOP, ("board-NPTH.drl", &drill), None);
+    let ring: Vec<&Value> = findings(&out)
+        .iter()
+        .filter(|f| f["threshold"]["candidates"][0]["rule"] == "npth_copper_ring")
+        .collect();
+    assert_eq!(ring.len(), 2, "{out}");
+    let mut xs: Vec<i64> = Vec::new();
+    for f in ring {
+        assert_eq!(f["measured"]["method"], "pad_hole", "{f}");
+        assert_eq!(f["measured"]["lower"], 0, "{f}");
+        assert!(f["measured"]["upper"].as_i64().unwrap() >= 1, "{f}");
+        assert_eq!(f["measured"]["bound_kind"], "empirical", "{f}");
+        assert_eq!(f["basis"]["hole_class"], "npth", "{f}");
+        xs.push(f["location"]["x"].as_i64().unwrap());
+    }
+    xs.sort_unstable();
+    assert_eq!(xs, vec![0, 5_000_000], "{out}");
+}
+
+#[test]
+fn npth_gap_ring_still_fails() {
+    // NPTH 外留 0.1 mm 间隙的铜环是外来铜（不按外轮廓包含判 owner）
+    let out = audit_case(RV_NRING_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    let fails: Vec<&Value> = findings(&out)
+        .iter()
+        .filter(|f| f["verdict"] == "fail")
+        .collect();
+    assert_eq!(fails.len(), 1, "{out}");
+    let f = fails[0];
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(
+        lower <= 100_000 && 100_000 <= upper.expect("bounded"),
+        "{f}"
+    );
+    assert_eq!(f["basis"]["hole_class"], "npth", "{f}");
+}
+
+#[test]
+fn solid_pad_control_passes() {
+    let out = audit_case(RV_CTL_TOP, ("board-PTH.drl", RV_PTH_DRILL), None);
+    assert_layer_passes(&out);
+    assert_eq!(entry(&out)["counts"]["pass"], 2, "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// NPTH 带孔焊盘（RV2-COR-001）：NPTH 没有自家焊环，孔轮廓 owner 的铜按外来铜参与 NPTH 间距比较；输入逐字
+// 复制自 rv2-s2 复现用例（corr-b/{noct,nph,nphc}，钻孔与板框同 RV_NRING_DRILL / RV_EDGE）
+
+/// corr-b/noct：1.5 mm 方形 region 内挖内接 r = 0.4 mm 八边形孔，与 NPTH T1C0.8 同心。
+const RV_NOCT_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+G01*
+G36*
+X-750000Y-750000D02*
+X750000Y-750000D01*
+X750000Y750000D01*
+X-750000Y750000D01*
+X-750000Y-750000D01*
+X-282843Y-282843D01*
+X-400000Y0D01*
+X-282843Y282843D01*
+X0Y400000D01*
+X282843Y282843D01*
+X400000Y0D01*
+X282843Y-282843D01*
+X0Y-400000D01*
+X-282843Y-282843D01*
+X-750000Y-750000D01*
+G37*
+M02*
+";
+
+/// corr-b/nph：光圈自带孔 %ADD11C,1.5X0.8*% 在 (0, 0) flash。
+const RV_NPH_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5X0.8*%
+D11*
+X0Y0D03*
+M02*
+";
+
+/// corr-b/nphc：C1.5 焊盘 + %LPC% C0.8（钻孔位 clear）。
+const RV_NPHC_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11C,1.5*%
+%ADD12C,0.8*%
+D11*
+X0Y0D03*
+%LPC*%
+D12*
+X0Y0D03*
+M02*
+";
+
+/// NPTH 带孔焊盘按外来铜比较：该层 fail(error)、counts {0, 1, 1}；唯一的 fail finding 为 boolean_e6 区间
+/// [0, fail_upper]（npth 类别），另有 npth_copper_ring 的 pad_hole 附加实体 [0, ring_upper]（uncertain）。
+fn assert_npth_pad_fails(out: &Value, fail_upper: i64, ring_upper: i64) {
+    let e = entry(out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    assert_eq!(e["severity"], "error", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 1, "uncertain": 1}),
+        "{out}"
+    );
+    let fails: Vec<&Value> = findings(out)
+        .iter()
+        .filter(|f| f["verdict"] == "fail")
+        .collect();
+    assert_eq!(fails.len(), 1, "{out}");
+    let f = fails[0];
+    assert_eq!(f["measured"]["method"], "boolean_e6", "{f}");
+    assert_eq!(f["measured"]["lower"], 0, "{f}");
+    assert_eq!(f["measured"]["upper"], fail_upper, "{f}");
+    assert_eq!(f["basis"]["hole_class"], "npth", "{f}");
+    assert_ne!(
+        f["threshold"]["candidates"][0]["rule"], "npth_copper_ring",
+        "{f}"
+    );
+    let ring: Vec<&Value> = findings(out)
+        .iter()
+        .filter(|f| f["threshold"]["candidates"][0]["rule"] == "npth_copper_ring")
+        .collect();
+    assert_eq!(ring.len(), 1, "{out}");
+    let r = ring[0];
+    assert_eq!(r["verdict"], "uncertain", "{r}");
+    assert_eq!(r["measured"]["method"], "pad_hole", "{r}");
+    assert_eq!(r["measured"]["lower"], 0, "{r}");
+    assert_eq!(r["measured"]["upper"], ring_upper, "{r}");
+    assert_eq!(r["measured"]["bound_kind"], "empirical", "{r}");
+}
+
+#[test]
+fn npth_octagon_hole_region_fails() {
+    let out = audit_case(RV_NOCT_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    assert_npth_pad_fails(&out, 1, 2);
+}
+
+#[test]
+fn npth_aperture_hole_pad_fails() {
+    let out = audit_case(RV_NPH_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    assert_npth_pad_fails(&out, 60, 60);
+}
+
+#[test]
+fn npth_clear_hole_pad_fails() {
+    let out = audit_case(RV_NPHC_TOP, ("board-NPTH.drl", RV_NRING_DRILL), None);
+    assert_npth_pad_fails(&out, 59, 59);
+}
+
+#[test]
+fn unknown_plating_pad_hole_is_possible() {
+    // 镀铜未知（候选 via|pth|npth）：若是 PTH 为自家焊环、若是 NPTH 为外来铜，孔轮廓 owner 降为 possible
+    // owner，只给下界
+    let profile = r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[{"check":"hole_to_copper","when":{"hole_class":"via"},"threshold":"0.2mm"},{"check":"hole_to_copper","when":{"hole_class":"pth"},"threshold":"0.3mm"},{"check":"hole_to_copper","when":{"hole_class":"npth"},"threshold":"0.2mm"}]}"#;
+    let drill = excellon("", "0.800", "X0.0Y0.0\nX5.0Y0.0\n");
+    let out = audit_case(RV_PH_TOP, ("holes.drl", &drill), Some(profile));
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"]["fail"], 0, "{out}");
+    let f = findings(&out);
+    assert_eq!(f.len(), 2, "{out}");
+    let mut xs: Vec<i64> = Vec::new();
+    for f in f {
+        assert_eq!(f["verdict"], "uncertain", "{f}");
+        assert!(f["measured"]["upper"].is_null(), "{f}");
+        let reasons = f["measured"]["uncertain_reasons"]
+            .as_array()
+            .expect("uncertain_reasons");
+        assert!(
+            reasons.iter().any(|r| r == "island_contact_undecided"),
+            "{f}"
+        );
+        assert_eq!(f["basis"]["hole_class"], "via|pth|npth", "{f}");
+        assert_eq!(f["basis"]["plating"], "unknown", "{f}");
+        assert_ne!(
+            f["threshold"]["candidates"][0]["rule"], "npth_copper_ring",
+            "{f}"
+        );
+        xs.push(f["location"]["x"].as_i64().unwrap());
+    }
+    xs.sort_unstable();
+    assert!(xs[0] < 2_500_000 && xs[1] > 2_500_000, "{out}");
+}

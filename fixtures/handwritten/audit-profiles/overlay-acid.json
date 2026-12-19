@@ -1,0 +1,1 @@
+{"profile_schema":1,"id":"overlay-acid","name":"acid trap overlay (test)","sources":[],"rules":[{"check":"acid_trap","when":{},"threshold":"90deg","comparator":"min_inclusive","severity":"warning"}]}

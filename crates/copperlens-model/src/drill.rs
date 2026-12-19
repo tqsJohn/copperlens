@@ -34,6 +34,23 @@ impl Plating {
     }
 }
 
+/// 钻孔功能：XNC `TA.AperFunction` 第三字段（ViaDrill / ComponentDrill）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DrillFunction {
+    Via,
+    Component,
+}
+
+impl DrillFunction {
+    /// audit basis 中的字符串。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DrillFunction::Via => "via_drill",
+            DrillFunction::Component => "component_drill",
+        }
+    }
+}
+
 /// Excellon 零省略模式（PITFALLS E2）。
 ///
 /// 含义与 Gerber FS 相反，不能按字母对应：
@@ -95,6 +112,8 @@ pub struct Tool {
     /// 文件中的孔径原文（文件单位）。
     pub diameter_text: Option<Decimal>,
     pub plating: PlatingInfo,
+    /// XNC `TA.AperFunction` 第三字段 ViaDrill / ComponentDrill；其余值或缺失为 None（不按孔径猜测）。
+    pub function: Option<DrillFunction>,
     pub pos: SrcPos,
 }
 

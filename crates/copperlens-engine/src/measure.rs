@@ -45,7 +45,7 @@ pub mod config;
 pub mod budget;
 
 mod annular;
-mod spacing;
+pub(crate) mod spacing;
 mod uncertain;
 mod width;
 
@@ -155,22 +155,22 @@ impl Length {
 /// 一个候选量（2 倍缩放单位）：近似值 X 满足 ⌊X⌋ = floor2（exact 时 X = floor2），真实值 ∈
 /// [lower2, upper2]。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Candidate {
-    floor2: i128,
-    exact: bool,
-    lower2: i128,
-    upper2: i128,
-    kind: BoundKind,
-    method: &'static str,
+pub(crate) struct Candidate {
+    pub(crate) floor2: i128,
+    pub(crate) exact: bool,
+    pub(crate) lower2: i128,
+    pub(crate) upper2: i128,
+    pub(crate) kind: BoundKind,
+    pub(crate) method: &'static str,
     /// 平局键（value 相同时取较小者）。
-    key: [u64; 6],
+    pub(crate) key: [u64; 6],
     /// 调用方用来找回位置与证据的下标。
-    pair: (usize, usize),
+    pub(crate) pair: (usize, usize),
 }
 
 /// 多个候选的最小值：lower / upper 分别取最小；value 取近似值最小的候选（平局按 key）。
 #[derive(Debug, Default)]
-struct MinTracker {
+pub(crate) struct MinTracker {
     best: Option<Candidate>,
     lower2: Option<i128>,
     upper2: Option<i128>,
@@ -194,7 +194,7 @@ const KINDS_BY_RANK: [BoundKind; 3] = [
 ];
 
 impl MinTracker {
-    fn push(&mut self, c: Candidate) {
+    pub(crate) fn push(&mut self, c: Candidate) {
         let min = |slot: Option<i128>, v: i128| Some(slot.map_or(v, |s| s.min(v)));
         self.lower2 = min(self.lower2, c.lower2);
         self.upper2 = min(self.upper2, c.upper2);
@@ -206,16 +206,24 @@ impl MinTracker {
         }
     }
 
-    fn upper2(&self) -> Option<i128> {
+    pub(crate) fn upper2(&self) -> Option<i128> {
         self.upper2
     }
 
-    fn best(&self) -> Option<&Candidate> {
+    pub(crate) fn best(&self) -> Option<&Candidate> {
         self.best.as_ref()
     }
 
+    /// 下界放到 0（各 bound_kind 的最小 lower2 同样放到 0）：未测到的对的间隙可能任意小。
+    fn clamp_lower_to_zero(&mut self) {
+        self.lower2 = self.lower2.map(|_| 0);
+        for k in self.kinds.iter_mut() {
+            *k = k.map(|_| 0);
+        }
+    }
+
     /// 组装 nm 区间；bound_kind 取可能成为最小值的候选（lower2 ≤ 最终 upper2）中最弱者。
-    fn finish(self, location: Point, evidence: Vec<Span>) -> Option<Length> {
+    pub(crate) fn finish(self, location: Point, evidence: Vec<Span>) -> Option<Length> {
         let best = self.best?;
         let (lower2, upper2) = (self.lower2?, self.upper2?);
         let rank = (0..3)
@@ -241,6 +249,11 @@ impl MinTracker {
             0
         };
         Some(Length::new(interval, d_nm, best.method, location, evidence))
+    }
+
+    /// 最小 lower2（audit 阈值模式用；upper2 为 UNBOUNDED2 时 finish 不可用）。
+    pub(crate) fn lower2(&self) -> Option<i128> {
+        self.lower2
     }
 }
 
@@ -552,7 +565,7 @@ fn needed(r: Refusal) -> u64 {
 }
 
 /// 该文件的 region_fill 覆盖（load_board 已校验取值）。
-fn region_fill(overrides: &[FileOverride], path: &str) -> Option<RegionFill> {
+pub(crate) fn region_fill(overrides: &[FileOverride], path: &str) -> Option<RegionFill> {
     let value = overrides
         .iter()
         .find(|o| o.file == path && o.arg == "region_fill")?
@@ -710,7 +723,7 @@ fn measure_layer<'a>(
 
 /// 拒绝规则 1–3 中适用于 GerberDoc 本身的部分（展开阻断另行判定）；返回尚未登记 affected_outputs
 /// 的诊断。
-fn reject(path: &str, doc: &GerberDoc, upstream: &[Diagnostic]) -> Option<Diagnostic> {
+pub(crate) fn reject(path: &str, doc: &GerberDoc, upstream: &[Diagnostic]) -> Option<Diagnostic> {
     if let ResultValue::Blocked(ids) = &doc.image_polarity {
         let mut d = Diagnostic::new(
             MeasureCode::ImagePolarityNegative,
@@ -759,7 +772,7 @@ fn reject(path: &str, doc: &GerberDoc, upstream: &[Diagnostic]) -> Option<Diagno
     None
 }
 
-fn id_list(ids: &[DiagId]) -> String {
+pub(crate) fn id_list(ids: &[DiagId]) -> String {
     let names: Vec<&str> = ids.iter().map(|id| id.0.as_str()).collect();
     names.join(", ")
 }

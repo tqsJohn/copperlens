@@ -204,8 +204,9 @@ pub const REGION_FILL: ArgSpec = flag(
      <file>=<nonzero|evenodd|skip>. Repeatable.",
 );
 
-/// 8 个按文件生效的消歧参数（值形如 `"<file>=<value>"`），inspect / query / measure / render
-/// 都接受；诊断的 resolve_with 只能使用它们。
+/// 8 个按文件生效的消歧参数（值形如 `"<file>=<value>"`），inspect / query / measure / render /
+/// audit / annotate 都接受；除 audit 的选择器（copper_weight、mask_color）外，诊断的
+/// resolve_with 只能使用它们。
 pub static FILE_OVERRIDE_ARGS: &[ArgSpec] = &[
     EXCELLON_FORMAT,
     DRILL_PLATING,
@@ -220,8 +221,148 @@ pub static FILE_OVERRIDE_ARGS: &[ArgSpec] = &[
 /// measure --only 的取值，也是 MeasureKind 的 snake_case 名。
 pub const MEASURE_KINDS: &[&str] = &["copper_area", "min_width", "min_spacing", "annular_ring"];
 
-/// render --side 的取值。
+/// render / annotate --side 的取值。
 pub const SIDES: &[&str] = &["top", "bottom"];
+
+/// render / annotate 共用的输出与视图参数。
+const OUT: ArgSpec = ArgSpec {
+    required: true,
+    ..flag(
+        "out",
+        ArgType::Path,
+        "Output file; the extension .png or .pdf selects the format.",
+    )
+};
+
+const SIDE: ArgSpec = ArgSpec {
+    default_json: Some("\"top\""),
+    enum_values: SIDES,
+    ..flag(
+        "side",
+        ArgType::Enum,
+        "Board side to view from; bottom is mirrored.",
+    )
+};
+
+const DPI: ArgSpec = ArgSpec {
+    default_json: Some("600"),
+    range: Some((72, 2400)),
+    ..flag(
+        "dpi",
+        ArgType::Integer,
+        "Resolution in dots per inch (72 to 2400).",
+    )
+};
+
+const BBOX: ArgSpec = flag(
+    "bbox",
+    ArgType::String,
+    "Canvas: x0,y0,x1,y1 in integer nm with x0 < x1 and y0 < y1 (|value| <= 9007199254740991); \
+     omitted = the board outline, or all graphics when there is no outline.",
+);
+
+const FORCE: ArgSpec = ArgSpec {
+    default_json: Some("false"),
+    cli_only: true,
+    ..flag(
+        "force",
+        ArgType::Boolean,
+        "Overwrite an existing output file (CLI only; the MCP tool never overwrites).",
+    )
+};
+
+/// audit / annotate --checks 的取值，也是 AuditCheck 的 snake_case 名；声明顺序即输出顺序。
+pub const AUDIT_CHECKS: &[&str] = &[
+    "copper_spacing",
+    "hole_to_copper",
+    "copper_to_edge",
+    "mask_bridge",
+    "silk_over_pad",
+    "acid_trap",
+];
+
+/// audit / annotate --profile 的取值（内置厂商 profile，ProfileId）。
+pub const PROFILE_IDS: &[&str] = &["jlcpcb", "pcbway", "oshpark"];
+
+/// audit / annotate --copper-weight 的取值（CopperWeight）。
+pub const COPPER_WEIGHTS: &[&str] = &["1oz", "2oz"];
+
+/// audit / annotate --mask-color 的取值（MaskColor）。
+pub const MASK_COLORS: &[&str] = &["green", "red", "yellow", "blue", "purple", "black", "white"];
+
+/// audit / annotate --edge-type 的取值（EdgeType）。
+pub const EDGE_TYPES: &[&str] = &["routed", "vcut"];
+
+const PROFILE: ArgSpec = ArgSpec {
+    enum_values: PROFILE_IDS,
+    ..flag(
+        "profile",
+        ArgType::Enum,
+        "Built-in manufacturer profile to check against; every threshold cites its published \
+         source. At least one of profile and profile_file is required.",
+    )
+};
+
+const PROFILE_FILE: ArgSpec = flag(
+    "profile_file",
+    ArgType::Path,
+    "Profile JSON file. With profile, its rules replace the built-in rules of the same check and \
+     selectors and the others are added; alone, it must be a complete profile. At least one of \
+     profile and profile_file is required.",
+);
+
+const COPPER_WEIGHT: ArgSpec = ArgSpec {
+    enum_values: COPPER_WEIGHTS,
+    ..flag(
+        "copper_weight",
+        ArgType::Enum,
+        "Copper weight that selects rules; omitted = from the Gerber job file when every copper \
+         layer is 35 um (1oz) or 70 um (2oz), otherwise unknown (rules that differ by copper \
+         weight are compared as a set).",
+    )
+};
+
+const MASK_COLOR: ArgSpec = ArgSpec {
+    enum_values: MASK_COLORS,
+    ..flag(
+        "mask_color",
+        ArgType::Enum,
+        "Solder mask color that selects rules; omitted = from the Gerber job file when it names \
+         one of these colors, otherwise unknown (rules that differ by color are compared as a \
+         set).",
+    )
+};
+
+const EDGE_TYPE: ArgSpec = ArgSpec {
+    enum_values: EDGE_TYPES,
+    ..flag(
+        "edge_type",
+        ArgType::Enum,
+        "Board edge type that selects copper-to-edge rules; omitted = unknown (routed and vcut \
+         rules are compared as a set).",
+    )
+};
+
+const CHECKS: ArgSpec = ArgSpec {
+    default_json: Some(
+        "[\"copper_spacing\",\"hole_to_copper\",\"copper_to_edge\",\"mask_bridge\",\
+         \"silk_over_pad\",\"acid_trap\"]",
+    ),
+    enum_values: AUDIT_CHECKS,
+    ..flag(
+        "checks",
+        ArgType::EnumList,
+        "Checks to run. Repeatable; omitted = all six.",
+    )
+};
+
+const AUDIT_LAYER: ArgSpec = flag(
+    "layer",
+    ArgType::StringList,
+    "Only audit these copper, solder mask and legend layers (files[].path as reported by \
+     inspect); drill files and the board outline are always used. Repeatable; omitted = all \
+     layers.",
+);
 
 /// 7 个原语，按 tools/list 的顺序。
 pub static COMMAND_SPECS: &[CommandSpec] = &[
@@ -374,54 +515,17 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   with the CLI-only --force.",
         args: &[
             INPUTS,
-            ArgSpec {
-                required: true,
-                ..flag(
-                    "out",
-                    ArgType::Path,
-                    "Output file; the extension .png or .pdf selects the format.",
-                )
-            },
+            OUT,
             flag(
                 "layer",
                 ArgType::StringList,
                 "Only these layers (files[].path as reported by inspect). Repeatable; omitted = \
                  the layers seen from side.",
             ),
-            ArgSpec {
-                default_json: Some("\"top\""),
-                enum_values: SIDES,
-                ..flag(
-                    "side",
-                    ArgType::Enum,
-                    "Board side to view from; bottom is mirrored.",
-                )
-            },
-            ArgSpec {
-                default_json: Some("600"),
-                range: Some((72, 2400)),
-                ..flag(
-                    "dpi",
-                    ArgType::Integer,
-                    "Resolution in dots per inch (72 to 2400).",
-                )
-            },
-            flag(
-                "bbox",
-                ArgType::String,
-                "Canvas: x0,y0,x1,y1 in integer nm with x0 < x1 and y0 < y1 (|value| <= \
-                 9007199254740991); omitted = the board outline, or all graphics when there is \
-                 no outline.",
-            ),
-            ArgSpec {
-                default_json: Some("false"),
-                cli_only: true,
-                ..flag(
-                    "force",
-                    ArgType::Boolean,
-                    "Overwrite an existing output file (CLI only; the MCP tool never overwrites).",
-                )
-            },
+            SIDE,
+            DPI,
+            BBOX,
+            FORCE,
             EXCELLON_FORMAT,
             DRILL_PLATING,
             LAYER_ROLE,
@@ -440,10 +544,36 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "audit",
         mcp_tool_name: Some("pcb_audit"),
-        summary: "Check a fabrication package against manufacturing rules. Registered but not \
-                  supported in this release: always fails with error_code unsupported_command.",
-        args: &[INPUTS, JSON],
-        examples: &["copperlens audit board.zip --json"],
+        summary: "Check a fabrication package against manufacturer rules (a built-in profile \
+                  and / or a profile file): copper spacing, hole to copper, copper to board \
+                  edge, solder mask bridges, silkscreen over pads and acid traps. Each finding \
+                  compares the measured interval with the threshold and is pass, fail, \
+                  uncertain, blocked or not_applicable; uncertain and blocked results carry \
+                  their reasons and diagnostics.",
+        args: &[
+            INPUTS,
+            PROFILE,
+            PROFILE_FILE,
+            COPPER_WEIGHT,
+            MASK_COLOR,
+            EDGE_TYPE,
+            CHECKS,
+            AUDIT_LAYER,
+            EXCELLON_FORMAT,
+            DRILL_PLATING,
+            LAYER_ROLE,
+            GERBER_UNITS,
+            GERBER_FORMAT,
+            IMAGE_POLARITY,
+            ARC_MODE,
+            REGION_FILL,
+            JSON,
+        ],
+        examples: &[
+            "copperlens audit board.zip --profile jlcpcb --json",
+            "copperlens audit board.zip --profile jlcpcb --copper-weight 1oz --checks \
+             copper_spacing --json",
+        ],
     },
     CommandSpec {
         name: "diff",
@@ -474,18 +604,34 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "annotate",
         mcp_tool_name: Some("pcb_annotate"),
-        summary: "Mark review findings on a rendered image of a fabrication package. Registered \
-                  but not supported in this release: always fails with error_code \
-                  unsupported_command.",
+        summary: "Run audit and mark its fail and uncertain findings on a rendered image of one \
+                  board side (PNG or PDF, the format follows the extension of out). An existing \
+                  output file is never overwritten, except with the CLI-only --force.",
         args: &[
             INPUTS,
-            ArgSpec {
-                required: true,
-                ..flag("out", ArgType::Path, "Output image file.")
-            },
+            OUT,
+            PROFILE,
+            PROFILE_FILE,
+            COPPER_WEIGHT,
+            MASK_COLOR,
+            EDGE_TYPE,
+            CHECKS,
+            AUDIT_LAYER,
+            SIDE,
+            DPI,
+            BBOX,
+            FORCE,
+            EXCELLON_FORMAT,
+            DRILL_PLATING,
+            LAYER_ROLE,
+            GERBER_UNITS,
+            GERBER_FORMAT,
+            IMAGE_POLARITY,
+            ARC_MODE,
+            REGION_FILL,
             JSON,
         ],
-        examples: &["copperlens annotate board.zip --out review.png --json"],
+        examples: &["copperlens annotate board.zip --profile jlcpcb --out review.png --json"],
     },
 ];
 

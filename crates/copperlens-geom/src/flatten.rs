@@ -476,7 +476,7 @@ pub(crate) fn ceil_sqrt(v: u128) -> u128 {
 }
 
 /// a·b 的 256 位乘积 (hi, lo)，元组按字典序比较即按数值比较。
-pub(crate) fn mul_wide(a: u128, b: u128) -> (u128, u128) {
+pub fn mul_wide(a: u128, b: u128) -> (u128, u128) {
     const MASK: u128 = u64::MAX as u128;
     let (a1, a0) = (a >> 64, a & MASK);
     let (b1, b0) = (b >> 64, b & MASK);

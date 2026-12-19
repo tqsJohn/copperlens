@@ -91,11 +91,11 @@ impl CommandError {
         )
     }
 
-    /// 已登记、本版本不支持的命令（audit / diff / annotate）。
+    /// 已登记、本版本不支持的命令（diff；audit / annotate 在接线前）。
     pub fn unsupported(command: &str) -> Self {
         Self::new(
             ErrorCode::UnsupportedCommand,
-            format!("{command} is registered but not supported in this release (S1)"),
+            format!("{command} is registered but not supported in this release"),
         )
     }
 
@@ -397,7 +397,7 @@ mod tests {
             error_json(&CommandError::unsupported("audit")),
             format!(
                 "{{\"ok\":false,\"error_code\":\"unsupported_command\",\"message\":\"audit is \
-                 registered but not supported in this release (S1)\",\"hint\":{}}}",
+                 registered but not supported in this release\",\"hint\":{}}}",
                 serde_json::to_string(ErrorCode::UnsupportedCommand.hint()).unwrap()
             )
         );

@@ -1,0 +1,1 @@
+{"profile_schema":1,"id":"bad-unit","name":"threshold unit mismatch (test)","sources":[],"rules":[{"check":"copper_spacing","when":{},"threshold":"45deg","comparator":"min_inclusive","severity":"error"}]}

@@ -146,7 +146,7 @@ fn cases() -> Vec<Case> {
             &["audit", "x.gbr"],
             "pcb_audit",
             json!({"inputs": ["x.gbr"]}),
-            UNSUPPORTED,
+            INVALID,
         ),
         case(
             &["diff", "--old", "a.gbr", "--new", "b.gbr"],
@@ -155,10 +155,16 @@ fn cases() -> Vec<Case> {
             UNSUPPORTED,
         ),
         case(
+            &["annotate", "a.gbr", "--out", "a.png", "--profile", "jlcpcb"],
+            "pcb_annotate",
+            json!({"inputs": ["a.gbr"], "out": "a.png", "profile": "jlcpcb"}),
+            None,
+        ),
+        case(
             &["annotate", "a.gbr", "--out", "a.png"],
             "pcb_annotate",
             json!({"inputs": ["a.gbr"], "out": "a.png"}),
-            UNSUPPORTED,
+            INVALID,
         ),
         case(
             &["query", "a.gbr", "--bbox", "10,0,0,10"],

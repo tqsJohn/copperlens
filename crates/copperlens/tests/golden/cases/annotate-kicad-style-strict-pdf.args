@@ -1,0 +1,9 @@
+annotate
+{fixtures}/generated/packages/kicad-style
+--profile-file
+{fixtures}/handwritten/audit-profiles/strict.json
+--out
+{tmp}/review.pdf
+--dpi
+254
+--json

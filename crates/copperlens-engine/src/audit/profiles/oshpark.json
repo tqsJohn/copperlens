@@ -1,0 +1,33 @@
+{
+  "profile_schema": 1,
+  "id": "oshpark",
+  "name": "OSH Park design rules",
+  "sources": [
+    {"ref": "O2", "url": "https://docs.oshpark.com/services/two-layer/", "fetched": "2026-12-19"},
+    {"ref": "O4", "url": "https://docs.oshpark.com/services/four-layer/", "fetched": "2026-12-19"}
+  ],
+  "rules": [
+    {
+      "check": "copper_spacing",
+      "when": {"copper_weight": "1oz", "layer_count": "2"},
+      "threshold": "6mil",
+      "source": {"ref": "O2", "snippet": "6mil (0.1524mm)"}
+    },
+    {
+      "check": "copper_spacing",
+      "when": {"layer_count": "4"},
+      "threshold": "5mil",
+      "source": {"ref": "O4", "snippet": "5mil (0.127mm)"}
+    },
+    {
+      "check": "copper_to_edge",
+      "threshold": "15mil",
+      "source": {"ref": "O2", "snippet": "15mil (0.381) from nominal board edge"}
+    },
+    {
+      "check": "mask_bridge",
+      "threshold": "4mil",
+      "source": {"ref": "O2", "snippet": "4 mil (0.1016mm)"}
+    }
+  ]
+}

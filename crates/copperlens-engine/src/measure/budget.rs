@@ -680,7 +680,7 @@ fn is_convex(c: &[ScaledPoint]) -> bool {
 
 /// 准入结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Verdict {
+pub enum Verdict {
     NotWanted,
     Run,
     Refused(Refusal),
@@ -688,7 +688,7 @@ pub(super) enum Verdict {
 
 /// 拒绝原因（needed 为预测 tick / 字节）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Refusal {
+pub enum Refusal {
     LayerTicks { needed: u64 },
     LayerBytes { needed: u64 },
     Package { needed: u64, remaining: u64 },
@@ -696,7 +696,7 @@ pub(super) enum Refusal {
 
 /// 一层的面积 / 线距准入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Admission {
+pub struct Admission {
     pub area: Verdict,
     pub spacing: Verdict,
 }
@@ -704,7 +704,7 @@ pub(super) struct Admission {
 /// 按阶段准入（纯函数，不计费）：线距只看合成项；面积看合成 + 证书项，合成不可行时面积按同一原因
 /// 拒绝。预测只用于单层准入；包级只看已结算的实际工作量（[`settle`]）：meter 仍有余量（> 0）即准入，
 /// 耗尽时可行的字段按包级拒绝（needed 为预测 tick：面积为合成 + 证书，线距为合成；remaining 为 0）。
-pub(super) fn admit(
+pub fn admit(
     cost: &LayerCost,
     area: bool,
     spacing: bool,
@@ -758,7 +758,7 @@ pub(super) fn admit(
 /// [`MEASURE_TICKS_PER_CERT_EDGE`]·(E + X_cert) + [`MEASURE_TICKS_PER_WINDING_VISIT`]·
 /// [`CertStats::work`]（cert 为证书运行时的实际计数，含闸门触发时停止前的计数）。meter 只计到剩余
 /// 为止（耗尽后的层按包级拒绝）；返回未截断的结算 tick。
-pub(super) fn settle(
+pub fn settle(
     cost: &LayerCost,
     composed: bool,
     cert: Option<&CertStats>,
