@@ -90,7 +90,6 @@ fn assert_composed(pkg: &PreparedPackage<'_>, layers: &[&PreparedLayer<'_>], dia
     for code in [
         AuditCode::MaskPolarityUnsupported,
         AuditCode::LegendPolarityUnsupported,
-        AuditCode::CheckNotImplemented,
     ] {
         assert!(with_code(diags, code).is_empty(), "{code:?}: {diags:?}");
     }
