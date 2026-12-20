@@ -537,3 +537,29 @@ X0Y5000000D01*\nX0Y4000000D01*\nG37*\n%TD*%\n"
         assert_eq!(row["blocked"], 0, "{row}");
     }
 }
+
+// CP-ECO-MISMATCH 守护：几何与属性都不变、只有源字节偏移（新侧多一行 G04）与宏光圈 D 码换号时，
+// 匹配、分字段比较与层 XOR 都不受影响：零记录、全部 unchanged、宏 flash 只计 aperture_code_only、
+// XOR 为 identical_items
+#[test]
+fn byte_offset_and_macro_renumber_are_unchanged() {
+    let body = |code: u32| {
+        format!(
+            "%AMPAD2*1,1,0.8,0,0*1,1,0.4,1,0*%\n%ADD{code}PAD2*%\n\
+%TO.P,U1,1*%\nD{code}*\nX0Y0D03*\n%TD*%\n\
+%TO.N,A*%\nD11*\nX0Y2000000D02*\nX5000000Y2000000D01*\n%TD*%\n\
+%TO.N,A*%\nG36*\nX0Y4000000D02*\nX1000000Y4000000D01*\nX1000000Y5000000D01*\n\
+X0Y5000000D01*\nX0Y4000000D01*\nG37*\n%TD*%\n"
+        )
+    };
+    let out = diff_gerbers(&body(20), &format!("G04 offset only*\n{}", body(30)));
+    let data = &out["data"];
+    assert_eq!(data["total"], 0, "{data}");
+    let pairs = data["layer_pairs"].as_array().expect("layer_pairs");
+    assert_eq!(pairs.len(), 1);
+    let pair = &pairs[0];
+    assert_eq!(pair["unchanged"], 3, "{pair}");
+    assert_eq!(pair["aperture_code_only"], 1, "{pair}");
+    assert_eq!(pair["xor"]["method"], "identical_items", "{pair}");
+    assert_eq!(pair["xor"]["uncertain"], false, "{pair}");
+}

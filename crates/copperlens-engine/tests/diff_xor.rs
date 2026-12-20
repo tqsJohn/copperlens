@@ -276,6 +276,79 @@ fn xor_aligned_translation_is_identical() {
     assert_eq!(known(&value).method, "e6_boolean_xor");
 }
 
+/// 焊盘 + 走线 + 矩形 region（region 坐标随 (dx, dy) 平移）。
+fn pad_track_region(dx: i64, dy: i64) -> String {
+    format!(
+        "{}{}D10*\n{}D11*\n{}{}",
+        circle_aperture(10, 800),
+        circle_aperture(11, 250),
+        flash(1_000_000 + dx, 1_000_000 + dy),
+        stroke(dx, dy, 5_000_000 + dx, dy),
+        region(
+            4_000_000 + dx,
+            -1_000_000 + dy,
+            6_000_000 + dx,
+            1_000_000 + dy
+        )
+    )
+}
+
+// ⑤b CP-ECO-MISMATCH 回归：几何不变、只有源字节偏移不同（新侧文件头多一行 G04，region 轮廓的
+// SrcPos 随之后移）→ identical_items；region 顶点差 1 nm 时仍不是相同图元
+#[test]
+fn xor_region_byte_offset_only_is_identical() {
+    let old = Rev::old(&pad_track_region(0, 0));
+    let new = Rev::load(
+        Side::New,
+        &format!("G04 offset only*\n{}", copper(&pad_track_region(0, 0))),
+    );
+    let (value, diags) = run(&old, &new, ORIGIN);
+    assert_identical(known(&value));
+    assert!(diags.is_empty(), "{diags:#?}");
+
+    let moved = pad_track_region(0, 0).replacen("X6000000Y1000000D01*", "X6000001Y1000000D01*", 1);
+    let new = Rev::load(Side::New, &format!("G04 offset only*\n{}", copper(&moved)));
+    let (value, _) = run(&old, &new, ORIGIN);
+    assert_eq!(known(&value).method, "e6_boolean_xor");
+}
+
+// ⑥b 含 region 的整体平移 (1 mm, 2 mm)：坐标文本变长使 region 的字节偏移不同，align 抵消后仍是
+// identical_items
+#[test]
+fn xor_aligned_translated_region_is_identical() {
+    let old = Rev::old(&pad_track_region(0, 0));
+    let new = Rev::new(&pad_track_region(1_000_000, 2_000_000));
+    let (value, diags) = run(&old, &new, at(1_000_000, 2_000_000));
+    assert_identical(known(&value));
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+/// 两圆部件的宏光圈，用 D{code} flash 在 (x, y)；diameter 为第一个圆的直径文本（mm）。
+fn macro_flash(code: u32, diameter: &str, x: i64, y: i64) -> String {
+    format!(
+        "%AMPAD2*1,1,{diameter},0,0*1,1,0.4,1,0*%\n%ADD{code}PAD2*%\nD{code}*\n{}",
+        flash(x, y)
+    )
+}
+
+// ⑤c 宏光圈 D 码换号（Group 的 GroupKey.aperture 不同、部件与位置相同）→ identical_items；
+// 位置或部件不同仍不是相同图元
+#[test]
+fn xor_renumbered_macro_dcode_is_identical() {
+    let old = Rev::old(&macro_flash(10, "0.8", 1_000_000, 1_000_000));
+    let new = Rev::new(&macro_flash(20, "0.8", 1_000_000, 1_000_000));
+    let (value, diags) = run(&old, &new, ORIGIN);
+    assert_identical(known(&value));
+    assert!(diags.is_empty(), "{diags:#?}");
+
+    let new = Rev::new(&macro_flash(20, "0.8", 1_000_001, 1_000_000));
+    let (value, _) = run(&old, &new, ORIGIN);
+    assert_eq!(known(&value).method, "e6_boolean_xor");
+    let new = Rev::new(&macro_flash(20, "0.9", 1_000_000, 1_000_000));
+    let (value, _) = run(&old, &new, ORIGIN);
+    assert_eq!(known(&value).method, "e6_boolean_xor");
+}
+
 // ⑦ 负片层：Blocked + diff_xor_layer_blocked
 #[test]
 fn xor_negative_layer_blocked() {
