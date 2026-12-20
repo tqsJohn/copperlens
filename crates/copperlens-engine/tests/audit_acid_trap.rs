@@ -42,7 +42,9 @@
 //! - 近顶点拐角（047）：距凹口 a ≈ 2 µm、转角 ≈ 7° 的真实拐角，θ = 48deg 时 fail 且区间含 S-B 真值；
 //!   a ≈ 1 µm、转角 ≈ 12° 的守护在 θ = 50 / 54deg 下区间含真值；
 //! - 折线 1/4 圆（049）：N = 200 / 50 段有理参数化折线，θ = 46deg 时 (0, 0) 处 uncertain 且区间含真值；
-//! - 退化圆弧（060）：NOTCH40 上边改为 I0J0 圆弧，θ = 42deg 时凹口区间与 NOTCH40 逐字相同。
+//! - 退化圆弧（060）：NOTCH40 上边改为 I0J0 圆弧，θ = 42deg 时凹口区间与 NOTCH40 逐字相同；
+//! - 半径失配（048）：MISM1500 的 region 圆弧起止半径差 ≈ 1_500 nm，δ_w 随 region 偏差增大。θ = 32deg 时
+//!   不 pass，起点 S 处恰 1 条 uncertain，区间同时含圆 |S| 与圆 |E| 两种解释的 S-B 真值（测试内整数求）。
 //!
 //! α_true = angle_bracket_udeg 作用于构造方向向量所得区间的中点。L_min = 128 通过 ⇔ 以上断言全部成立。
 //! 复测命令：`cargo test -p copperlens-engine --test audit_acid_trap --locked -- --nocapture`。
@@ -1075,6 +1077,89 @@ fn acid_thin_arc_trace_only_near_endpoints() {
         let at = location(f);
         assert!(ARC_ENDS.iter().any(|&e| dist2(at, e) <= r2), "{f}");
     }
+}
+
+/// 048 半径失配：G75 + G03 自 MISM_S 逆时针到 (−1 mm, 0)、圆心原点的 region 圆弧，起点半径
+/// |S| ≈ 1_001_500 nm 比终点半径 1 mm 大约 1_500 nm（analyze Run 的 mism46 起点外移）；S 处后侧沿直边到
+/// MISM_B0，前侧沿圆弧。
+const MISM1500: &str = "G75*\nG36*\nX-11054Y1001439D02*\nG03*\nX-1000000Y0I11054J-1001439D01*\nG01*\nX-1000000Y-1500000D01*\nX1500000Y-1500000D01*\nX1500000Y1883660D01*\nX-1579743Y1883660D01*\nX-11054Y1001439D01*\nG37*\n";
+
+/// MISM1500 的圆弧起点 S（nm）。
+const MISM_S: (i64, i64) = (-11_054, 1_001_439);
+
+/// MISM1500 中 S 后侧直边的另一端（nm）。
+const MISM_B0: (i64, i64) = (-1_579_743, 1_883_660);
+
+/// MISM1500 的终点半径²（|E|² = (1 mm)²）。
+const MISM_E2: i128 = 1_000_000_000_000;
+
+/// 圆心原点、|q|² = rho2 的圆上自 s 逆时针第一个满足 |q − s| = L 的点 q 与后侧直边方向 back − s 的夹角
+/// （S-B 真值）的 µdeg 区间。n = |s|²，c2 = n + rho2 − L²（= 2·q·s），q = (c2·s + k·s⊥) / 2n，
+/// s⊥ = (−s.y, s.x)，k = √(4·rho2·n − c2²) > 0（逆时针侧）。真实 k ∈ [⌊√⌋, ⌊√⌋ + 1]，q 对 k 线性，
+/// 两端点每轴取 floor / ceil 得到含真点 q 的整数盒；盒不含 s（|q − s| = L），盒内方向的夹角范围由
+/// 4 个角点张成，取各角点 angle_bracket_udeg 的外侧端点。rho2 = |s|² 为圆 |S| 解释；rho2 = |E|² 为
+/// 圆 |E| 解释（起点径向跳变 ≈ 1.5 µm < L 后沿 |E| 圆）。
+fn circle_chord_bracket(s: (i64, i64), rho2: i128, back: (i64, i64)) -> (i64, i64) {
+    let sv = (i128::from(s.0), i128::from(s.1));
+    let n = sv.0 * sv.0 + sv.1 * sv.1;
+    let l2 = i128::from(ACID_L_MIN_NM) * i128::from(ACID_L_MIN_NM);
+    let c2 = n + rho2 - l2;
+    let k2 = u128::try_from(4 * rho2 * n - c2 * c2).expect("circles intersect");
+    let k_lo = i128::try_from(isqrt_floor(k2)).unwrap();
+    let den = 2 * n;
+    // q(k) 每轴的 (floor, ceil)
+    let axis = |c: i128, perp: i128, k: i128| {
+        let num = c2 * c + k * perp;
+        let floor = num.div_euclid(den);
+        (floor, floor + i128::from(num.rem_euclid(den) != 0))
+    };
+    let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (i128::MAX, i128::MIN, i128::MAX, i128::MIN);
+    for k in [k_lo, k_lo + 1] {
+        let (fx, cx) = axis(sv.0, -sv.1, k);
+        let (fy, cy) = axis(sv.1, sv.0, k);
+        x_lo = x_lo.min(fx);
+        x_hi = x_hi.max(cx);
+        y_lo = y_lo.min(fy);
+        y_hi = y_hi.max(cy);
+    }
+    let b = (i128::from(back.0) - sv.0, i128::from(back.1) - sv.1);
+    let mut out = (i64::MAX, i64::MIN);
+    for (x, y) in [(x_lo, y_lo), (x_lo, y_hi), (x_hi, y_lo), (x_hi, y_hi)] {
+        let (lo, hi) = angle_bracket_udeg((x - sv.0, y - sv.1), b).expect("non-zero");
+        out = (out.0.min(lo), out.1.max(hi));
+    }
+    out
+}
+
+/// MISM1500 在 θ = 32deg 下 S 处的唯一 finding 与两种解释的真值区间 (t_S, t_E)。
+fn mism_run() -> (Value, (i64, i64), (i64, i64)) {
+    let out = audit_layer(MISM1500, "32deg");
+    let s = (i128::from(MISM_S.0), i128::from(MISM_S.1));
+    let t_s = circle_chord_bracket(MISM_S, s.0 * s.0 + s.1 * s.1, MISM_B0);
+    let t_e = circle_chord_bracket(MISM_S, MISM_E2, MISM_B0);
+    (out, t_s, t_e)
+}
+
+#[test]
+fn acid_sb_radius_mismatch_not_pass() {
+    let (out, t_s, _) = mism_run();
+    assert_ne!(out["data"]["checks"][0]["verdict"], "pass", "{out}");
+    let found = near(&out, MISM_S);
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    assert!(bounds(f).0 <= t_s.0, "t_S = {t_s:?}: {f}");
+}
+
+#[test]
+fn acid_sb_radius_mismatch_contains_interpretations() {
+    let (out, t_s, t_e) = mism_run();
+    let found = near(&out, MISM_S);
+    assert_eq!(found.len(), 1, "{out}");
+    let (lower, upper) = bounds(found[0]);
+    eprintln!("mism1500 S: [{lower}, {upper}]; t_S = {t_s:?}, t_E = {t_e:?}");
+    assert!(lower <= t_s.0, "t_S = {t_s:?}: {}", found[0]);
+    assert!(upper >= t_e.1, "t_E = {t_e:?}: {}", found[0]);
 }
 
 #[test]

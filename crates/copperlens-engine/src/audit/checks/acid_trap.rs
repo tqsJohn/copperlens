@@ -13,8 +13,8 @@
 //!   w（后向）；凹（空气侧 < 180°）⇔ cross(w, u) > 0；
 //! - 实体为凹顶点组：同一轮廓上下标相邻且与组首距离 < L 的凹顶点为一组，代表取 angle(u, w) 区间下界 lo
 //!   最小者（平局取下标小）；没有凹顶点的轮廓按 judge_beyond 计 1 个实体；
-//! - 测量（`sb_side`，只对组代表）：前提与推导如下，δ_w 为多边形相对真实边界的位移上界（本实现取常数
-//!   [`ACID_DELTA_NM`]），环带 A = {x : L − 2δ_w ≤ |x − v| ≤ L + 2δ_w}。
+//! - 测量（`sb_side`，只对组代表）：前提与推导如下，δ_w 为多边形相对真实边界的位移上界（取值见下面的
+//!   δ_w 段），环带 A = {x : L − 2δ_w ≤ |x − v| ≤ L + 2δ_w}。
 //!   (G0) 多边形与真实边界双向 Hausdorff ≤ δ_w 且保序；
 //!   (G1) 每侧补走到第一个 |p_t − v| ≥ L + 2δ_w 的顶点（新增步数先计数）；绕回 v 时该侧不可定；
 //!   (G2″) 界点集合 B = {前缀上 |p − v| ≥ L − 2δ_w 的顶点} ∪ {前缀各段跨越 |x − v| = L − 2δ_w 与最后一段
@@ -37,6 +37,18 @@
 //!   DIR = [`ACID_DIR_ERR_UDEG`] 下限是保守取整（h = 0 时 ⌈asin(2δ/L)⌉ ≈ 895_283 < DIR），使直边顶点的
 //!   区间与旧模型逐位相同。2δ_w ≥ L、绕回、G2″ 不成立或 2δ_w + h ≥ L 时该侧不可定：区间 [0°, 180°]，
 //!   pass / fail 改判 uncertain（`window_unresolved`）；
+//! - δ_w（`sb_sides`，ISS-20261219-048）：δ_w = max([`ACID_DELTA_NM`], CERT_D_MAX_NM + dev)，dev 为与窗口
+//!   包围盒（v 与该侧走到的 p_1…p_t，外扩该图元的 dev + ACID_DELTA_NM + 1）相交的图元偏差的最大值，两侧
+//!   取较大者、共用同一 δ_w（v* 的偏移对两侧相同）。dev 只经 spacing 单份原语 `Deviations::of` 取得
+//!   （spec 038；region 即 region_deviation，含圆弧起止半径差 r_hi − r_lo；Group 加 scale(D_EMP_NM)），
+//!   每层 Dark 与 Clear 图元都计。ArcStroke 另要求外扩盒与圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉]
+//!   相交：真实侧边与端帽上的点到圆心的距离都在 [r_lo − w/2, r_hi + w/2] 内（中心线半径介于两端半径
+//!   之间，端帽圆心在两端点），⌈w/2⌉ 与 r_lo / r_hi 的取整只放大圆环；多边形点与真实边界相距 ≤ dev，所以外扩盒与圆环不相交时窗口内
+//!   不可能有该图元的多边形点，不计它是健全的（毫米级圆弧走线的包围盒不会放宽远处顶点）。δ_w 最多两轮：
+//!   dw0 = ACID_DELTA_NM 走窗求 dw1，dw1 > dw0 时按 dw1 重走（只计超出上一轮终点的步数）求 dw2；
+//!   dw2 > dw1 或命中图元的 dev 不可得（溢出 / 两种离散都不可得）时两侧不可定（`window_unresolved`）。
+//!   退化圆弧链取 region_deviation 的有限上界 2·r_hi + sag 作 dev（通常 2δ_w ≥ L 而不可定）。常规输入
+//!   （没有起止半径差、dev ≤ ACID_DELTA_NM − CERT_D_MAX_NM = 100）δ_w = 104，区间与常数 δ 时逐位相同；
 //! - 角度只用整数：dot 与 Q62 CORDIC 的 cos φ（[`cos_sin_deg`]，误差 ≤ 2^8）做 256 位精确比较，二分
 //!   得到 angle(r_f, r_b) 的 µdeg 区间 [lo, hi]，按 e_f + e_b 放宽后交给 [`judge`]；走窗中间顶点偏离弦
 //!   （跨过拐角或弧）不再强制 uncertain，其影响已计入 h；
@@ -44,19 +56,23 @@
 //!   `acid_trap_contours_excluded`（该层不能 pass）并出 audit_acid_trap_excluded（info）。
 //!
 //! 检查不另行合成（所用几何已在 prepare 中准入、合成并结算）；工作量为走窗步数（先计数后前进），
-//! 每层以 SPACING_PAIR_EVAL_MAX 封顶（代表顶点补走到 L + 2δ_w 时只对超出分类走窗的步数计数），超限该层
-//! blocked（measure_work_budget_exceeded），不输出部分列表。没有铜层时 board scope 为
-//! not_applicable(no_copper_layer)。
+//! 每层以 SPACING_PAIR_EVAL_MAX 封顶（代表顶点补走到 L + 2δ_w 时只对超出分类走窗的步数计数，δ_w 第二轮
+//! 只对超出第一轮的步数计数），超限该层 blocked（measure_work_budget_exceeded），不输出部分列表。没有
+//! 铜层时 board scope 为 not_applicable(no_copper_layer)。
 
 use std::collections::BTreeMap;
 
-use copperlens_geom::expand::Item;
+use copperlens_geom::distance::isqrt_floor_ceil;
+use copperlens_geom::expand::{Item, Shape};
 use copperlens_geom::flatten::{mul_wide, FLATTEN_TOLERANCE_NM};
+use copperlens_geom::index::{inflate, ItemIndex};
 use copperlens_geom::polygon::{ScaledPoint, ScaledShape, SCALE_S};
-use copperlens_geom::spacing::{ovf, scale, unscale, Overflow};
+use copperlens_geom::spacing::{ovf, scale, unscale, Deviations, Overflow};
 use copperlens_geom::trig::cos_sin_deg;
 use copperlens_model::diag::{AuditCode, Diagnostic, MeasureCode};
+use copperlens_model::graphics::{Arc, BBox};
 use copperlens_model::interval::BoundKind;
+use copperlens_model::nm::Point;
 use copperlens_spec::request::AuditCheck;
 
 use super::CheckCtx;
@@ -71,7 +87,7 @@ use crate::audit::judge::{
 use crate::audit::prepare::{layer_output, LayerGeometry, PreparedLayer};
 use crate::audit::threshold_spacing::{evidence_at, overflow_diag, radius_nm};
 use crate::measure::area::file_start;
-use crate::measure::config::{CERT_D_MAX_NM, SPACING_PAIR_EVAL_MAX};
+use crate::measure::config::{CERT_D_MAX_NM, D_EMP_NM, SPACING_PAIR_EVAL_MAX};
 
 const CHECK: AuditCheck = AuditCheck::AcidTrap;
 
@@ -613,6 +629,217 @@ fn sb_side(
 }
 
 // ---------------------------------------------------------------------------
+// δ_w（模块文档的 δ_w 段）
+
+/// ArcStroke 的圆环：真实边界（侧边与端帽）上的点到 center 的距离 ∈ [rho_lo, rho_hi]（nm）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ring {
+    center: Point,
+    rho_lo: i64,
+    rho_hi: i64,
+}
+
+impl Ring {
+    /// 包围盒 b（nm）与圆环相交：b 到 center 的最近距离 ≤ rho_hi 且最远距离 ≥ rho_lo（平方比较，i128
+    /// checked，溢出返回 Err(Overflow)）。盒连通且距离函数连续，故盒与圆环相交 ⇔ [dmin, dmax] 与
+    /// [rho_lo, rho_hi] 相交。
+    fn meets(&self, b: BBox) -> Result<bool, Overflow> {
+        // 每轴：(最近距离分量, 最远距离分量)
+        let axis = |lo: i64, hi: i64, c: i64| -> (i128, i128) {
+            let (lo, hi, c) = (i128::from(lo), i128::from(hi), i128::from(c));
+            let near = if c < lo {
+                lo - c
+            } else if c > hi {
+                c - hi
+            } else {
+                0
+            };
+            (near, (lo - c).abs().max((hi - c).abs()))
+        };
+        let (nx, fx) = axis(b.min.x.0, b.max.x.0, self.center.x.0);
+        let (ny, fy) = axis(b.min.y.0, b.max.y.0, self.center.y.0);
+        let sum_sq = |x: i128, y: i128| x.checked_mul(x)?.checked_add(y.checked_mul(y)?);
+        let sq = |r: i64| i128::from(r).checked_mul(i128::from(r));
+        let (dmin2, dmax2) = (ovf(sum_sq(nx, ny))?, ovf(sum_sq(fx, fy))?);
+        let (lo2, hi2) = (ovf(sq(self.rho_lo))?, ovf(sq(self.rho_hi))?);
+        Ok(dmin2 <= hi2 && dmax2 >= lo2)
+    }
+}
+
+/// 圆弧两端半径的 (⌊较小者⌋, ⌈较大者⌉)（nm）。
+fn arc_radii(arc: &Arc) -> Result<(i64, i64), Overflow> {
+    let r = |p: Point| -> Result<(u128, u128), Overflow> {
+        let d = (
+            i128::from(p.x.0) - i128::from(arc.center.x.0),
+            i128::from(p.y.0) - i128::from(arc.center.y.0),
+        );
+        Ok(isqrt_floor_ceil(ovf(norm2(d))?))
+    };
+    let (a, b) = (r(arc.start)?, r(arc.end)?);
+    let lo = i64::try_from(a.0.min(b.0)).map_err(|_| Overflow)?;
+    let hi = i64::try_from(a.1.max(b.1)).map_err(|_| Overflow)?;
+    Ok((lo, hi))
+}
+
+/// 一个图元的偏差特征：墨迹包围盒（nm）、dev（`Deviations::of` 的缩放单位值换算为 nm 向上取整；
+/// None = 不可得）与 ArcStroke 的圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DevFeature {
+    bbox: BBox,
+    dev: Option<i64>,
+    ring: Option<Ring>,
+}
+
+impl DevFeature {
+    /// 窗口包围盒的外扩量 dev + ACID_DELTA_NM + 1（nm；dev 不可得时按 0 外扩）。
+    fn reach(&self) -> Result<i64, Overflow> {
+        ovf(self
+            .dev
+            .unwrap_or(0)
+            .checked_add(ACID_DELTA_NM)
+            .and_then(|r| r.checked_add(1)))
+    }
+}
+
+/// 本层的偏差特征；index 按各特征包围盒外扩 reach 后检索（窗口盒外扩 reach 与特征盒相交 ⇔ 窗口盒与
+/// 特征盒外扩 reach 相交）。
+struct DevFeatures {
+    feats: Vec<DevFeature>,
+    index: ItemIndex,
+}
+
+impl DevFeatures {
+    fn new(feats: Vec<DevFeature>) -> Result<DevFeatures, Overflow> {
+        let boxes = feats
+            .iter()
+            .map(|f| Ok(inflate(f.bbox, f.reach()?)))
+            .collect::<Result<Vec<BBox>, Overflow>>()?;
+        Ok(DevFeatures {
+            index: ItemIndex::new(&boxes),
+            feats,
+        })
+    }
+}
+
+/// 本层全部图元（Dark 与 Clear 都计）的偏差特征。dev 只经 spacing 原语 `Deviations::of`（region 即
+/// region_deviation，含起止半径差；Group 加 scale(D_EMP_NM)，与 spacing 调用点同口径）取得。
+fn dev_features(items: &[Item]) -> Result<DevFeatures, Overflow> {
+    let mut deviations = Deviations::new(ovf(scale(D_EMP_NM))?);
+    let mut feats = Vec::with_capacity(items.len());
+    for item in items {
+        let dev = match deviations.of(&item.shape) {
+            Some(d) => Some(ovf(d.checked_add(SCALE_S - 1))? / SCALE_S),
+            None => None,
+        };
+        let ring = match &item.shape {
+            Shape::ArcStroke { arc, width } => {
+                let (r_lo, r_hi) = arc_radii(arc)?;
+                let half_hi = ovf(width.0.checked_add(1))? / 2;
+                Some(Ring {
+                    center: arc.center,
+                    rho_lo: (r_lo - half_hi).max(0),
+                    rho_hi: ovf(r_hi.checked_add(half_hi))?,
+                })
+            }
+            _ => None,
+        };
+        feats.push(DevFeature {
+            bbox: item.bbox(),
+            dev,
+            ring,
+        });
+    }
+    DevFeatures::new(feats)
+}
+
+/// 与窗口包围盒 b（nm，外扩各特征的 reach）相交的特征的 max dev（没有命中时为 0）；ArcStroke 另要求外扩盒
+/// 与其圆环相交。命中特征 dev 不可得 → Ok(None)。
+fn window_dev(devs: &DevFeatures, b: BBox) -> Result<Option<i64>, Overflow> {
+    let mut out = 0i64;
+    for k in devs.index.intersecting(b) {
+        let f = &devs.feats[k as usize];
+        if let Some(ring) = f.ring {
+            // 外扩盒与圆环不相交时盒附近不可能有该图元的多边形点，不计
+            if !ring.meets(inflate(b, f.reach()?))? {
+                continue;
+            }
+        }
+        let Some(dev) = f.dev else {
+            return Ok(None);
+        };
+        out = out.max(dev);
+    }
+    Ok(Some(out))
+}
+
+/// δ_w = max(ACID_DELTA_NM, CERT_D_MAX_NM + dev)（nm）。
+fn delta_w(dev: i64) -> Result<i64, Overflow> {
+    Ok(ovf(CERT_D_MAX_NM.checked_add(dev))?.max(ACID_DELTA_NM))
+}
+
+/// 顶点 pts[i] 一侧走到 t 步的窗口包围盒（v、p_1…p_t，nm）。纯函数、不计步数：只重读已计费的 t 步。
+fn side_box(pts: &[ScaledPoint], i: usize, forward: bool, t: usize) -> Result<BBox, Overflow> {
+    let n = pts.len();
+    let at = |s: usize| ovf(unscale(pts[walk_at(n, i, forward, s)])).map(BBox::from_point);
+    let mut b = at(0)?;
+    for s in 1..=t {
+        b = b.union(at(s)?);
+    }
+    Ok(b)
+}
+
+/// 代表顶点两侧的 S-B 窗口与共用的 δ_w（None = 不可定：dev 不可得或第二轮仍增长）。
+#[derive(Debug, PartialEq, Eq)]
+struct Sides {
+    fwd: Option<SbSide>,
+    bwd: Option<SbSide>,
+    dw: Option<i64>,
+}
+
+/// 顶点 pts[i]（两侧分类走窗为 vert）的 S-B 窗口，δ_w 最多两轮：dw0 = ACID_DELTA_NM 走两侧窗口，按两窗
+/// 包围盒的 window_dev 求 dw1；dw1 > dw0 时按 dw1 重走（charged_t 取上一轮终点，只计超出部分）求 dw2，
+/// dw2 > dw1 时 δ_w 不可定。任一侧没有参考向量（绕回）时不再迭代：该顶点已不可定。
+fn sb_sides(
+    walker: &mut Walker,
+    devs: &DevFeatures,
+    pts: &[ScaledPoint],
+    i: usize,
+    vert: &Vertex,
+) -> Result<Sides, Stop> {
+    let (mut dw, mut charged, mut last) = (ACID_DELTA_NM, (vert.tu, vert.tw), false);
+    loop {
+        let fwd = sb_side(walker, pts, i, true, charged.0, dw)?;
+        let bwd = sb_side(walker, pts, i, false, charged.1, dw)?;
+        let (Some(f), Some(b)) = (&fwd, &bwd) else {
+            return Ok(Sides {
+                fwd,
+                bwd,
+                dw: Some(dw),
+            });
+        };
+        let dev_f = window_dev(devs, side_box(pts, i, true, f.t)?)?;
+        let dev_b = window_dev(devs, side_box(pts, i, false, b.t)?)?;
+        let next = match (dev_f, dev_b) {
+            (Some(d_f), Some(d_b)) => delta_w(d_f.max(d_b))?,
+            _ => return Ok(Sides { fwd, bwd, dw: None }),
+        };
+        if next <= dw {
+            return Ok(Sides {
+                fwd,
+                bwd,
+                dw: Some(dw),
+            });
+        }
+        if last {
+            return Ok(Sides { fwd, bwd, dw: None });
+        }
+        charged = (charged.0.max(f.t), charged.1.max(b.t));
+        dw = next;
+        last = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 检查
 
 /// acid_trap 检查：返回各 scope 的结果，阻断与覆盖缺失的诊断推入 ctx.diags。
@@ -679,6 +906,7 @@ fn evaluate(
 ) -> Result<(FindingSink, u64), Stop> {
     let mut sink = FindingSink::new(CHECK, Scope::Layer(path.to_owned()));
     let mut walker = Walker::new(step_max)?;
+    let devs = dev_features(items)?;
     let mut excluded = 0u64;
     for (s, shape) in shapes.iter().enumerate() {
         let contours = std::iter::once(&shape.outer).chain(&shape.holes);
@@ -699,6 +927,7 @@ fn evaluate(
                 let at = Site {
                     path,
                     items,
+                    devs: &devs,
                     pts,
                     key: [s as u64, c as u64],
                 };
@@ -716,13 +945,15 @@ fn evaluate(
 struct Site<'a> {
     path: &'a str,
     items: &'a [Item],
+    /// 本层图元的偏差特征（δ_w）。
+    devs: &'a DevFeatures,
     pts: &'a [ScaledPoint],
     /// (形状下标, 轮廓下标：0 为外轮廓，孔从 1 起)。
     key: [u64; 2],
 }
 
-/// 一个凹顶点组：按分类弦取 lo 最小者（平局取下标小）为代表，代表两侧补走 S-B 窗口（δ_w =
-/// [`ACID_DELTA_NM`]）求区间判定，pass 只计数，否则推入 finding。
+/// 一个凹顶点组：按分类弦取 lo 最小者（平局取下标小）为代表，代表两侧补走 S-B 窗口（δ_w 按窗口附近
+/// 图元偏差取值，见 [`sb_sides`]）求区间判定，pass 只计数，否则推入 finding。
 fn judge_group(
     sink: &mut FindingSink,
     set: &ThresholdSet,
@@ -741,8 +972,7 @@ fn judge_group(
     let Some((lo, j, hi)) = best else {
         return Ok(());
     };
-    let fwd = sb_side(walker, at.pts, j, true, verts[j].tu, ACID_DELTA_NM)?;
-    let bwd = sb_side(walker, at.pts, j, false, verts[j].tw, ACID_DELTA_NM)?;
+    let Sides { fwd, bwd, dw } = sb_sides(walker, at.devs, at.pts, j, &verts[j])?;
     // 测量弦：两侧参考向量 r_f、r_b（分类走窗已达到 L，两侧都有 r；缺失时沿用分类弦，区间按不可定处理）
     let (lo, hi) = match (&fwd, &bwd) {
         (Some(f), Some(b)) => {
@@ -751,8 +981,8 @@ fn judge_group(
         }
         _ => (lo, hi),
     };
-    let err = match (fwd.and_then(|f| f.err), bwd.and_then(|b| b.err)) {
-        (Some(e_f), Some(e_b)) => Some(ovf(e_f.checked_add(e_b))?),
+    let err = match (dw, fwd.and_then(|f| f.err), bwd.and_then(|b| b.err)) {
+        (Some(_), Some(e_f), Some(e_b)) => Some(ovf(e_f.checked_add(e_b))?),
         _ => None,
     };
     let (lower, upper, reasons) = match err {
@@ -838,7 +1068,10 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use copperlens_geom::expand::ItemOrigin;
     use copperlens_model::diag::{DiagCode, MeasureCode};
+    use copperlens_model::graphics::{ArcDir, Contour, Polarity, RegionValidity, Segment, SrcPos};
+    use copperlens_model::nm::Nm;
     use copperlens_spec::envelope::success_json;
     use copperlens_spec::request::{AuditParams, AuditRequest};
     use serde_json::Value;
@@ -1273,6 +1506,253 @@ mod tests {
         // 跨越点二分的 256 位加法
         assert_eq!(wide_add((0, u128::MAX), (0, 1)), Some((1, 0)));
         assert_eq!(wide_add((u128::MAX, u128::MAX), (0, 1)), None);
+    }
+
+    fn p(x: i64, y: i64) -> Point {
+        Point { x: Nm(x), y: Nm(y) }
+    }
+
+    fn bx(x0: i64, y0: i64, x1: i64, y1: i64) -> BBox {
+        BBox {
+            min: p(x0, y0),
+            max: p(x1, y1),
+        }
+    }
+
+    /// Dark 图元。
+    fn item(shape: Shape) -> Item {
+        Item {
+            polarity: Polarity::Dark,
+            shape,
+            origin: ItemOrigin {
+                object: 0,
+                instance: 0,
+                pos: SrcPos {
+                    byte_start: 0,
+                    byte_end: 0,
+                    line: 1,
+                    col: 1,
+                },
+                aperture: None,
+            },
+        }
+    }
+
+    fn ccw(start: Point, end: Point, center: Point) -> Arc {
+        Arc {
+            start,
+            end,
+            center,
+            dir: ArcDir::Ccw,
+            full_circle: false,
+        }
+    }
+
+    #[test]
+    fn window_dev_cases() {
+        let mut reference = Deviations::new(scale(D_EMP_NM).unwrap());
+        let one = |shape: &Shape| dev_features(&[item(shape.clone())]).unwrap();
+        let at = |devs: &DevFeatures, x: i64, y: i64| window_dev(devs, bx(x, y, x, y)).unwrap();
+        // Circle / Stroke：dev 即 spacing 原语的值（SCALE_S = 1）；远处的盒不命中
+        let circle = Shape::Circle {
+            center: p(0, 0),
+            diameter: Nm(300_000),
+        };
+        let devs = one(&circle);
+        let dev = reference.of(&circle).unwrap();
+        assert_eq!(devs.feats[0].dev, Some(dev));
+        assert_eq!(devs.feats[0].ring, None);
+        assert_eq!(at(&devs, 150_000, 0), Some(dev));
+        assert_eq!(at(&devs, 5_000_000, 5_000_000), Some(0));
+        let stroke = Shape::Stroke {
+            from: p(0, 0),
+            to: p(1_000_000, 0),
+            width: Nm(250_000),
+        };
+        let devs = one(&stroke);
+        let dev = reference.of(&stroke).unwrap();
+        assert!((1..=ACID_DELTA_NM - CERT_D_MAX_NM).contains(&dev), "{dev}");
+        assert_eq!(at(&devs, 500_000, 125_000), Some(dev));
+        // Polygon = 0
+        let polygon = Shape::Polygon {
+            vertices: vec![p(0, 0), p(100_000, 0), p(100_000, 100_000), p(0, 100_000)],
+        };
+        let devs = one(&polygon);
+        assert_eq!(devs.feats[0].dev, Some(0));
+        assert_eq!(at(&devs, 50_000, 0), Some(0));
+        // Region：圆心原点、起点半径 ≈ 1_001_500、终点半径 1 mm 的圆弧，dev 含起止半径差
+        let s = p(-11_054, 1_001_439);
+        let region = Shape::Region {
+            contours: vec![Contour {
+                start: s,
+                segments: vec![
+                    Segment::Arc(ccw(s, p(-1_000_000, 0), p(0, 0))),
+                    Segment::Line { to: s },
+                ],
+                pos: SrcPos {
+                    byte_start: 0,
+                    byte_end: 0,
+                    line: 1,
+                    col: 1,
+                },
+            }],
+            validity: RegionValidity::Valid,
+        };
+        let devs = one(&region);
+        let dev = reference.of(&region).unwrap();
+        assert!(dev >= 1_500, "{dev}");
+        assert_eq!(devs.feats[0].dev, Some(dev));
+        assert_eq!(at(&devs, -11_054, 1_001_439), Some(dev));
+        assert!(delta_w(dev).unwrap() > ACID_DELTA_NM);
+        // ArcStroke：圆环 [1 mm − 50 µm, 1 mm + 50 µm]；包围盒内、圆环外的盒不命中，圆环上的盒命中
+        let arc_stroke = Shape::ArcStroke {
+            arc: ccw(p(1_000_000, 0), p(0, 1_000_000), p(0, 0)),
+            width: Nm(100_000),
+        };
+        let devs = one(&arc_stroke);
+        let dev = reference.of(&arc_stroke).unwrap();
+        assert_eq!(
+            devs.feats[0].ring,
+            Some(Ring {
+                center: p(0, 0),
+                rho_lo: 950_000,
+                rho_hi: 1_050_000
+            })
+        );
+        let b = devs.feats[0].bbox;
+        assert!(b.min.x.0 <= 100_000 && b.min.y.0 <= 100_000, "{b:?}");
+        assert_eq!(at(&devs, 100_000, 100_000), Some(0));
+        assert_eq!(at(&devs, 707_107, 707_107), Some(dev));
+        // dev 不可得：命中即传播 None，不命中不影响
+        let devs = DevFeatures::new(vec![
+            DevFeature {
+                bbox: bx(0, 0, 10, 10),
+                dev: Some(50),
+                ring: None,
+            },
+            DevFeature {
+                bbox: bx(0, 0, 10, 10),
+                dev: None,
+                ring: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(at(&devs, 100, 100), None);
+        assert_eq!(at(&devs, 1_000, 1_000), Some(0));
+    }
+
+    #[test]
+    fn dw_floor_keeps_regular_input() {
+        assert_eq!(delta_w(0).unwrap(), ACID_DELTA_NM);
+        assert_eq!(
+            delta_w(ACID_DELTA_NM - CERT_D_MAX_NM).unwrap(),
+            ACID_DELTA_NM
+        );
+        assert_eq!(
+            delta_w(ACID_DELTA_NM - CERT_D_MAX_NM + 1).unwrap(),
+            ACID_DELTA_NM + 1
+        );
+        // L 形多边形（dev 0）加穿过凹角的 0.25 mm 走线（dev ≤ 100）：δ_w = 104，两侧窗口与
+        // sb_side(ACID_DELTA_NM) 逐位相同，步数相同
+        let um = 100_000;
+        let raw = [
+            (0, 0),
+            (2 * um, 0),
+            (2 * um, um),
+            (um, um),
+            (um, 2 * um),
+            (0, 2 * um),
+        ];
+        let l_shape = pts(&raw);
+        let stroke = Shape::Stroke {
+            from: p(0, 0),
+            to: p(2 * um, 2 * um),
+            width: Nm(250_000),
+        };
+        assert!(
+            Deviations::new(scale(D_EMP_NM).unwrap())
+                .of(&stroke)
+                .unwrap()
+                <= ACID_DELTA_NM - CERT_D_MAX_NM
+        );
+        let polygon = Shape::Polygon {
+            vertices: raw.iter().map(|&(x, y)| p(x, y)).collect(),
+        };
+        let devs = dev_features(&[item(polygon), item(stroke)]).unwrap();
+        let mut walker = Walker::new(u64::MAX).unwrap();
+        let verts = walker.contour(&l_shape).unwrap().unwrap();
+        let mut plain = Walker::new(u64::MAX).unwrap();
+        plain.contour(&l_shape).unwrap().unwrap();
+        let sides = sb_sides(&mut walker, &devs, &l_shape, 3, &verts[3]).unwrap();
+        let expect = Sides {
+            fwd: sb_side(&mut plain, &l_shape, 3, true, verts[3].tu, ACID_DELTA_NM).unwrap(),
+            bwd: sb_side(&mut plain, &l_shape, 3, false, verts[3].tw, ACID_DELTA_NM).unwrap(),
+            dw: Some(ACID_DELTA_NM),
+        };
+        assert_eq!(sides, expect);
+        assert_eq!(walker.steps, plain.steps);
+    }
+
+    #[test]
+    fn dw_second_round_growth_is_unresolved() {
+        // v = (0, 0)；前向沿 x 轴每 100 nm 一个顶点到 30 µm，后向一步到 (0, 30 µm)
+        let mut raw: Vec<(i64, i64)> = (0..=300).map(|k| (100 * k, 0)).collect();
+        raw.extend([(30_000, 30_000), (0, 30_000)]);
+        let poly = pts(&raw);
+        // A（dev 300）贴着第一轮前向窗口（走到 (13_600, 0)）：dw1 = 304；B 只与第二轮窗口（走到
+        // (14_000, 0)）外扩 dev_B + δ + 1 后相交
+        let a = DevFeature {
+            bbox: bx(5_000, -300, 6_000, -200),
+            dev: Some(300),
+            ring: None,
+        };
+        let b = |dev: i64| DevFeature {
+            bbox: bx(14_200, -100, 14_300, 0),
+            dev: Some(dev),
+            ring: None,
+        };
+        let run = |feats: Vec<DevFeature>| {
+            let devs = DevFeatures::new(feats).unwrap();
+            let mut walker = Walker::new(u64::MAX).unwrap();
+            let Window::Chord { chord: u, t: tu } = walker.window(&poly, 0, true).unwrap() else {
+                panic!("wrapped");
+            };
+            let Window::Chord { chord: w, t: tw } = walker.window(&poly, 0, false).unwrap() else {
+                panic!("wrapped");
+            };
+            assert_eq!((tu, tw, walker.steps), (134, 1, 135));
+            let vert = Vertex {
+                u,
+                w,
+                tu,
+                tw,
+                concave: false,
+            };
+            let sides = sb_sides(&mut walker, &devs, &poly, 0, &vert).unwrap();
+            (sides, walker.steps)
+        };
+        // 只有 A：第二轮 dw2 = dw1 = 304，可定；第二轮重走只计超出第一轮终点 136 的 4 步
+        let (sides, steps) = run(vec![a]);
+        assert_eq!(sides.dw, Some(304));
+        let fwd = sides.fwd.unwrap();
+        assert_eq!(fwd.t, 140);
+        assert!(fwd.err.is_some() && sides.bwd.unwrap().err.is_some());
+        assert_eq!(steps, 135 + (136 - 134) + (140 - 136));
+        // B 的 dev ≤ 300：dw2 = 304 不增长
+        let (sides, _) = run(vec![a, b(200)]);
+        assert_eq!(sides.dw, Some(304));
+        // B 的 dev = 400：dw2 = 404 > dw1，δ_w 不可定
+        let (sides, steps) = run(vec![a, b(400)]);
+        assert_eq!(sides.dw, None);
+        assert_eq!(steps, 135 + (136 - 134) + (140 - 136));
+        // 第一轮就命中 dev 不可得的特征：不可定
+        let undecidable = DevFeature {
+            bbox: bx(5_000, -50, 6_000, -40),
+            dev: None,
+            ring: None,
+        };
+        let (sides, _) = run(vec![undecidable]);
+        assert_eq!(sides.dw, None);
     }
 
     #[test]
