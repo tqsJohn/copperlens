@@ -1,0 +1,5 @@
+query
+{fixtures}/handwritten/x2-snapshot/td-delete.gbr
+--role
+copper_top
+--json

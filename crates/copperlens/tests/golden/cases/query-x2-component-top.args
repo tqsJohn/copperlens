@@ -1,0 +1,5 @@
+query
+{fixtures}/handwritten/x2-snapshot/component-top.gbr
+--component
+U1
+--json

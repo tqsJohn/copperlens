@@ -1,0 +1,3 @@
+query
+{fixtures}/handwritten/x2-snapshot/region-attr-ignored.gbr
+--json

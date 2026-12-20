@@ -1,0 +1,12 @@
+M48
+METRIC
+; #@! TF.FileFunction,Plated,1,2,PTH
+; #@! TA.AperFunction,Plated,PTH,ViaDrill
+; #@! TA.DrillTolerance,0.05,0.05
+T1C0.300
+%
+; #@! TO.N,GND
+T1
+X1.0Y1.0
+X3.0Y1.0
+M30

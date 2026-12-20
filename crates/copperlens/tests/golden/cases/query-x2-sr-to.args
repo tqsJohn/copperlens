@@ -1,0 +1,5 @@
+query
+{fixtures}/handwritten/x2-snapshot/sr-to.gbr
+--net
+NET_SR
+--json
