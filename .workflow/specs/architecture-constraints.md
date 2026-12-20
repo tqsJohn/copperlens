@@ -48,7 +48,7 @@ measure 的 uncertain 判定（D5-4）对铜面积只适用“区间跨 0”一�
 
 </spec-entry>
 
-<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-16" sid="S-20261216-e9d8aa9596e13ada" title="spike 结论只以 docs/spikes/S-A.md、S-B.md、S-C.md、S-D.md 末尾 ## Decision 段的 KEY=VALUE 行为准，原始数据放 spikes/results/。key 包括：S-A 的 BU" sourceRef="session:20261216-core-parse-measure:KDC-e9d8aa9596e13ada">
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-16" sid="S-20261216-e9d8aa9596e13ada" title="spike 结论只以 docs/spikes/S-A.md、S-B.md、S-C.md、S-D.md 末尾 ## Decision 段的 KEY=VALUE 行为准，原始数据放 spikes/results/。key 包括：S-A 的 BU" sourceRef="session:20261216-core-parse-measure:KDC-e9d8aa9596e13ada" status="deprecated" superseded-by="S-20261217-cb22cfd10edbf984">
 
 ### spike 结论只以 docs/spikes/S-A.md、S-B.md、S-C.md、S-D.md 末尾 ## Decision 段的 KEY=VALUE 行为准，原始数据放 spikes/results/。key 包括：S-A 的 BU
 
@@ -260,7 +260,7 @@ measure 包级 tick 上限按参与测量的铜层数缩放：P(n) = max(MEASURE
 
 </spec-entry>
 
-<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-0108db19a9710d95" title="acid_trap 的 ArcStroke 侧边必须登记为圆环特征（包围盒粗筛 + 圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉] 整数精确判定），不得把侧边小半径作用到整个圆弧包围盒。" sourceRef="session:20261216-audit-annotate:KDC-0108db19a9710d95">
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-19" sid="S-20261219-0108db19a9710d95" title="acid_trap 的 ArcStroke 侧边必须登记为圆环特征（包围盒粗筛 + 圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉] 整数精确判定），不得把侧边小半径作用到整个圆弧包围盒。" sourceRef="session:20261216-audit-annotate:KDC-0108db19a9710d95" status="deprecated" superseded-by="S-20261220-e661e29d507fd973">
 
 ### acid_trap 的 ArcStroke 侧边必须登记为圆环特征（包围盒粗筛 + 圆环 [max(0, r_lo − ⌈w/2⌉), r_hi + ⌈w/2⌉] 整数精确判定），不得把侧边小半径作用到整个圆弧包围盒。
 
@@ -380,7 +380,7 @@ D11 铜到板框：量到 Profile 层中心线（不减刀具半径），profile
 
 </spec-entry>
 
-<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261219-9d375264f9b72dd3" title="acid_trap 曲率误差采用 DD-G13 前缀截断模型（单侧附加误差 e ∈ {0, DIR, DIR + ⌈asin((L + 2δ)/2R_prefix)⌉}，半径不可定或 L + 2δ ≥ 2R 判 uncertain(wind" sourceRef="session:20261216-audit-annotate:KDC-9d375264f9b72dd3">
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-19" sid="S-20261219-9d375264f9b72dd3" title="acid_trap 曲率误差采用 DD-G13 前缀截断模型（单侧附加误差 e ∈ {0, DIR, DIR + ⌈asin((L + 2δ)/2R_prefix)⌉}，半径不可定或 L + 2δ ≥ 2R 判 uncertain(wind" sourceRef="session:20261216-audit-annotate:KDC-9d375264f9b72dd3" status="deprecated" superseded-by="S-20261220-e661e29d507fd973">
 
 ### acid_trap 曲率误差采用 DD-G13 前缀截断模型（单侧附加误差 e ∈ {0, DIR, DIR + ⌈asin((L + 2δ)/2R_prefix)⌉}，半径不可定或 L + 2δ ≥ 2R 判 uncertain(wind
 
@@ -489,5 +489,268 @@ audit 的 tick 计数器容量 = P(n_cu) + n_aux × MEASURE_PACKAGE_TICKS_PER_LA
 ### audit 检查先由框架预声明 CheckId 与模块桩（桩输出明确 blocked 诊断），再由各检查任务替换桩实现，最后统一删除过渡桩，使各检查任务可以同 wave 并行且写目标不冲突
 
 audit 检查先由框架预声明 CheckId 与模块桩（桩输出明确 blocked 诊断），再由各检查任务替换桩实现，最后统一删除过渡桩，使各检查任务可以同 wave 并行且写目标不冲突
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261218-06c3ab530b781291" title="按“预测 ≥ 0.8 × 实测”标定无截距的线性成本模型时，以进程固定开销为主的小语料（耗时数十 ms、内存数十 MB）不参与保真度约束，否则权重会被固定开销推出登记区间。" sourceRef="session:20261216-core-parse-measure:KDC-06c3ab530b781291">
+
+### 按“预测 ≥ 0.8 × 实测”标定无截距的线性成本模型时，以进程固定开销为主的小语料（耗时数十 ms、内存数十 MB）不参与保真度约束，否则权重会被固定开销推出登记区间。
+
+按“预测 ≥ 0.8 × 实测”标定无截距的线性成本模型时，以进程固定开销为主的小语料（耗时数十 ms、内存数十 MB）不参与保真度约束，否则权重会被固定开销推出登记区间。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261218-4592557279c32baf" title="RT-B1 采用 (a′)：stripes 类对抗输入（如 stripes60k）由标定后的合成预检（E+F+2X 与证书项合计）单独阻断。证书闸门 CERT_WORK_MAX 只作安全网，超限时 copper_area 为 Blocked" sourceRef="session:20261216-core-parse-measure:KDC-4592557279c32baf">
+
+### RT-B1 采用 (a′)：stripes 类对抗输入（如 stripes60k）由标定后的合成预检（E+F+2X 与证书项合计）单独阻断。证书闸门 CERT_WORK_MAX 只作安全网，超限时 copper_area 为 Blocked
+
+RT-B1 采用 (a′)：stripes 类对抗输入（如 stripes60k）由标定后的合成预检（E+F+2X 与证书项合计）单独阻断。证书闸门 CERT_WORK_MAX 只作安全网，超限时 copper_area 为 Blocked，不降级为 empirical。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261217-62b6c3335d6795d8" title="min_spacing 布尔路径的区间两侧对称放宽 4·(s + D_EMP_NM)（2x 单位，s 为参与图元的最大偏差）；图元对路径只把精确直线边的相交视为确定接触，无法判定岛连通性时 min_spacing 为 Blocked 并发 " sourceRef="session:20261216-core-parse-measure:KDC-62b6c3335d6795d8">
+
+### min_spacing 布尔路径的区间两侧对称放宽 4·(s + D_EMP_NM)（2x 单位，s 为参与图元的最大偏差）；图元对路径只把精确直线边的相交视为确定接触，无法判定岛连通性时 min_spacing 为 Blocked 并发 
+
+min_spacing 布尔路径的区间两侧对称放宽 4·(s + D_EMP_NM)（2x 单位，s 为参与图元的最大偏差）；图元对路径只把精确直线边的相交视为确定接触，无法判定岛连通性时 min_spacing 为 Blocked 并发 measure_spacing_contact_undecided，不输出虚假的 proven 区间
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261218-6716397d0d06bc4a" title="字节权重除了要满足真实语料的保真度，还必须让需要在预检阶段阻断的对抗语料，其预测值超过固定的内存上限。内存上限由用户决定（UDP-2）时，只能在登记区间内上调权重来保证这种可分性，不得调整上限。" sourceRef="session:20261216-core-parse-measure:KDC-6716397d0d06bc4a">
+
+### 字节权重除了要满足真实语料的保真度，还必须让需要在预检阶段阻断的对抗语料，其预测值超过固定的内存上限。内存上限由用户决定（UDP-2）时，只能在登记区间内上调权重来保证这种可分性，不得调整上限。
+
+字节权重除了要满足真实语料的保真度，还必须让需要在预检阶段阻断的对抗语料，其预测值超过固定的内存上限。内存上限由用户决定（UDP-2）时，只能在登记区间内上调权重来保证这种可分性，不得调整上限。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261217-8d4762e40e441ba3" title="展开与测量的资源预算（ExpandBudget.max_weight、包级 WorkMeter / PACKAGE_WEIGHT_MAX、measure 顶点与线距配对预算）是阻断对抗输入的安全上限：必须在分配内存之前计费（SR 先 che" sourceRef="session:20261216-core-parse-measure:KDC-8d4762e40e441ba3">
+
+### 展开与测量的资源预算（ExpandBudget.max_weight、包级 WorkMeter / PACKAGE_WEIGHT_MAX、measure 顶点与线距配对预算）是阻断对抗输入的安全上限：必须在分配内存之前计费（SR 先 che
+
+展开与测量的资源预算（ExpandBudget.max_weight、包级 WorkMeter / PACKAGE_WEIGHT_MAX、measure 顶点与线距配对预算）是阻断对抗输入的安全上限：必须在分配内存之前计费（SR 先 checked 计算 body_weight × copies，宏 flash 按 parts 逐次计费），耗尽时该层或该字段为 Blocked 并带诊断，不 panic、不分配；不得以规模为由把 bound_kind 降级（certified 不因规模降为 empirical），GAP-1 语料与现有 golden 必须在预算内
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261218-bec607a49e540f94" title="EC-108 修订：宏求值成本 = 语句数 + 表达式节点数 + 放置点。LR 或原语自身的旋转不是 90° 整数倍时，每个放置点计 MACRO_ROTATED_POINT_WEIGHT = 8；“非 90°”的判定包括原语自身的旋转。" sourceRef="session:20261216-core-parse-measure:KDC-bec607a49e540f94">
+
+### EC-108 修订：宏求值成本 = 语句数 + 表达式节点数 + 放置点。LR 或原语自身的旋转不是 90° 整数倍时，每个放置点计 MACRO_ROTATED_POINT_WEIGHT = 8；“非 90°”的判定包括原语自身的旋转。
+
+EC-108 修订：宏求值成本 = 语句数 + 表达式节点数 + 放置点。LR 或原语自身的旋转不是 90° 整数倍时，每个放置点计 MACRO_ROTATED_POINT_WEIGHT = 8；“非 90°”的判定包括原语自身的旋转。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261218-d22a27f057316056" title="EC-114：excellon_plating_unknown 的 tool 列表以 DIAG_OUTPUTS_LISTED_MAX = 100 为上限，只列前 100 个，并注明 &quot;and &lt;n&gt; more tool(s)&quot;；不超过 10" sourceRef="session:20261216-core-parse-measure:KDC-d22a27f057316056">
+
+### EC-114：excellon_plating_unknown 的 tool 列表以 DIAG_OUTPUTS_LISTED_MAX = 100 为上限，只列前 100 个，并注明 "and <n> more tool(s)"；不超过 10
+
+EC-114：excellon_plating_unknown 的 tool 列表以 DIAG_OUTPUTS_LISTED_MAX = 100 为上限，只列前 100 个，并注明 "and <n> more tool(s)"；不超过 100 个时，消息逐字节不变。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261217-dfda71145d5eb09e" title="release profile 中 rstar、copperlens-engine、copperlens-geom 用 package 级 opt-level = 3 覆盖（其余保持 opt-level = &quot;z&quot;）；copper_area" sourceRef="session:20261216-core-parse-measure:KDC-dfda71145d5eb09e">
+
+### release profile 中 rstar、copperlens-engine、copperlens-geom 用 package 级 opt-level = 3 覆盖（其余保持 opt-level = "z"）；copper_area
+
+release profile 中 rstar、copperlens-engine、copperlens-geom 用 package 级 opt-level = 3 覆盖（其余保持 opt-level = "z"）；copper_area 证书端到端延迟预算为 GAP-1 语料（单层 10,000 个 C0.6 flash + 134 条 C0.25 走线）上 `measure --only copper_area` ≤ 5000 ms，GitHub Actions ubuntu-latest 上由 CI 作业 perf-c4 守护；不做规模阈值降级，不做并行
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261217-fd86ac7e7e171d92" title="GAP-1 的延迟守护以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scripts/ci/gen-c4-scale.sh 按字节重建语料（sha256 af1b2928…0380314），预热 1 次后计时 3" sourceRef="session:20261216-core-parse-measure:KDC-fd86ac7e7e171d92">
+
+### GAP-1 的延迟守护以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scripts/ci/gen-c4-scale.sh 按字节重建语料（sha256 af1b2928…0380314），预热 1 次后计时 3
+
+GAP-1 的延迟守护以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scripts/ci/gen-c4-scale.sh 按字节重建语料（sha256 af1b2928…0380314），预热 1 次后计时 3 次取中位数，阈值固定 5000 ms，不加重试，每次都断言结果为 certified 且 uncertain=false。本地数据只作参考。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261217-cb22cfd10edbf984" title="spike 结论只以 docs/spikes/S-A.md、S-B.md、S-C.md、S-D.md 末尾 ## Decision 段的 KEY=VALUE 行为准，原始数据放 spikes/results/。key 共 17 个：S-A " sourceRef="session:20261216-core-parse-measure:KDC-cb22cfd10edbf984" supersedes="S-20261216-e9d8aa9596e13ada">
+
+### spike 结论只以 docs/spikes/S-A.md、S-B.md、S-C.md、S-D.md 末尾 ## Decision 段的 KEY=VALUE 行为准，原始数据放 spikes/results/。key 共 17 个：S-A 
+
+spike 结论只以 docs/spikes/S-A.md、S-B.md、S-C.md、S-D.md 末尾 ## Decision 段的 KEY=VALUE 行为准，原始数据放 spikes/results/。key 共 17 个：S-A 的 BUDGET_MS、I64_1E6_P50_MS、D3_ENGINE、SCALE_S、E6、EPSILON_NM、REPAIR_ROUNDS_K_MAX、TRIG_RECOMMENDATION；S-D 的 AREA_BOUND_KIND、UNCERTAIN_D_FACTOR、CERT_D_MAX_NM、ANALYTIC_COORD_BOUND_NM；S-B 的 D10_FUTURE；S-C 的 PRECHECK_BOUND、ABSOLUTE、OVERFLOW_CHECKS_SECOND_LINE、HANG_ISOLATION。依赖 spike 的任务按 key 读取并用 `// spike: KEY=VALUE` 记录行落实；出现 E6=flipped 或 D3_ENGINE=reevaluate 时先 plan --revise
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261218-0eefa8a9e9bd66cd" title="audit 判定：每项检查声明 comparator（min_inclusive / min_exclusive / max_inclusive）与阈值区间 [t_lo, t_hi]，按有理数精确比较、不预取整；min 型 upper &lt; " sourceRef="session:20261216-audit-annotate:KDC-0eefa8a9e9bd66cd">
+
+### audit 判定：每项检查声明 comparator（min_inclusive / min_exclusive / max_inclusive）与阈值区间 [t_lo, t_hi]，按有理数精确比较、不预取整；min 型 upper < 
+
+audit 判定：每项检查声明 comparator（min_inclusive / min_exclusive / max_inclusive）与阈值区间 [t_lo, t_hi]，按有理数精确比较、不预取整；min 型 upper < t_lo 判 fail，lower ≥ t_hi 且无覆盖缺失诊断判 pass，其余 uncertain；Blocked 判 blocked，阈值缺失判 not_applicable；不另加容差带
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261219-12a2beb2010de4d9" title="NPTH 孔心被铜包含（Ownership::Contains）沿用 39c23b5 行为：只出 containment ring warning，不出 0.2mm error 级 fail；若要改为按外来铜比较须另立任务。" sourceRef="session:20261216-audit-annotate:KDC-12a2beb2010de4d9">
+
+### NPTH 孔心被铜包含（Ownership::Contains）沿用 39c23b5 行为：只出 containment ring warning，不出 0.2mm error 级 fail；若要改为按外来铜比较须另立任务。
+
+NPTH 孔心被铜包含（Ownership::Contains）沿用 39c23b5 行为：只出 containment ring warning，不出 0.2mm error 级 fail；若要改为按外来铜比较须另立任务。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261219-383c70edb5638b87" title="阈值模式线距检查的“区间跨阈值 → uncertain”端到端测试，须在被测几何之外加一个不接触任何图元的 LPC Clear 图元迫使 route = boolean，并同时断言 basis.route、measured.method、b" sourceRef="session:20261216-audit-annotate:KDC-383c70edb5638b87">
+
+### 阈值模式线距检查的“区间跨阈值 → uncertain”端到端测试，须在被测几何之外加一个不接触任何图元的 LPC Clear 图元迫使 route = boolean，并同时断言 basis.route、measured.method、b
+
+阈值模式线距检查的“区间跨阈值 → uncertain”端到端测试，须在被测几何之外加一个不接触任何图元的 LPC Clear 图元迫使 route = boolean，并同时断言 basis.route、measured.method、bound_kind；圆 / 矩形 flash、region、描边单独出现都走 route = pairs 精确路径，阈值点不会出现 uncertain。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261219-7ec74a17c748cbda" title="镀铜未知且候选类别含 NPTH 的带孔焊盘按 Possible（uncertain，只给下界）处理。" sourceRef="session:20261216-audit-annotate:KDC-7ec74a17c748cbda">
+
+### 镀铜未知且候选类别含 NPTH 的带孔焊盘按 Possible（uncertain，只给下界）处理。
+
+镀铜未知且候选类别含 NPTH 的带孔焊盘按 Possible（uncertain，只给下界）处理。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,manual" date="2026-12-20" sid="S-20261219-cde6f766a6cf5986" title="布尔线距路径必须夹逼真实分岛：possible 同岛对上界无界，外扩偏差时整层下界取 0" sourceRef="session:20261216-audit-annotate:KDC-cde6f766a6cf5986">
+
+### 布尔线距路径必须夹逼真实分岛：possible 同岛对上界无界，外扩偏差时整层下界取 0
+
+measure / audit 的布尔线距路径（compose_layer 输出形状）不得把每个合成形状当作一个真实岛：
+
+1. 拆分方向：放宽后间隙下界为 0 的形状对（floor2 ≤ 4·(s + D_EMP)）必须并入同一 possible 岛（copperlens_geom::spacing::boolean_possible_islands，与图元对路径 prim_islands 同语义），这类对的 upper2 取 UNBOUNDED2；全部候选都是 possible 同岛对时输出 Blocked（measure_spacing_contact_undecided），不得给出有限上界。
+2. 合并方向：存在外扩偏差（Clear 图元、含 Off 部件的 Dark Group、轮廓数 ≥ 2 且含圆弧的 Dark Region，outward_deviation > 0）时，合成可能把真实分开的岛合成一个形状、漏测其间间隙，整层下界必须取 0（MinTracker::clamp_lower_to_zero）。
+3. 两处扫描共用同一 evals 计数并以 SPACING_PAIR_EVAL_MAX 封顶。阈值模式（audit threshold_spacing）必须与 measure min_spacing 在同一输入上给出相同区间。
+
+反例（ISS-20261219-001 复现）：两个真实重叠 40 nm 的 C2.6 圆被内接离散拆开约 156 nm，旧区间 [0, 357] 不含真值 600000；Clear C2.6 圆内接多边形未切断真实被切断的铜条，旧区间下界约 2.2 mm 远大于真值约 20.3 µm。
+整层 lower = 0 是保守取舍（可用性退化、正确性无损），局部化改进见 ISS-20261219-009。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261219-eec74859feea289d" title="hole_to_copper 带孔焊盘 owner（PadHole / Possible）只适用于 PTH / via；类别只含 NPTH 时按外来铜参与 NPTH 间距比较，npth_copper_ring pad_hole 实体只作附加" sourceRef="session:20261216-audit-annotate:KDC-eec74859feea289d">
+
+### hole_to_copper 带孔焊盘 owner（PadHole / Possible）只适用于 PTH / via；类别只含 NPTH 时按外来铜参与 NPTH 间距比较，npth_copper_ring pad_hole 实体只作附加
+
+hole_to_copper 带孔焊盘 owner（PadHole / Possible）只适用于 PTH / via；类别只含 NPTH 时按外来铜参与 NPTH 间距比较，npth_copper_ring pad_hole 实体只作附加 warning。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261219-07ba3c3f82ae255a" title="凹顶点组的判定须基于每个成员各自放宽后的区间（含成员自身的 spans / on_curve），不得按放宽前的 lo 选代表后只判代表" sourceRef="session:20261220-ralph-s2-correctness:KDC-07ba3c3f82ae255a">
+
+### 凹顶点组的判定须基于每个成员各自放宽后的区间（含成员自身的 spans / on_curve），不得按放宽前的 lo 选代表后只判代表
+
+凹顶点组的判定须基于每个成员各自放宽后的区间（含成员自身的 spans / on_curve），不得按放宽前的 lo 选代表后只判代表
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-1e4a59b6a89eca3b" title="acid_trap 估凸顶点（S-B 弦 cross ≤ 0）在 hi + e &gt; 180° 或 lo ≤ e 时取 [max(0, lo − e), 180°] 作为候选；其余可证凸顶点按 [180°, 180°] 经 judge 判定，" sourceRef="session:20261220-ralph-s2-correctness:KDC-1e4a59b6a89eca3b">
+
+### acid_trap 估凸顶点（S-B 弦 cross ≤ 0）在 hi + e > 180° 或 lo ≤ e 时取 [max(0, lo − e), 180°] 作为候选；其余可证凸顶点按 [180°, 180°] 经 judge 判定，
+
+acid_trap 估凸顶点（S-B 弦 cross ≤ 0）在 hi + e > 180° 或 lo ≤ e 时取 [max(0, lo − e), 180°] 作为候选；其余可证凸顶点按 [180°, 180°] 经 judge 判定，不得直接记 pass（保 judge_beyond 集合语义）
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-2b9abf6b6e0cb417" title="回退某任务后必须检查为该任务预留的 pub 可见性与模块文档（如『与 X 共用』）是否随之失效，并在回退复审中逐条列出" sourceRef="session:20261220-ralph-s2-correctness:KDC-2b9abf6b6e0cb417">
+
+### 回退某任务后必须检查为该任务预留的 pub 可见性与模块文档（如『与 X 共用』）是否随之失效，并在回退复审中逐条列出
+
+回退某任务后必须检查为该任务预留的 pub 可见性与模块文档（如『与 X 共用』）是否随之失效，并在回退复审中逐条列出
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-3b54a7311fac72c3" title="measure 中把保守不出数（not_applicable + 诊断）替换为 empirical 出数路径前，须先有被测量精确定义、输出区间含真值论证与覆盖嵌套 / 共点 / 孔内 Clear / 贴壁的对抗与随机探针；论证存在危险方向残" sourceRef="session:20261220-ralph-s2-correctness:KDC-3b54a7311fac72c3">
+
+### measure 中把保守不出数（not_applicable + 诊断）替换为 empirical 出数路径前，须先有被测量精确定义、输出区间含真值论证与覆盖嵌套 / 共点 / 孔内 Clear / 贴壁的对抗与随机探针；论证存在危险方向残
+
+measure 中把保守不出数（not_applicable + 诊断）替换为 empirical 出数路径前，须先有被测量精确定义、输出区间含真值论证与覆盖嵌套 / 共点 / 孔内 Clear / 贴壁的对抗与随机探针；论证存在危险方向残差时保持保守不出数
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-453be7178f488ead" title="验收 / issue 关闭用的 grep 判据须锚定完整签名（如 'fn square\('），避免子串误命中同批合法新增符号" sourceRef="session:20261220-ralph-s2-correctness:KDC-453be7178f488ead">
+
+### 验收 / issue 关闭用的 grep 判据须锚定完整签名（如 'fn square\('），避免子串误命中同批合法新增符号
+
+验收 / issue 关闭用的 grep 判据须锚定完整签名（如 'fn square\('），避免子串误命中同批合法新增符号
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261219-5f08237bcb6aef82" title="acid_trap 误差界中的位移项须用窗口局部 δ_w = max(ACID_DELTA_NM, CERT_D_MAX_NM + dev)，dev 直接取 copperlens_geom::spacing 的 Deviations / r" sourceRef="session:20261220-ralph-s2-correctness:KDC-5f08237bcb6aef82">
+
+### acid_trap 误差界中的位移项须用窗口局部 δ_w = max(ACID_DELTA_NM, CERT_D_MAX_NM + dev)，dev 直接取 copperlens_geom::spacing 的 Deviations / r
+
+acid_trap 误差界中的位移项须用窗口局部 δ_w = max(ACID_DELTA_NM, CERT_D_MAX_NM + dev)，dev 直接取 copperlens_geom::spacing 的 Deviations / region_deviation（含 r_hi − r_lo），不得复制公式
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-7f709a133653ea02" title="FindingSink::count_beyond_uncertain 必须先经 judge_beyond 取集合原因再追加原因并计入 uncertain，不产生 finding、不计 suppressed" sourceRef="session:20261220-ralph-s2-correctness:KDC-7f709a133653ea02">
+
+### FindingSink::count_beyond_uncertain 必须先经 judge_beyond 取集合原因再追加原因并计入 uncertain，不产生 finding、不计 suppressed
+
+FindingSink::count_beyond_uncertain 必须先经 judge_beyond 取集合原因再追加原因并计入 uncertain，不产生 finding、不计 suppressed
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261219-8a03365a809eb474" title="钻孔 owner 判定以孔中心线为准（圆孔为退化线段），槽孔不得直接判 Foreign；多段 Route 须每条孔轮廓边的两端点落在同一段胶囊内，含圆弧段的 Route 判 Foreign" sourceRef="session:20261220-ralph-s2-correctness:KDC-8a03365a809eb474">
+
+### 钻孔 owner 判定以孔中心线为准（圆孔为退化线段），槽孔不得直接判 Foreign；多段 Route 须每条孔轮廓边的两端点落在同一段胶囊内，含圆弧段的 Route 判 Foreign
+
+钻孔 owner 判定以孔中心线为准（圆孔为退化线段），槽孔不得直接判 Foreign；多段 Route 须每条孔轮廓边的两端点落在同一段胶囊内，含圆弧段的 Route 判 Foreign
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261220-9655531f1e0660cb" title="copper_to_edge 对板框外铜采用方案 B：不接触 Profile 中心线、且有顶点在中心线包围盒外的铜岛判 uncertain(copper_outside_outline)；包围盒内的板外铜仍按距离判，作为已知限制关联 ISS" sourceRef="session:20261220-ralph-s2-correctness:KDC-9655531f1e0660cb">
+
+### copper_to_edge 对板框外铜采用方案 B：不接触 Profile 中心线、且有顶点在中心线包围盒外的铜岛判 uncertain(copper_outside_outline)；包围盒内的板外铜仍按距离判，作为已知限制关联 ISS
+
+copper_to_edge 对板框外铜采用方案 B：不接触 Profile 中心线、且有顶点在中心线包围盒外的铜岛判 uncertain(copper_outside_outline)；包围盒内的板外铜仍按距离判，作为已知限制关联 ISS-20261219-007
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-b9122b5e9bf37e14" title="acid_trap 测试中区间与真值的断言值必须在测试内用整数（isqrt / 二分 / CORDIC 区间）求出，不得写死计划期浮点复算的常量" sourceRef="session:20261220-ralph-s2-correctness:KDC-b9122b5e9bf37e14">
+
+### acid_trap 测试中区间与真值的断言值必须在测试内用整数（isqrt / 二分 / CORDIC 区间）求出，不得写死计划期浮点复算的常量
+
+acid_trap 测试中区间与真值的断言值必须在测试内用整数（isqrt / 二分 / CORDIC 区间）求出，不得写死计划期浮点复算的常量
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-c3e50720c6b5f508" title="annular 被测量变更的红灯用例必须包含嵌套形状与孔轮廓共点 / 共边、偏心钻孔与孔内 %LPC% 清除的构造，且经 compose_layer 实际输出验证，不能只用手造形状" sourceRef="session:20261220-ralph-s2-correctness:KDC-c3e50720c6b5f508">
+
+### annular 被测量变更的红灯用例必须包含嵌套形状与孔轮廓共点 / 共边、偏心钻孔与孔内 %LPC% 清除的构造，且经 compose_layer 实际输出验证，不能只用手造形状
+
+annular 被测量变更的红灯用例必须包含嵌套形状与孔轮廓共点 / 共边、偏心钻孔与孔内 %LPC% 清除的构造，且经 compose_layer 实际输出验证，不能只用手造形状
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261220-d1f5ffb01be0b7d0" title="acid_trap 的整数夹角计算只能接收已约分的整数格点向量：距顶点 L 的有理点 q 不得以未约分的 N 倍向量送入 angle_bracket_udeg / dot_norms（长边上会超过 u128 / i128 上界，整层变成 B" sourceRef="session:20261220-ralph-s2-correctness:KDC-d1f5ffb01be0b7d0">
+
+### acid_trap 的整数夹角计算只能接收已约分的整数格点向量：距顶点 L 的有理点 q 不得以未约分的 N 倍向量送入 angle_bracket_udeg / dot_norms（长边上会超过 u128 / i128 上界，整层变成 B
+
+acid_trap 的整数夹角计算只能接收已约分的整数格点向量：距顶点 L 的有理点 q 不得以未约分的 N 倍向量送入 angle_bracket_udeg / dot_norms（长边上会超过 u128 / i128 上界，整层变成 Blocked）；参考向量取 p₁ − v（q 在首边上）或 round(q) − v
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261220-d232b916b863c06d" title="区间不含真值按正确性 BLOCK 处理，即使方向为低估（假警报）而非 false pass" sourceRef="session:20261220-ralph-s2-correctness:KDC-d232b916b863c06d">
+
+### 区间不含真值按正确性 BLOCK 处理，即使方向为低估（假警报）而非 false pass
+
+区间不含真值按正确性 BLOCK 处理，即使方向为低估（假警报）而非 false pass
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261220-d708cf945b1a6e79" title="超大坐标溢出返回明确 arithmetic_overflow Blocked 时不计为正确性 BLOCK，只登记 issue" sourceRef="session:20261220-ralph-s2-correctness:KDC-d708cf945b1a6e79">
+
+### 超大坐标溢出返回明确 arithmetic_overflow Blocked 时不计为正确性 BLOCK，只登记 issue
+
+超大坐标溢出返回明确 arithmetic_overflow Blocked 时不计为正确性 BLOCK，只登记 issue
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261220-e2501402b134503e" title="精度类发现（区间偏宽、uncertain 比例高，但区间含真值且无 false pass）不计为正确性 BLOCK，只登记" sourceRef="session:20261220-ralph-s2-correctness:KDC-e2501402b134503e">
+
+### 精度类发现（区间偏宽、uncertain 比例高，但区间含真值且无 false pass）不计为正确性 BLOCK，只登记
+
+精度类发现（区间偏宽、uncertain 比例高，但区间含真值且无 false pass）不计为正确性 BLOCK，只登记
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261220-e661e29d507fd973" title="acid_trap 的真值采用 S-B（L 尺度弦）：顶点 v* 与两侧边界上第一个距 v* 恰为 L = ACID_L_MIN_NM 的真实点所成两弦的夹角；每侧误差为 asin((2δ_w + h)/L)；删除曲率特征机制。取代 spe" sourceRef="session:20261220-ralph-s2-correctness:KDC-e661e29d507fd973" supersedes="S-20261219-9d375264f9b72dd3,S-20261219-0108db19a9710d95">
+
+### acid_trap 的真值采用 S-B（L 尺度弦）：顶点 v* 与两侧边界上第一个距 v* 恰为 L = ACID_L_MIN_NM 的真实点所成两弦的夹角；每侧误差为 asin((2δ_w + h)/L)；删除曲率特征机制。取代 spe
+
+acid_trap 的真值采用 S-B（L 尺度弦）：顶点 v* 与两侧边界上第一个距 v* 恰为 L = ACID_L_MIN_NM 的真实点所成两弦的夹角；每侧误差为 asin((2δ_w + h)/L)；删除曲率特征机制。取代 spec architecture-constraints-045 与 -030；ArcStroke 圆环只保留用于 δ_w 偏差图元的相交筛选
 
 </spec-entry>
