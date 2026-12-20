@@ -19,6 +19,11 @@
 //!   用 compose_layer 合成这些图元，Q = 2·dist(c, ∂合成结果) − D_hole，真实值与之相差至多
 //!   2·(s + D_EMP_NM)（s 为各图元 TASK-013 多边形的偏差上界），bound_kind = empirical；单个焊盘为
 //!   "polygon_e6"，否则 "boolean_e6"。合成结果不含孔心（被 Clear 挖去）时按没有焊盘处理。
+//! - 带孔焊盘：没有焊盘覆盖孔心、或合成结果不含孔心时，按 copperlens_geom::spacing::hole_ownership
+//!   （与 audit hole_to_copper 共用；孔中心线为退化段，r_lo = r_hi = D/2）判带孔焊盘：包围盒含孔心的
+//!   焊盘与其后相交的 Clear 合成，孔心所在孔轮廓整个在钻孔内（PadHole）时把它视为填实后求环宽
+//!   （empirical，放宽与 method 规则同上）；铜环与孔之间有间隙（Foreign）时仍按没有焊盘处理
+//!   （measure_hole_without_pad）。
 //!
 //! per_layer 为每个铜层上全部镀铜孔的最小值与已测孔数；plated / unknown_plating 为全部铜层的最小值；
 //! 没有候选时为 `{"not_applicable": "no_measured_holes"}`。每层没有焊盘包含孔心的镀铜孔汇总为一条
@@ -33,7 +38,9 @@ use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions};
 use copperlens_geom::distance::{point_point_dist2, point_seg_dist, DistBound};
 use copperlens_geom::expand::{Exposure, Item, Shape};
 use copperlens_geom::index::ItemIndex;
-use copperlens_geom::spacing::{scale, scaled, shift, Deviations, Poly, P};
+use copperlens_geom::spacing::{
+    enclosing_hole, hole_ownership, scale, scaled, shift, Core, Deviations, HoleOwnership, Poly, P,
+};
 use copperlens_model::board::{BoardModel, LayerContent};
 use copperlens_model::diag::{CommonCode, DiagId, Diagnostic, MeasureCode, ResolveArg};
 use copperlens_model::drill::{DrillDoc, Plating};
@@ -463,14 +470,16 @@ impl<'a> Pads<'a> {
         let h = scaled(hole.at)?;
         let d_h = i128::from(scale(hole.diameter)?);
         let mut found = Vec::new();
+        let mut around = Vec::new();
         for k in self.pad_index.intersecting(BBox::from_point(hole.at)) {
             let i = self.pads[k as usize];
+            around.push(i);
             if covers(&self.items[i].shape, P::default(), h)? {
                 found.push(i);
             }
         }
         let Some(&first) = found.first() else {
-            return Some(None);
+            return self.pad_hole(h, d_h, &around);
         };
         let pads_box = found
             .iter()
@@ -488,7 +497,10 @@ impl<'a> Pads<'a> {
                 return proven(q, d_h, found).map(Some);
             }
         }
-        self.composed(h, d_h, found, &clears)
+        match self.composed(h, d_h, found, &clears)? {
+            Some(m) => Some(Some(m)),
+            None => self.pad_hole(h, d_h, &around),
+        }
     }
 
     /// 焊盘与其后的 Clear 图元按文件顺序合成后求环宽（empirical）。
@@ -537,6 +549,96 @@ impl<'a> Pads<'a> {
                 "boolean_e6"
             },
             pads,
+        }))
+    }
+
+    /// 没有焊盘覆盖孔心、或合成结果不含孔心时的带孔焊盘判定：包围盒含孔心的焊盘与其后相交的 Clear 合成，
+    /// 按 copperlens_geom::spacing::hole_ownership（孔中心线为退化段 (h, h)，r_lo = r_hi = D/2，slack 为合成图元的
+    /// 偏差 + D_EMP_NM）判 owner：PadHole 时把包住孔心的孔轮廓视为填实，Q = 2·dist(h, ∂其余轮廓) − D_hole（empirical，
+    /// 放宽同 composed）；Contains / Foreign 或合成被阻断时为 Some(None)（按没有焊盘处理）；溢出为 None。
+    fn pad_hole(&self, h: P, d_h: i128, around: &[usize]) -> Option<Option<Measured>> {
+        let Some(&first) = around.first() else {
+            return Some(None);
+        };
+        let pads_box = around
+            .iter()
+            .map(|&i| self.items[i].bbox())
+            .reduce(BBox::union)?;
+        let clears: Vec<usize> = self
+            .clear_index
+            .intersecting(pads_box)
+            .into_iter()
+            .map(|k| self.clears[k as usize])
+            .filter(|&i| i > first)
+            .collect();
+        let subset: BTreeSet<usize> = around.iter().chain(&clears).copied().collect();
+        let items: Vec<Item> = subset.iter().map(|&i| self.items[i].clone()).collect();
+        let composed = compose_layer(
+            &items,
+            &ComposeOptions {
+                layer_path: self.path.to_owned(),
+                region_fill: None,
+            },
+        );
+        // 合成被阻断时维持“没有焊盘”（HEAD 在这些孔上本就不出数），不升级为溢出
+        let Some(shapes) = composed.shapes.known() else {
+            return Some(None);
+        };
+        let mut deviations = Deviations::new(scale(D_EMP_NM)?);
+        let mut s = 0i64;
+        for item in &items {
+            s = s.max(deviations.of(&item.shape)?);
+        }
+        let widen = 2 * (i128::from(s) + i128::from(scale(D_EMP_NM)?));
+        let centerline = [(h, h)];
+        let mut owner = None;
+        for (si, shape) in shapes.iter().enumerate() {
+            let contours = std::iter::once(shape.outer.clone())
+                .chain(shape.holes.iter().cloned())
+                .collect();
+            let core = Core::Poly(Poly::new(contours, false));
+            let own = hole_ownership(shape, &core, h, Some(&centerline), d_h, d_h, widen).ok()?;
+            if matches!(own, HoleOwnership::PadHole { .. }) {
+                owner = Some(si);
+                break;
+            }
+        }
+        // r_lo = r_hi，Possible 不会出现
+        let Some(si) = owner else {
+            return Some(None);
+        };
+        let k = enclosing_hole(&shapes[si], h).ok()??;
+        let contours = shapes
+            .iter()
+            .enumerate()
+            .flat_map(|(j, shape)| {
+                let holes = shape
+                    .holes
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(m, _)| (j, m) != (si, k))
+                    .map(|(_, hole)| hole.clone());
+                std::iter::once(shape.outer.clone()).chain(holes)
+            })
+            .collect();
+        let poly = Poly::new(contours, false);
+        if !poly.contains(h)? {
+            return Some(None);
+        }
+        let x = poly.boundary_distance(h)?;
+        let (f, c) = (i128::try_from(x.floor).ok()?, i128::try_from(x.ceil).ok()?);
+        Some(Some(Measured {
+            floor2: f - d_h,
+            exact: x.is_exact(),
+            lower2: f - d_h - widen,
+            upper2: c - d_h + widen,
+            kind: BoundKind::Empirical,
+            method: if around.len() == 1 && clears.is_empty() {
+                "polygon_e6"
+            } else {
+                "boolean_e6"
+            },
+            pads: around.to_vec(),
         }))
     }
 }
