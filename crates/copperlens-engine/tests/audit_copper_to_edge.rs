@@ -474,7 +474,10 @@ fn copper_outside_outline_box_is_uncertain() {
 fn outside_and_inside_islands_are_counted_separately() {
     let out = audit(
         &[
-            ("l1.gbr", two_pads((5_000_000, 5_000_000), (15_000_000, 5_000_000))),
+            (
+                "l1.gbr",
+                two_pads((5_000_000, 5_000_000), (15_000_000, 5_000_000)),
+            ),
             ("edge.gbr", profile_layer(SQUARE)),
         ],
         Some(EdgeType::Routed),

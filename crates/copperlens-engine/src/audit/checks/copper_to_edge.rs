@@ -16,6 +16,11 @@
 //! - 搜索半径 R = scale(阈值上端) + slack + max(dev) + 1（缩放单位）：包围盒相距 > R 或核心距离 > R 的
 //!   （岛, 中心线基元）对，真实距离 > 阈值上端；每对的核心距离上限用该对自身的偏差
 //!   （[`pair_limit`]：scale(阈值上端) + slack + 本基元 dev + 1）；没有候选的岛按 judge_beyond 计数。
+//! - 板框外铜（ISS-20261219-012 方案 B）：铜岛不接触中心线（没有候选，或区间下界 > 0），且外轮廓有顶点在
+//!   全部中心线核心的包围盒（外扩 dev_max + slack）之外时，必在全部闭合板框环之外：距离判定为 fail 的
+//!   保持 fail，否则判 uncertain、原因 copper_outside_outline（半径外的计入 counts、记 scope reasons，
+//!   半径内的列 finding，见 [`push_outside`]）。不串链、不判闭合，包围盒内的板外铜（异形板凹口、
+//!   cutout）仍只按距离判，是已知限制（ISS-20261219-007）。
 //! - board scope：没有铜层 → not_applicable(no_copper_layer)；没有 Profile 层 →
 //!   not_applicable(no_profile_layer)；多于一个 → blocked(audit_profile_layer_ambiguous)；Profile 几何
 //!   被阻断 → blocked(audit_layer_geometry_blocked)；没有中心线 → not_applicable(no_profile_centerline)。
@@ -28,8 +33,8 @@ use copperlens_geom::expand::{Item, Shape};
 use copperlens_geom::index::{inflate, ItemIndex};
 use copperlens_geom::polygon::ScaledShape;
 use copperlens_geom::spacing::{
-    build_prims, closest_pair, core_distance, gap_point_from, ovf, scale, search_limit,
-    shape_polys, Core, Overflow, Prim,
+    boxes_meet, build_prims, closest_pair, core_distance, gap_point_from, ovf, point_box, scale,
+    search_limit, shape_polys, Core, Overflow, Prim,
 };
 use copperlens_model::board::{BoardLayer, LayerContent};
 use copperlens_model::diag::{
@@ -45,8 +50,12 @@ use copperlens_spec::request::AuditCheck;
 use super::CheckCtx;
 use crate::audit::budget::AuditBudget;
 use crate::audit::context::layer_position;
-use crate::audit::findings::{FindingSink, Scope, ScopeReport, ScopeResult};
-use crate::audit::judge::{ThresholdSet, THRESHOLD_NOT_PROVIDED};
+use crate::audit::findings::{
+    FindingDraft, FindingSink, MeasuredOut, Scope, ScopeReport, ScopeResult, ThresholdOut,
+};
+use crate::audit::judge::{
+    judge, CheckVerdict, MeasuredInterval, ThresholdSet, THRESHOLD_NOT_PROVIDED,
+};
 use crate::audit::prepare::{board_output, LayerGeometry, PreparedLayer};
 use crate::audit::threshold_spacing::{
     evidence_at, overflow_diag, pair_budget_diag, push_entity, radius_nm, shape_slack, EntityMeta,
@@ -60,6 +69,10 @@ const CHECK: AuditCheck = AuditCheck::CopperToEdge;
 
 /// Profile 层含中心线以外的 Dark 图元时各铜 scope 的 coverage_loss。
 const PROFILE_NON_DRAW_ITEMS: &str = "profile_non_draw_items";
+
+/// 不接触板框中心线、且外轮廓有顶点在中心线核心包围盒（外扩 dev_max + slack）之外的铜岛：必在全部闭合
+/// 板框环之外（ISS-20261219-012 方案 B）。
+const COPPER_OUTSIDE_OUTLINE: &str = "copper_outside_outline";
 
 /// copper_to_edge 检查：返回各 scope 的结果，阻断与覆盖缺失的诊断推入 ctx.diags。
 pub fn run(ctx: &mut CheckCtx<'_, '_>) -> Vec<ScopeReport> {
@@ -105,6 +118,8 @@ struct Centerline<'a> {
     index: ItemIndex,
     /// 基元偏差的最大值（缩放单位）。
     dev_max: i64,
+    /// 全部基元核心线段端点的包围盒（缩放单位；真实中心线在其外扩 dev_max 以内）。
+    core_box: BBox,
     /// 有其他 Dark 图元（不参与距离）。
     non_draw: bool,
 }
@@ -159,15 +174,21 @@ impl<'a> Centerline<'a> {
             }
         }
         let prims = build_prims(&draws, None)?;
-        if prims.is_empty() {
+        let Some(core_box) = prims
+            .iter()
+            .flat_map(|p| p.core.segments().iter().flat_map(|&(a, b)| [a, b]))
+            .map(point_box)
+            .reduce(BBox::union)
+        else {
             return Ok(None);
-        }
+        };
         let boxes: Vec<BBox> = prims.iter().map(|p| p.bbox).collect();
         Ok(Some(Centerline {
             path,
             items: draws,
             index: ItemIndex::new(&boxes),
             dev_max: prims.iter().map(|p| p.dev).max().unwrap_or(0),
+            core_box,
             prims,
             non_draw,
         }))
@@ -249,6 +270,14 @@ fn evaluate(
         .and_then(|r| r.checked_add(slack))
         .and_then(|r| r.checked_add(edge.dev_max))
         .and_then(|r| r.checked_add(1)))?;
+    // 真实铜在形状外 slack 以内、真实中心线在核心外 dev_max 以内：外轮廓有顶点在 outline 之外的岛，
+    // 其真实铜有点在全部闭合板框环的包围盒之外
+    let outline = inflate(edge.core_box, ovf(edge.dev_max.checked_add(slack))?);
+    let outside: Vec<bool> = copper
+        .shapes
+        .iter()
+        .map(|s| s.outer.iter().any(|&v| !boxes_meet(point_box(v), outline)))
+        .collect();
 
     let mut trackers: BTreeMap<usize, MinTracker> = BTreeMap::new();
     let mut evals = 0u64;
@@ -288,13 +317,20 @@ fn evaluate(
     if edge.non_draw {
         sink.coverage_loss(PROFILE_NON_DRAW_ITEMS);
     }
+    // 没有候选的岛：板外的先取 judge_beyond 的原因再判 uncertain，其余照常按 judge_beyond 计数
     let beyond = cores.len().saturating_sub(trackers.len());
-    sink.count_beyond(
-        u64::try_from(beyond).unwrap_or(u64::MAX),
+    let outside_beyond = (0..cores.len())
+        .filter(|j| outside[*j] && !trackers.contains_key(j))
+        .count();
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    sink.count_beyond(count(beyond - outside_beyond), set, edge.non_draw);
+    sink.count_beyond_uncertain(
+        count(outside_beyond),
         set,
         edge.non_draw,
+        COPPER_OUTSIDE_OUTLINE,
     );
-    for tracker in trackers.into_values() {
+    for (j, tracker) in trackers {
         let meta = EntityMeta {
             layers: vec![copper.path.to_owned(), edge.path.to_owned()],
             basis: BTreeMap::from([
@@ -302,11 +338,57 @@ fn evaluate(
                 ("edge_type", edge_type.to_owned()),
             ]),
         };
-        push_entity(&mut sink, set, tracker, edge.non_draw, meta, |c| {
-            locate(copper, edge, &cores, radius, c)
-        })?;
+        let at = |c: &Candidate| locate(copper, edge, &cores, radius, c);
+        // 下界 0 的岛可能接触中心线，照常按距离判
+        if outside[j] && ovf(tracker.lower2())? > 0 {
+            push_outside(&mut sink, set, tracker, edge.non_draw, meta, at)?;
+        } else {
+            push_entity(&mut sink, set, tracker, edge.non_draw, meta, at)?;
+        }
     }
     Ok(Some(sink))
+}
+
+/// 板外铜岛（不接触中心线、外轮廓有顶点在中心线包围盒外）的实体：距离判定为 fail 时与 push_entity 相同
+/// （更严，不降级）；否则判 uncertain，reasons 加 copper_outside_outline，并列出 finding（measured 仍为到
+/// 中心线的距离区间）。
+fn push_outside(
+    sink: &mut FindingSink,
+    set: &ThresholdSet,
+    tracker: MinTracker,
+    coverage_loss: bool,
+    meta: EntityMeta,
+    locate: impl FnOnce(&Candidate) -> Result<(Point, Vec<Span>), Overflow>,
+) -> Result<(), Overflow> {
+    let lower2 = ovf(tracker.lower2())?;
+    let upper2 = ovf(tracker.upper2())?;
+    let interval = ovf(MeasuredInterval::from_scaled2(lower2, upper2))?;
+    let mut judgement = judge(&interval, set, coverage_loss);
+    if judgement.verdict == CheckVerdict::Fail {
+        return push_entity(sink, set, tracker, coverage_loss, meta, locate);
+    }
+    judgement.verdict = CheckVerdict::Uncertain;
+    judgement.decided_on = None;
+    judgement.reasons.push(COPPER_OUTSIDE_OUTLINE);
+    judgement.reasons.sort_unstable();
+    judgement.reasons.dedup();
+    let best = ovf(tracker.best().cloned())?;
+    let (location, evidence) = locate(&best)?;
+    // copper_to_edge 的 upper2 总有界（核心距离 ceil + widen）
+    let measured = MeasuredOut::from_length(&ovf(tracker.finish(location, evidence.clone()))?);
+    let rank_key = ovf(i128::from(measured.lower).checked_mul(2))?;
+    sink.push(FindingDraft {
+        layers: meta.layers,
+        location,
+        measured,
+        threshold: ThresholdOut::from_set(set),
+        judgement,
+        rank_key,
+        tie_key: best.key,
+        basis: meta.basis,
+        evidence,
+    });
+    Ok(())
 }
 
 /// （铜岛, 中心线基元）对的核心距离上限（缩放单位）= scale(radius_nm) + slack + dev + 1：铜侧单侧偏差
@@ -557,6 +639,35 @@ mod tests {
         let (data, diags) = run_on(&loaded, 2);
         assert_eq!(data["checks"][0]["verdict"], "fail", "{data}");
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn centerline_core_box_spans_core_vertices() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = load(dir.path(), "0.1");
+        let layer = loaded
+            .board
+            .layers
+            .iter()
+            .find(|l| l.path.ends_with("edge.gbr"))
+            .unwrap();
+        let expanded = expand_one(layer, &mut WorkMeter::new(u64::MAX)).unwrap();
+        let items = expanded.items.known().unwrap();
+        let edge = Centerline::new("edge.gbr", items).unwrap().unwrap();
+        // 板框 x, y ∈ [-5, 0.4] mm（缩放单位，SCALE_S = 1）
+        assert_eq!(
+            edge.core_box,
+            BBox {
+                min: Point {
+                    x: Nm(-5_000_000),
+                    y: Nm(-5_000_000)
+                },
+                max: Point {
+                    x: Nm(400_000),
+                    y: Nm(400_000)
+                },
+            }
+        );
     }
 
     #[test]

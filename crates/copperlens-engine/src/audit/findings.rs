@@ -327,6 +327,29 @@ impl FindingSink {
         }
     }
 
+    /// 半径外、未逐个评估、且另有原因必须判 uncertain 的 n 个实体（如 copper_to_edge 的板外铜岛）：先按
+    /// [`judge_beyond`] 取候选集合规则的原因，再加 reason，全部计入 uncertain、原因记入 scope reasons；
+    /// 不产生 finding，不计入 suppressed。n = 0 时不做任何事。
+    pub fn count_beyond_uncertain(
+        &mut self,
+        n: u64,
+        set: &ThresholdSet,
+        coverage_loss: bool,
+        reason: &'static str,
+    ) {
+        if n == 0 {
+            return;
+        }
+        let j = judge_beyond(set, coverage_loss);
+        self.uncertain = self.uncertain.saturating_add(n);
+        self.notes.extend(
+            j.reasons
+                .into_iter()
+                .chain([reason])
+                .map(|r| (Note::Beyond, r)),
+        );
+    }
+
     /// 排序并只留最差的 FINDINGS_PER_SCOPE_MAX 条。
     fn truncate(&mut self) {
         self.kept
@@ -931,6 +954,64 @@ mod tests {
         assert_eq!(entry.listed, Some(0));
         assert_eq!(entry.suppressed, Some(0));
         assert!(entry.worst.is_none());
+    }
+
+    #[test]
+    fn count_beyond_uncertain_adds_reason() {
+        let set = |thresholds: [Option<&str>; 2]| ThresholdSet {
+            candidates: thresholds
+                .into_iter()
+                .map(|t| ThresholdCandidate {
+                    threshold: t.map(|t| parse_threshold(t).unwrap()),
+                    comparator: Comparator::MinInclusive,
+                    severity: RuleSeverity::Error,
+                    rule: None,
+                    source: None,
+                })
+                .collect(),
+            ambiguity: vec!["edge_type_undeclared"],
+        };
+        let full = set([Some("0.2mm"), Some("0.4mm")]);
+        let outside = "copper_outside_outline";
+
+        // n = 0：不做任何事
+        let mut sink = FindingSink::new(AuditCheck::CopperSpacing, layer());
+        sink.count_beyond_uncertain(0, &full, false, outside);
+        assert_eq!((sink.pass, sink.fail, sink.uncertain), (0, 0, 0));
+        assert!(sink.notes.is_empty());
+
+        // judge_beyond 为 pass 时也提升为 uncertain，只多 reason
+        sink.count_beyond_uncertain(2, &full, false, outside);
+        let data = assemble_one(sink);
+        let entry = &data.checks[0];
+        assert_eq!(entry.verdict, CheckVerdict::Uncertain);
+        assert_eq!(
+            entry.counts,
+            Some(Counts {
+                pass: 0,
+                fail: 0,
+                uncertain: 2
+            })
+        );
+        assert_eq!(entry.reasons, [outside]);
+        assert!(data.findings.is_empty());
+        assert_eq!(entry.suppressed, Some(0));
+
+        // coverage_loss：保留 judge_beyond 的原因
+        let mut sink = FindingSink::new(AuditCheck::CopperSpacing, layer());
+        sink.count_beyond_uncertain(2, &full, true, outside);
+        assert_eq!(
+            assemble_one(sink).checks[0].reasons,
+            [outside, "coverage_loss"]
+        );
+
+        // 部分候选缺阈值：集合规则的原因同样保留
+        let mut sink = FindingSink::new(AuditCheck::CopperSpacing, layer());
+        sink.count_beyond_uncertain(1, &set([Some("0.2mm"), None]), false, outside);
+        assert_eq!(
+            assemble_one(sink).checks[0].reasons,
+            [outside, "edge_type_undeclared", "threshold_not_provided"]
+        );
     }
 
     #[test]
