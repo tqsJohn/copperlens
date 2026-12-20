@@ -432,3 +432,124 @@ fn per_pair_limit_drops_overreaching_line_candidate() {
         "{out}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 板框外铜（ISS-20261219-012 方案 B）：包围盒外且不接触中心线的铜岛判 uncertain(copper_outside_outline)；
+// 包围盒内的板外铜仍按距离判（ISS-20261219-007）
+
+/// 10 mm × 10 mm 去掉右上 5 mm × 5 mm 的 L 形板框。
+const L_SHAPE: &str = "X0Y0D02*\nX10000000Y0D01*\nX10000000Y5000000D01*\nX5000000Y5000000D01*\n\
+    X5000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\n";
+
+/// 顶层铜：D11 C0.5 在 a、b（nm）各 flash 一次。
+fn two_pads(a: (i64, i64), b: (i64, i64)) -> String {
+    format!(
+        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n\
+         %ADD11C,0.5*%\nD11*\nX{}Y{}D03*\nX{}Y{}D03*\nM02*\n",
+        a.0, a.1, b.0, b.1
+    )
+}
+
+#[test]
+fn copper_outside_outline_box_is_uncertain() {
+    // 焊盘在板框右边外 5 mm：在中心线包围盒外，不能判 pass
+    for edge_type in [Some(EdgeType::Routed), None] {
+        let out = audit(
+            &[
+                ("l1.gbr", copper(15_000_000, 5_000_000)),
+                ("edge.gbr", profile_layer(SQUARE)),
+            ],
+            edge_type,
+        );
+        let e = entry(&out);
+        assert_eq!(e["verdict"], "uncertain", "{out}");
+        assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+        assert_eq!(e["reasons"], json!(["copper_outside_outline"]), "{out}");
+        assert_eq!(e["coverage_loss"], json!([]), "{out}");
+        assert!(findings(&out).is_empty(), "{out}");
+    }
+}
+
+#[test]
+fn outside_and_inside_islands_are_counted_separately() {
+    let out = audit(
+        &[
+            (
+                "l1.gbr",
+                two_pads((5_000_000, 5_000_000), (15_000_000, 5_000_000)),
+            ),
+            ("edge.gbr", profile_layer(SQUARE)),
+        ],
+        Some(EdgeType::Routed),
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 1}));
+    assert_eq!(e["reasons"], json!(["copper_outside_outline"]), "{out}");
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
+fn outside_island_within_radius_lists_outside_reason() {
+    // 焊盘边在左边中心线外 0.3 mm
+    let layers = [
+        ("l1.gbr", copper(-550_000, 5_000_000)),
+        ("edge.gbr", profile_layer(SQUARE)),
+    ];
+    // 未声明：在 vcut 0.4 mm 的半径内，列出 finding
+    let out = audit(&layers, None);
+    let e = entry(&out);
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+    let f = only_finding(&out);
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    assert_eq!(
+        f["reasons"],
+        json!(["copper_outside_outline", "edge_type_undeclared"]),
+        "{f}"
+    );
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(lower <= 300_000 && 300_000 <= upper, "{f}");
+
+    // routed：在 0.2 mm 半径外，只计数并记 scope reason
+    let out = audit(&layers, Some(EdgeType::Routed));
+    let e = entry(&out);
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+    assert_eq!(e["reasons"], json!(["copper_outside_outline"]), "{out}");
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
+fn outside_island_closer_than_threshold_stays_fail() {
+    // 焊盘边在左边中心线外 0.1 mm：距离判定 fail，不因板外降级
+    let out = audit(
+        &[
+            ("l1.gbr", copper(-350_000, 5_000_000)),
+            ("edge.gbr", profile_layer(SQUARE)),
+        ],
+        Some(EdgeType::Routed),
+    );
+    assert_eq!(entry(&out)["verdict"], "fail", "{out}");
+    let f = only_finding(&out);
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert!(
+        !texts(&f["reasons"]).contains(&"copper_outside_outline"),
+        "{f}"
+    );
+    let (lower, upper) = bounds(&f["measured"]);
+    assert!(lower <= 100_000 && 100_000 <= upper, "{f}");
+}
+
+#[test]
+fn notch_copper_inside_outline_box_is_judged_by_distance() {
+    // L 形板凹口内的焊盘在板外、但在中心线包围盒内：只按距离判（已知限制，见 ISS-20261219-007）
+    let out = audit(
+        &[
+            ("l1.gbr", copper(8_000_000, 8_000_000)),
+            ("edge.gbr", profile_layer(L_SHAPE)),
+        ],
+        Some(EdgeType::Routed),
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+}
