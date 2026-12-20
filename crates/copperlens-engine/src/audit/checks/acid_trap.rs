@@ -11,9 +11,15 @@
 //! - 分类与分组：布尔输出不带顶点来源，圆弧离散与布尔取整会产生几 nm 的短边，逐边取方向会误报。分类改由
 //!   整数走窗：从顶点 v 沿轮廓两侧逐顶点前进到第一个 |p_k − v| ≥ L 的顶点，取弦 u = p_k − v（前向）、
 //!   w（后向）；凹（空气侧 < 180°）⇔ cross(w, u) > 0；
-//! - 实体为凹顶点组：同一轮廓上下标相邻且与组首距离 < L 的凹顶点为一组，代表取 angle(u, w) 区间下界 lo
-//!   最小者（平局取下标小）；没有凹顶点的轮廓按 judge_beyond 计 1 个实体；
-//! - 测量（`sb_side`，只对组代表）：前提与推导如下，δ_w 为多边形相对真实边界的位移上界（取值见下面的
+//! - 候选与分组（ISS-20261219-050 / ISS-20261220-001）：每个顶点都按下面的 S-B 测量求区间并判定。S-B 弦
+//!   估凹（cross(r_b, r_f) > 0）时区间为 [lo − e, hi + e]（截到 [0°, 180°]）；估凸时真实空气侧角
+//!   ≥ 360° − hi − e，hi + e > 180° 或 lo ≤ e（两弦方向相差不超过误差，真实可能是窄缝）时取
+//!   [max(0, lo − e), 180°]（估凸候选），否则可证凸（≥ 180°，满足任何 ≤ 180deg 的下限阈值），按
+//!   [180°, 180°] 判定且不是候选。标记顶点 = 分类弦凹或（候选且判定非 pass）；
+//!   同一轮廓上下标相邻且与组首距离 < L 的标记顶点为一组，组判定取成员最差（fail > uncertain > pass），
+//!   代表为最差判定的成员中放宽后 (lower, 下标) 最小者，finding 用代表的区间（judge(代表区间) = 组判定）；
+//!   没有标记顶点的轮廓（全部顶点判 pass 或可证凸）按 judge_beyond 计 1 个实体；
+//! - 测量（`sb_side`，每个顶点）：前提与推导如下，δ_w 为多边形相对真实边界的位移上界（取值见下面的
 //!   δ_w 段），环带 A = {x : L − 2δ_w ≤ |x − v| ≤ L + 2δ_w}。
 //!   (G0) 多边形与真实边界双向 Hausdorff ≤ δ_w 且保序；
 //!   (G1) 每侧补走到第一个 |p_t − v| ≥ L + 2δ_w 的顶点（新增步数先计数）；绕回 v 时该侧不可定；
@@ -56,7 +62,7 @@
 //!   `acid_trap_contours_excluded`（该层不能 pass）并出 audit_acid_trap_excluded（info）。
 //!
 //! 检查不另行合成（所用几何已在 prepare 中准入、合成并结算）；工作量为走窗步数（先计数后前进），
-//! 每层以 SPACING_PAIR_EVAL_MAX 封顶（代表顶点补走到 L + 2δ_w 时只对超出分类走窗的步数计数，δ_w 第二轮
+//! 每层以 SPACING_PAIR_EVAL_MAX 封顶（每个顶点补走到 L + 2δ_w 时只对超出分类走窗的步数计数，δ_w 第二轮
 //! 只对超出第一轮的步数计数），超限该层 blocked（measure_work_budget_exceeded），不输出部分列表。没有
 //! 铜层时 board scope 为 not_applicable(no_copper_layer)。
 
@@ -367,15 +373,15 @@ impl Walker {
     }
 }
 
-/// 凹顶点组：从第一个非凹顶点开始按下标循环，相邻的凹顶点且与组首距离 < L 的归为一组。
-fn groups(pts: &[ScaledPoint], verts: &[Vertex], l2: u128) -> Result<Vec<Vec<usize>>, Overflow> {
-    let n = verts.len();
-    let start = verts.iter().position(|v| !v.concave).unwrap_or(0);
+/// 候选顶点组：从第一个未标记顶点开始按下标循环，相邻的标记顶点（flagged）且与组首距离 < L 的归为一组。
+fn groups(pts: &[ScaledPoint], flagged: &[bool], l2: u128) -> Result<Vec<Vec<usize>>, Overflow> {
+    let n = flagged.len();
+    let start = flagged.iter().position(|&f| !f).unwrap_or(0);
     let mut out = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     for t in 0..n {
         let j = (start + t) % n;
-        if !verts[j].concave {
+        if !flagged[j] {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
@@ -788,7 +794,7 @@ fn side_box(pts: &[ScaledPoint], i: usize, forward: bool, t: usize) -> Result<BB
     Ok(b)
 }
 
-/// 代表顶点两侧的 S-B 窗口与共用的 δ_w（None = 不可定：dev 不可得或第二轮仍增长）。
+/// 顶点两侧的 S-B 窗口与共用的 δ_w（None = 不可定：dev 不可得或第二轮仍增长）。
 #[derive(Debug, PartialEq, Eq)]
 struct Sides {
     fwd: Option<SbSide>,
@@ -918,20 +924,31 @@ fn evaluate(
                 excluded += 1;
                 continue;
             };
-            let groups = groups(pts, &verts, walker.l2)?;
+            let mut measured = Vec::with_capacity(verts.len());
+            for (j, vert) in verts.iter().enumerate() {
+                measured.push(measure(set, &mut walker, &devs, pts, j, vert)?);
+            }
+            let flagged: Vec<bool> = verts
+                .iter()
+                .zip(&measured)
+                .map(|(v, m)| {
+                    v.concave || (m.candidate && m.judgement.verdict != CheckVerdict::Pass)
+                })
+                .collect();
+            let groups = groups(pts, &flagged, walker.l2)?;
             if groups.is_empty() {
+                // 前提（judge_beyond）：全部顶点的 S-B 区间判 pass 或可证凸（空气侧角 ≥ 180°）
                 sink.count_beyond(1, set, false);
                 continue;
             }
+            let at = Site {
+                path,
+                items,
+                pts,
+                key: [s as u64, c as u64],
+            };
             for group in groups {
-                let at = Site {
-                    path,
-                    items,
-                    devs: &devs,
-                    pts,
-                    key: [s as u64, c as u64],
-                };
-                judge_group(&mut sink, set, &at, &mut walker, &verts, &group)?;
+                judge_group(&mut sink, set, &at, &measured, &group)?;
             }
         }
     }
@@ -941,58 +958,75 @@ fn evaluate(
     Ok((sink, excluded))
 }
 
-/// 一组凹顶点所在的轮廓。
+/// 一组候选顶点所在的轮廓。
 struct Site<'a> {
     path: &'a str,
     items: &'a [Item],
-    /// 本层图元的偏差特征（δ_w）。
-    devs: &'a DevFeatures,
     pts: &'a [ScaledPoint],
     /// (形状下标, 轮廓下标：0 为外轮廓，孔从 1 起)。
     key: [u64; 2],
 }
 
-/// 一个凹顶点组：按分类弦取 lo 最小者（平局取下标小）为代表，代表两侧补走 S-B 窗口（δ_w 按窗口附近
-/// 图元偏差取值，见 [`sb_sides`]）求区间判定，pass 只计数，否则推入 finding。
-fn judge_group(
-    sink: &mut FindingSink,
-    set: &ThresholdSet,
-    at: &Site<'_>,
-    walker: &mut Walker,
-    verts: &[Vertex],
-    group: &[usize],
-) -> Result<(), Stop> {
-    let mut best: Option<(i64, usize, i64)> = None;
-    for &j in group {
-        let (lo, hi) = ovf(angle_bracket_udeg(verts[j].u, verts[j].w))?;
-        if best.is_none_or(|(blo, bj, _)| (lo, j) < (blo, bj)) {
-            best = Some((lo, j, hi));
-        }
+/// 一个顶点的 S-B 判定（模块文档的“候选与分组”段）。
+#[derive(Debug)]
+struct Measured {
+    /// 放宽后的空气侧角区间 [lower, upper]（µdeg）。
+    lower: i64,
+    upper: i64,
+    /// measured.value（测量弦夹角区间的中点；可证凸时 180°）。
+    value: i64,
+    /// 任一侧不可定（区间 [0°, 180°]，window_unresolved）。
+    unresolved: bool,
+    /// 可能低于 180°（S-B 估凹、估凸但区间触及 180°，或不可定）；可证凸的顶点为 false。
+    candidate: bool,
+    judgement: Judgement,
+}
+
+/// 测量弦夹角 [lo, hi] 按两侧误差和 err 放宽后的空气侧角区间（µdeg）。S-B 估凹（concave，即
+/// cross(r_b, r_f) > 0）时为 [lo − err, hi + err] 截到 [0°, 180°]。估凸时只有真实弦越过共线才可能变凹：
+/// 越过 180°（hi + err > 180°，真实空气侧角 ≥ 360° − hi − err ≥ lo − err）或越过 0°（lo ≤ err，两弦方向
+/// 相差不超过误差，真实可能是空气侧角 ≤ err − lo 的窄缝）时取 [max(0, lo − err), 180°]；否则 None（空气
+/// 侧角 ≥ 180°，满足任何 ≤ 180deg 的下限阈值）。
+fn widen(concave: bool, lo: i64, hi: i64, err: i64) -> Result<Option<(i64, i64)>, Overflow> {
+    let lower = ovf(lo.checked_sub(err))?.max(0);
+    let upper = ovf(hi.checked_add(err))?;
+    if concave {
+        return Ok(Some((lower, upper.min(ANGLE_MAX_UDEG))));
     }
-    let Some((lo, j, hi)) = best else {
-        return Ok(());
-    };
-    let Sides { fwd, bwd, dw } = sb_sides(walker, at.devs, at.pts, j, &verts[j])?;
+    Ok((upper > ANGLE_MAX_UDEG || lo <= err).then_some((lower, ANGLE_MAX_UDEG)))
+}
+
+/// 顶点 pts[j]（两侧分类走窗为 vert）的 S-B 区间与判定：两侧补走 S-B 窗口（δ_w 按窗口附近图元偏差
+/// 取值，见 [`sb_sides`]），区间见 [`widen`]；不可定时 [0°, 180°]，pass / fail 改判 uncertain。可证凸的
+/// 顶点按 [180°, 180°] 判定（候选集合规则仍经 [`judge`]）。
+fn measure(
+    set: &ThresholdSet,
+    walker: &mut Walker,
+    devs: &DevFeatures,
+    pts: &[ScaledPoint],
+    j: usize,
+    vert: &Vertex,
+) -> Result<Measured, Stop> {
+    let Sides { fwd, bwd, dw } = sb_sides(walker, devs, pts, j, vert)?;
     // 测量弦：两侧参考向量 r_f、r_b（分类走窗已达到 L，两侧都有 r；缺失时沿用分类弦，区间按不可定处理）
-    let (lo, hi) = match (&fwd, &bwd) {
-        (Some(f), Some(b)) => {
-            let (r_f, r_b) = (f.r, b.r);
-            ovf(angle_bracket_udeg(r_f, r_b))?
-        }
-        _ => (lo, hi),
+    let (r_f, r_b) = match (&fwd, &bwd) {
+        (Some(f), Some(b)) => (f.r, b.r),
+        _ => (vert.u, vert.w),
     };
+    let (lo, hi) = ovf(angle_bracket_udeg(r_f, r_b))?;
     let err = match (dw, fwd.and_then(|f| f.err), bwd.and_then(|b| b.err)) {
         (Some(_), Some(e_f), Some(e_b)) => Some(ovf(e_f.checked_add(e_b))?),
         _ => None,
     };
-    let (lower, upper, reasons) = match err {
-        Some(err) => (
-            ovf(lo.checked_sub(err))?.max(0),
-            ovf(hi.checked_add(err))?.min(ANGLE_MAX_UDEG),
-            Vec::new(),
-        ),
-        None => (0, ANGLE_MAX_UDEG, vec![WINDOW_UNRESOLVED]),
+    let value = lo + (hi - lo) / 2;
+    let (lower, upper, value, candidate) = match err {
+        None => (0, ANGLE_MAX_UDEG, value, true),
+        Some(err) => match widen(ovf(concave(r_b, r_f))?, lo, hi, err)? {
+            Some((lower, upper)) => (lower, upper, value, true),
+            None => (ANGLE_MAX_UDEG, ANGLE_MAX_UDEG, ANGLE_MAX_UDEG, false),
+        },
     };
+    let unresolved = err.is_none();
     let interval = MeasuredInterval {
         lower: Rational::from_int(lower),
         upper: Some(Rational::from_int(upper)),
@@ -1000,17 +1034,59 @@ fn judge_group(
     };
     let mut judgement = judge(&interval, set, false);
     let decided = matches!(judgement.verdict, CheckVerdict::Pass | CheckVerdict::Fail);
-    if !reasons.is_empty() && decided {
+    if unresolved && decided {
         judgement = Judgement {
             verdict: CheckVerdict::Uncertain,
             decided_on: None,
-            reasons: reasons.clone(),
+            reasons: vec![WINDOW_UNRESOLVED],
         };
     }
-    if judgement.verdict == CheckVerdict::Pass {
+    Ok(Measured {
+        lower,
+        upper,
+        value,
+        unresolved,
+        candidate,
+        judgement,
+    })
+}
+
+/// 判定的严重程度：fail > 其余非 pass > pass。
+fn severity(v: CheckVerdict) -> u8 {
+    match v {
+        CheckVerdict::Pass => 0,
+        CheckVerdict::Fail => 2,
+        _ => 1,
+    }
+}
+
+/// 一个候选顶点组：组判定取成员最差，代表为最差判定的成员中 (lower, j) 最小者（finding 用代表的区间，
+/// judge(代表区间) = 组判定）；组判定 pass 只计数，否则推入 finding。
+fn judge_group(
+    sink: &mut FindingSink,
+    set: &ThresholdSet,
+    at: &Site<'_>,
+    measured: &[Measured],
+    group: &[usize],
+) -> Result<(), Stop> {
+    let key = |j: usize| {
+        let m = &measured[j];
+        (std::cmp::Reverse(severity(m.judgement.verdict)), m.lower, j)
+    };
+    let Some(j) = group.iter().copied().min_by_key(|&j| key(j)) else {
+        return Ok(());
+    };
+    let m = &measured[j];
+    if m.judgement.verdict == CheckVerdict::Pass {
         sink.count_pass(1);
         return Ok(());
     }
+    let reasons = if m.unresolved {
+        vec![WINDOW_UNRESOLVED]
+    } else {
+        Vec::new()
+    };
+    let (lower, upper) = (m.lower, m.upper);
     let v = at.pts[j];
     let location = ovf(unscale(v))?;
     let evidence = evidence_at(at.path, at.items, &[v])?;
@@ -1018,7 +1094,7 @@ fn judge_group(
         layers: vec![at.path.to_owned()],
         location,
         measured: MeasuredOut {
-            value: lo + (hi - lo) / 2,
+            value: m.value,
             lower,
             upper: Some(upper),
             unit: Unit::Udeg,
@@ -1028,7 +1104,7 @@ fn judge_group(
             method: METHOD,
         },
         threshold: ThresholdOut::from_set(set),
-        judgement,
+        judgement: m.judgement.clone(),
         rank_key: 2 * i128::from(lower),
         tie_key: [at.key[0], at.key[1], j as u64, 0, 0, 0],
         basis: BTreeMap::from([("window_nm", ACID_L_MIN_NM.to_string())]),
@@ -1078,6 +1154,7 @@ mod tests {
 
     use super::*;
     use crate::audit::context::selector_context;
+    use crate::audit::judge::{parse_threshold, Comparator, RuleSeverity, ThresholdCandidate};
     use crate::audit::prepare::prepare;
     use crate::audit::profile::parse;
     use crate::load::load_board;
@@ -1753,6 +1830,114 @@ mod tests {
         };
         let (sides, _) = run(vec![undecidable]);
         assert_eq!(sides.dw, None);
+    }
+
+    #[test]
+    fn convex_candidate_interval_reaches_180() {
+        let err = 2 * ACID_DIR_ERR_UDEG;
+        // 估凸、hi + e > 180°：[max(0, lo − e), 180°]
+        assert_eq!(
+            widen(false, 179_000_000, 179_500_000, err).unwrap(),
+            Some((177_209_400, 180_000_000))
+        );
+        // 估凸、hi + e = 180°：真实空气侧角 ≥ 180°，不是候选
+        assert_eq!(widen(false, 178_209_400, 178_209_400, err).unwrap(), None);
+        assert_eq!(widen(false, 170_000_000, 170_000_001, err).unwrap(), None);
+        // 估凸、两弦方向相差 ≤ e（lo ≤ e）：真实可能越过 0° 成为窄缝，[0, 180°]
+        assert_eq!(
+            widen(false, 1_000_000, 1_000_001, err).unwrap(),
+            Some((0, 180_000_000))
+        );
+        assert_eq!(widen(false, 0, 1, err).unwrap(), Some((0, 180_000_000)));
+        assert_eq!(widen(false, err + 1, err + 2, err).unwrap(), None);
+        // 估凹：[lo − e, hi + e] 截到 [0°, 180°]
+        assert_eq!(
+            widen(true, 179_000_000, 179_500_000, err).unwrap(),
+            Some((177_209_400, 180_000_000))
+        );
+        assert_eq!(
+            widen(true, 40_000_000, 40_000_001, err).unwrap(),
+            Some((38_209_400, 41_790_601))
+        );
+        assert_eq!(
+            widen(true, 1_000_000, 1_000_001, err).unwrap(),
+            Some((0, 2_790_601))
+        );
+    }
+
+    /// 阈值文本 threshold 的单候选集合（下限、含端点）。
+    fn set_of(threshold: &str) -> ThresholdSet {
+        ThresholdSet {
+            candidates: vec![ThresholdCandidate {
+                threshold: Some(parse_threshold(threshold).unwrap()),
+                comparator: Comparator::MinInclusive,
+                severity: RuleSeverity::Warning,
+                rule: None,
+                source: None,
+            }],
+            ambiguity: Vec::new(),
+        }
+    }
+
+    /// 区间 [lower, upper] 已判定的顶点。
+    fn decided(set: &ThresholdSet, lower: i64, upper: i64) -> Measured {
+        let interval = MeasuredInterval {
+            lower: Rational::from_int(lower),
+            upper: Some(Rational::from_int(upper)),
+            unit: Unit::Udeg,
+        };
+        Measured {
+            lower,
+            upper,
+            value: lower + (upper - lower) / 2,
+            unresolved: false,
+            candidate: true,
+            judgement: judge(&interval, set, false),
+        }
+    }
+
+    #[test]
+    fn group_worst_member_decides() {
+        let set = set_of("176deg");
+        // j = 0 pass、j = 1 uncertain（lower 最小）、j = 2 fail
+        let measured = vec![
+            decided(&set, 177_000_000, 180_000_000),
+            decided(&set, 170_000_000, 180_000_000),
+            decided(&set, 171_000_000, 175_000_000),
+        ];
+        let verdicts: Vec<CheckVerdict> = measured.iter().map(|m| m.judgement.verdict).collect();
+        assert_eq!(
+            verdicts,
+            [
+                CheckVerdict::Pass,
+                CheckVerdict::Uncertain,
+                CheckVerdict::Fail
+            ]
+        );
+        let raw = pts(&[(0, 0), (2_000, 0), (4_000, 0)]);
+        let at = Site {
+            path: "l1.gbr",
+            items: &[],
+            pts: &raw,
+            key: [0, 0],
+        };
+        let run = |group: &[usize]| {
+            let mut sink = FindingSink::new(CHECK, Scope::Layer("l1.gbr".to_owned()));
+            judge_group(&mut sink, &set, &at, &measured, group).unwrap();
+            format!("{sink:?}")
+        };
+        // 代表 pass（lower 较大）、另一成员 fail → 组 fail，finding 为 fail 成员的区间
+        let text = run(&[0, 2]);
+        assert!(text.contains("pass: 0, fail: 1, uncertain: 0"), "{text}");
+        assert!(text.contains("lower: 171000000"), "{text}");
+        // lower 最小的成员 uncertain、另一成员 fail → 代表取 fail 成员（D-A5）
+        let text = run(&[0, 1, 2]);
+        assert!(text.contains("pass: 0, fail: 1, uncertain: 0"), "{text}");
+        assert!(text.contains("lower: 171000000"), "{text}");
+        // 全部 pass → 只计 1 个 pass 实体
+        let text = run(&[0]);
+        assert!(text.contains("pass: 1, fail: 0, uncertain: 0"), "{text}");
+        assert!(text.contains("kept: []"), "{text}");
     }
 
     #[test]

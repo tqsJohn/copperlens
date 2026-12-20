@@ -43,6 +43,10 @@
 //!   a ≈ 1 µm、转角 ≈ 12° 的守护在 θ = 50 / 54deg 下区间含真值；
 //! - 折线 1/4 圆（049）：N = 200 / 50 段有理参数化折线，θ = 46deg 时 (0, 0) 处 uncertain 且区间含真值；
 //! - 退化圆弧（060）：NOTCH40 上边改为 I0J0 圆弧，θ = 42deg 时凹口区间与 NOTCH40 逐字相同；
+//! - 估凸候选（050）：NEAR180 的 (0, 0) 分类弦估凸而 L 弦仍凹（S-B 真值 ≈ 179.4827°），θ = 180deg 时
+//!   不 pass，(0, 0) 处恰 1 条 uncertain，lower ≤ 真值、upper = 180°；
+//! - 组内成员（001）：GRP001 的 B（S-B 真值 ≈ 173.0269°）与浅凹 A 同组、Q1（≈ 173.8586°）分类弦估凸，
+//!   θ = 176deg 时 B、Q1 处各恰 1 条 fail 且区间含真值，检查 fail；
 //! - 半径失配（048）：MISM1500 的 region 圆弧起止半径差 ≈ 1_500 nm，δ_w 随 region 偏差增大。θ = 32deg 时
 //!   不 pass，起点 S 处恰 1 条 uncertain，区间同时含圆 |S| 与圆 |E| 两种解释的 S-B 真值（测试内整数求）。
 //!
@@ -412,11 +416,11 @@ fn add_bracket(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
     (a.0 + b.0, a.1 + b.1)
 }
 
-/// 折线 v = path[0] → path[1] → … 上沿边界第一个距 v 恰为 L 的点 q 与方向 other 的夹角（S-B 真值）的
-/// µdeg 区间：找到第一个 |path[k] − v| ≥ L 的顶点，在边 a = path[k−1] → b = path[k] 上按网格
+/// 折线 v = path[0] → path[1] → … 上沿边界第一个距 v 恰为 L 的点 q 的两个网格夹点（相对 v、放大 N 倍）：
+/// 找到第一个 |path[k] − v| ≥ L 的顶点，在边 a = path[k−1] → b = path[k] 上按网格
 /// W(s) = N·(a − v) + s·(b − a)（N = max(|d.x|, |d.y|)）二分最小的 s 使 |W(s)|² ≥ N²L²；q 在 W(s − 1)/N 与
-/// W(s)/N 之间，从 v 看去方向单调，夹角区间取两者 angle_bracket_udeg 的并。
-fn chord_truth(path: &[(i64, i64)], other: (i64, i64)) -> (i64, i64) {
+/// W(s)/N 之间，从 v 看去方向单调。返回 ([W(s − 1), W(s)], N)。
+fn chord_ends(path: &[(i64, i64)]) -> ([(i128, i128); 2], i128) {
     let v = path[0];
     let l2 = i128::from(ACID_L_MIN_NM) * i128::from(ACID_L_MIN_NM);
     let k = (1..path.len())
@@ -441,10 +445,42 @@ fn chord_truth(path: &[(i64, i64)], other: (i64, i64)) -> (i64, i64) {
             bad = mid;
         }
     }
+    ([w(ok - 1), w(ok)], n)
+}
+
+/// 折线 path 上的 S-B 弦端 q（[`chord_ends`]）与方向 other 的夹角（S-B 真值）的 µdeg 区间：取两个夹点
+/// angle_bracket_udeg 的并。
+fn chord_truth(path: &[(i64, i64)], other: (i64, i64)) -> (i64, i64) {
     let o = (i128::from(other.0), i128::from(other.1));
-    let x = angle_bracket_udeg(w(ok - 1), o).expect("non-zero");
-    let y = angle_bracket_udeg(w(ok), o).expect("non-zero");
+    let [x, y] = chord_ends(path)
+        .0
+        .map(|q| angle_bracket_udeg(q, o).expect("non-zero"));
     (x.0.min(y.0), x.1.max(y.1))
+}
+
+/// 弦端 q − v 所在的整数盒的 4 个角点：两个夹点 W/N 每轴取 floor / ceil 后的包围盒（未放大，避免两侧都
+/// 放大 N 倍后 angle_bracket_udeg 溢出）。q 在两夹点连线上，所以在盒内；盒远离 v（|q − v| = L）。
+fn chord_box(path: &[(i64, i64)]) -> [(i128, i128); 4] {
+    let (ends, n) = chord_ends(path);
+    let (mut x, mut y) = ((i128::MAX, i128::MIN), (i128::MAX, i128::MIN));
+    for (wx, wy) in ends {
+        x = (x.0.min(wx.div_euclid(n)), x.1.max(-(-wx).div_euclid(n)));
+        y = (y.0.min(wy.div_euclid(n)), y.1.max(-(-wy).div_euclid(n)));
+    }
+    [(x.0, y.0), (x.0, y.1), (x.1, y.0), (x.1, y.1)]
+}
+
+/// 两侧弦端都落在折线上（fwd、bwd 都自 v 起沿边界向该侧）时的 S-B 真值区间：每侧弦端在 [`chord_box`]
+/// 的盒内，盒内方向的范围由角点张成，取 16 个角点组合 angle_bracket_udeg 的并。
+fn chords_truth(fwd: &[(i64, i64)], bwd: &[(i64, i64)]) -> (i64, i64) {
+    let mut out = (i64::MAX, i64::MIN);
+    for f in chord_box(fwd) {
+        for b in chord_box(bwd) {
+            let (lo, hi) = angle_bracket_udeg(f, b).expect("non-zero");
+            out = (out.0.min(lo), out.1.max(hi));
+        }
+    }
+    out
 }
 
 /// S-B 下曲线类 finding 的区间宽度上界：每侧 ≤ ⌈asin((2·187 + 30)/L)⌉ = 1_739_112 < 1_800_000（δ_w 取到
@@ -1160,6 +1196,82 @@ fn acid_sb_radius_mismatch_contains_interpretations() {
     eprintln!("mism1500 S: [{lower}, {upper}]; t_S = {t_s:?}, t_E = {t_e:?}");
     assert!(lower <= t_s.0, "t_S = {t_s:?}: {}", found[0]);
     assert!(upper >= t_e.1, "t_E = {t_e:?}: {}", found[0]);
+}
+
+/// 050 near180：(0, 0) 处 13 µm 内微凹、13 µm 处急转凸向远端（铜在上方）。分类弦走到 (56_301, 24_700)
+/// 而估凸，L 弦端落在 (13_000, −300) → (56_301, 24_700) 上仍为凹，S-B 真值 ≈ 179.4827350°。
+const NEAR180: [(i64, i64); 6] = [
+    (-2 * MM, 0),
+    (0, 0),
+    (13_000, -300),
+    (56_301, 24_700),
+    (56_301, 2 * MM),
+    (-2 * MM, 2 * MM),
+];
+
+/// 001 / 050 grp001：A = (0, 0)、B = (2_000, −17) 两个浅凹顶点同组，B 的分类弦被远端顶点拉平；
+/// Q1 = (13_611, −116) 分类弦估凸。S-B 真值：A ≈ 179.5117125°、B ≈ 173.0268622°、Q1 ≈ 173.8585754°。
+const GRP001: [(i64, i64); 9] = [
+    (-2 * MM, 0),
+    (0, 0),
+    (2_000, -17),
+    (13_611, -116),
+    (15_200, -1_650),
+    (215_200, -1_700),
+    (2 * MM, -1_700),
+    (2 * MM, 2 * MM),
+    (-2 * MM, 2 * MM),
+];
+
+/// GRP001 中 B 与 Q1 的下标。
+const GRP001_B: usize = 2;
+const GRP001_Q1: usize = 3;
+
+/// GRP001 第 i 个顶点的 S-B 真值区间：两侧都沿 region 折线（首尾相接）求弦端。
+fn grp001_truth(i: usize) -> (i64, i64) {
+    let n = GRP001.len();
+    let fwd: Vec<(i64, i64)> = (0..n).map(|k| GRP001[(i + k) % n]).collect();
+    let bwd: Vec<(i64, i64)> = (0..n).map(|k| GRP001[(i + n - k) % n]).collect();
+    chords_truth(&fwd, &bwd)
+}
+
+/// GRP001 在 θ = 176deg 下第 i 个顶点处的唯一 finding：fail 且区间含 S-B 真值。
+fn grp001_fails_at(out: &Value, i: usize) {
+    let truth = grp001_truth(i);
+    let found = near(out, GRP001[i]);
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    eprintln!("grp001 {:?}: {:?}; truth = {truth:?}", GRP001[i], bounds(f));
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert!(contains(f, truth), "{truth:?}\n{f}");
+}
+
+#[test]
+fn acid_sb_near_180_concave_not_pass() {
+    let truth = chord_truth(&NEAR180[1..], (-1, 0));
+    let out = audit_layer(&region_body(&NEAR180), "180deg");
+    assert_ne!(out["data"]["checks"][0]["verdict"], "pass", "{out}");
+    let found = near(&out, (0, 0));
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    let (lower, upper) = bounds(f);
+    eprintln!("near180 (0, 0): [{lower}, {upper}]; truth = {truth:?}");
+    assert!(lower <= truth.0, "{truth:?}\n{f}");
+    assert_eq!(upper, 180_000_000, "{f}");
+}
+
+#[test]
+fn acid_sb_group_member_fails() {
+    let out = audit_layer(&region_body(&GRP001), "176deg");
+    grp001_fails_at(&out, GRP001_B);
+    assert_eq!(out["data"]["checks"][0]["verdict"], "fail", "{out}");
+}
+
+#[test]
+fn acid_sb_hidden_concave_candidate_fails() {
+    let out = audit_layer(&region_body(&GRP001), "176deg");
+    grp001_fails_at(&out, GRP001_Q1);
 }
 
 #[test]
