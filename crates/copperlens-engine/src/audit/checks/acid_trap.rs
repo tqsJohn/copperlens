@@ -13,8 +13,9 @@
 //!   w（后向）；凹（空气侧 < 180°）⇔ cross(w, u) > 0；
 //! - 候选与分组（ISS-20261219-050 / ISS-20261220-001）：每个顶点都按下面的 S-B 测量求区间并判定。S-B 弦
 //!   估凹（cross(r_b, r_f) > 0）时区间为 [lo − e, hi + e]（截到 [0°, 180°]）；估凸时真实空气侧角
-//!   ≥ 360° − hi − e，hi + e > 180° 时取 [max(0, lo − e), 180°]（估凸候选），否则可证凸（≥ 180°，满足任何
-//!   ≤ 180deg 的下限阈值），按 [180°, 180°] 判定且不是候选。标记顶点 = 分类弦凹或（候选且判定非 pass）；
+//!   ≥ 360° − hi − e，hi + e > 180° 或 lo ≤ e（两弦方向相差不超过误差，真实可能是窄缝）时取
+//!   [max(0, lo − e), 180°]（估凸候选），否则可证凸（≥ 180°，满足任何 ≤ 180deg 的下限阈值），按
+//!   [180°, 180°] 判定且不是候选。标记顶点 = 分类弦凹或（候选且判定非 pass）；
 //!   同一轮廓上下标相邻且与组首距离 < L 的标记顶点为一组，组判定取成员最差（fail > uncertain > pass），
 //!   代表为最差判定的成员中放宽后 (lower, 下标) 最小者，finding 用代表的区间（judge(代表区间) = 组判定）；
 //!   没有标记顶点的轮廓（全部顶点判 pass 或可证凸）按 judge_beyond 计 1 个实体；
@@ -982,16 +983,17 @@ struct Measured {
 }
 
 /// 测量弦夹角 [lo, hi] 按两侧误差和 err 放宽后的空气侧角区间（µdeg）。S-B 估凹（concave，即
-/// cross(r_b, r_f) > 0）时为 [lo − err, hi + err] 截到 [0°, 180°]。估凸时真实空气侧角 ≥ 360° − hi − err，
-/// 只有真实弦越过共线才可能小于 180°：hi + err > 180° 时取 [max(0, lo − err), 180°]（下界取 lo − err ≤
-/// 360° − hi − err，保守）；否则 None（空气侧角 ≥ 180°，满足任何 ≤ 180deg 的下限阈值）。
+/// cross(r_b, r_f) > 0）时为 [lo − err, hi + err] 截到 [0°, 180°]。估凸时只有真实弦越过共线才可能变凹：
+/// 越过 180°（hi + err > 180°，真实空气侧角 ≥ 360° − hi − err ≥ lo − err）或越过 0°（lo ≤ err，两弦方向
+/// 相差不超过误差，真实可能是空气侧角 ≤ err − lo 的窄缝）时取 [max(0, lo − err), 180°]；否则 None（空气
+/// 侧角 ≥ 180°，满足任何 ≤ 180deg 的下限阈值）。
 fn widen(concave: bool, lo: i64, hi: i64, err: i64) -> Result<Option<(i64, i64)>, Overflow> {
     let lower = ovf(lo.checked_sub(err))?.max(0);
     let upper = ovf(hi.checked_add(err))?;
     if concave {
         return Ok(Some((lower, upper.min(ANGLE_MAX_UDEG))));
     }
-    Ok((upper > ANGLE_MAX_UDEG).then_some((lower, ANGLE_MAX_UDEG)))
+    Ok((upper > ANGLE_MAX_UDEG || lo <= err).then_some((lower, ANGLE_MAX_UDEG)))
 }
 
 /// 顶点 pts[j]（两侧分类走窗为 vert）的 S-B 区间与判定：两侧补走 S-B 窗口（δ_w 按窗口附近图元偏差
@@ -1841,6 +1843,13 @@ mod tests {
         // 估凸、hi + e = 180°：真实空气侧角 ≥ 180°，不是候选
         assert_eq!(widen(false, 178_209_400, 178_209_400, err).unwrap(), None);
         assert_eq!(widen(false, 170_000_000, 170_000_001, err).unwrap(), None);
+        // 估凸、两弦方向相差 ≤ e（lo ≤ e）：真实可能越过 0° 成为窄缝，[0, 180°]
+        assert_eq!(
+            widen(false, 1_000_000, 1_000_001, err).unwrap(),
+            Some((0, 180_000_000))
+        );
+        assert_eq!(widen(false, 0, 1, err).unwrap(), Some((0, 180_000_000)));
+        assert_eq!(widen(false, err + 1, err + 2, err).unwrap(), None);
         // 估凹：[lo − e, hi + e] 截到 [0°, 180°]
         assert_eq!(
             widen(true, 179_000_000, 179_500_000, err).unwrap(),
