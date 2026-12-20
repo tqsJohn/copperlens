@@ -42,7 +42,9 @@
 //! - 近顶点拐角（047）：距凹口 a ≈ 2 µm、转角 ≈ 7° 的真实拐角，θ = 48deg 时 fail 且区间含 S-B 真值；
 //!   a ≈ 1 µm、转角 ≈ 12° 的守护在 θ = 50 / 54deg 下区间含真值；
 //! - 折线 1/4 圆（049）：N = 200 / 50 段有理参数化折线，θ = 46deg 时 (0, 0) 处 uncertain 且区间含真值；
-//! - 退化圆弧（060）：NOTCH40 上边改为 I0J0 圆弧，θ = 42deg 时凹口区间与 NOTCH40 逐字相同。
+//! - 退化圆弧（060）：NOTCH40 上边改为 I0J0 圆弧，θ = 42deg 时凹口区间与 NOTCH40 逐字相同；
+//! - 半径失配（048）：MISM1500 的 region 圆弧起止半径差 ≈ 1_500 nm，δ_w 随 region 偏差增大。θ = 32deg 时
+//!   不 pass，起点 S 处恰 1 条 uncertain，区间同时含圆 |S| 与圆 |E| 两种解释的 S-B 真值（测试内整数求）。
 //!
 //! α_true = angle_bracket_udeg 作用于构造方向向量所得区间的中点。L_min = 128 通过 ⇔ 以上断言全部成立。
 //! 复测命令：`cargo test -p copperlens-engine --test audit_acid_trap --locked -- --nocapture`。
