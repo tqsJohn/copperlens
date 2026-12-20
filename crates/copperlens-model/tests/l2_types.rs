@@ -365,6 +365,7 @@ fn attr_table_intern_dedup() {
         [Attribute {
             name: ".AperFunction".to_owned(),
             fields: vec!["SMDPad".to_owned(), "CuDef".to_owned()],
+            undecodable: false,
         }]
     );
     // 属性按名称排序

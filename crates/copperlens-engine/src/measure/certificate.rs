@@ -980,11 +980,13 @@ pub(super) mod tests {
     pub(in crate::measure) fn small_layer() -> (Vec<Item>, Vec<ScaledShape>) {
         use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions};
         use copperlens_geom::expand::ItemOrigin;
+        use copperlens_model::attrs::AttrSetId;
         use copperlens_model::graphics::SrcPos;
+
+        use crate::load::synthetic_kind;
 
         let item = |shape: Shape| Item {
             polarity: Polarity::Dark,
-            shape,
             origin: ItemOrigin {
                 object: 0,
                 instance: 0,
@@ -995,7 +997,11 @@ pub(super) mod tests {
                     col: 1,
                 },
                 aperture: None,
+                kind: synthetic_kind(&shape),
+                attrs: AttrSetId::EMPTY,
+                block: None,
             },
+            shape,
         };
         let p = |x: i64, y: i64| Point { x: Nm(x), y: Nm(y) };
         let items = vec![

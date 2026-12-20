@@ -53,6 +53,7 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use copperlens_geom::expand::{Item, ItemOrigin, Shape, WorkMeter, PACKAGE_WEIGHT_MAX};
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::board::{BoardLayer, BoardModel, LayerContent};
 use copperlens_model::diag::{assign_ids, sort_diagnostics, DiagId, Diagnostic, RenderCode};
 use copperlens_model::drill::{DrillDoc, SlotPath};
@@ -74,8 +75,8 @@ use self::pdf::Fallback;
 use self::raster::raster_cost;
 use self::transform::{CanvasTooLarge, CanvasTransform};
 use crate::load::{
-    dark_centerline_bbox, load_board, profile_layers, push_blocking, reuse_or_expand, BBoxJson,
-    ExpandedLayers, LoadedBoard,
+    dark_centerline_bbox, load_board, profile_layers, push_blocking, reuse_or_expand,
+    synthetic_kind, BBoxJson, ExpandedLayers, LoadedBoard,
 };
 
 pub use self::pdf::{
@@ -691,13 +692,16 @@ fn slot_shapes(path: &SlotPath, width: Nm) -> Vec<Shape> {
 fn drill_item(index: usize, pos: SrcPos, shape: Shape) -> Item {
     Item {
         polarity: Polarity::Dark,
-        shape,
         origin: ItemOrigin {
             object: u32::try_from(index).unwrap_or(u32::MAX),
             instance: 0,
             pos,
             aperture: None,
+            kind: synthetic_kind(&shape),
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
+        shape,
     }
 }
 
@@ -906,6 +910,7 @@ mod tests {
     use super::*;
     use crate::load::JSON_SAFE_COORD_MAX;
     use crate::render::palette::Rgb;
+    use copperlens_geom::expand::ItemKind;
     use copperlens_model::diag::{CommonCode, GeomCode};
 
     const MM: i64 = 1_000_000;
@@ -931,6 +936,9 @@ mod tests {
                     col: 1,
                 },
                 aperture: None,
+                kind: ItemKind::Flash,
+                attrs: AttrSetId::EMPTY,
+                block: None,
             },
         }
     }

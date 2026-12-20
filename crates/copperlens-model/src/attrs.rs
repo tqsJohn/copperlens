@@ -3,7 +3,7 @@
 //! aperture / 对象属性按“属性集”驻留：同一份属性字典只存一次，对象与 aperture 只记
 //! [`AttrSetId`]。文件属性（%TF 及注释形式）单独保存为 [`FileAttribute`]，并记录来源。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graphics::SrcPos;
 use crate::source::Source;
@@ -22,6 +22,9 @@ impl AttrSetId {
 pub struct Attribute {
     pub name: String,
     pub fields: Vec<String>,
+    /// true 表示该属性至少一个字段解码失败，fields 中该字段为原文（formats gerber/attributes.rs
+    /// 的保留原文路径）；XNC 属性不做转义解码，恒为 false。
+    pub undecodable: bool,
 }
 
 /// 属性集驻留表。
@@ -43,13 +46,25 @@ impl AttrTable {
         }
     }
 
-    /// 返回属性字典对应的 id；第一次出现时分配新 id。
+    /// 返回属性字典对应的 id；第一次出现时分配新 id。等价于 undecodable 为空的
+    /// [`AttrTable::intern_marked`]。
     pub fn intern(&mut self, dict: &BTreeMap<String, Vec<String>>) -> AttrSetId {
+        self.intern_marked(dict, &BTreeSet::new())
+    }
+
+    /// 同 [`AttrTable::intern`]，名称在 undecodable 中的属性标记为解码失败
+    /// （[`Attribute::undecodable`]）；标记是驻留键的一部分。
+    pub fn intern_marked(
+        &mut self,
+        dict: &BTreeMap<String, Vec<String>>,
+        undecodable: &BTreeSet<String>,
+    ) -> AttrSetId {
         let set: Vec<Attribute> = dict
             .iter()
             .map(|(name, fields)| Attribute {
                 name: name.clone(),
                 fields: fields.clone(),
+                undecodable: undecodable.contains(name),
             })
             .collect();
         if let Some(&id) = self.index.get(&set) {

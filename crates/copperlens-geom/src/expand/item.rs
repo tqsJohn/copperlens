@@ -1,5 +1,6 @@
 //! 展开后的图元：Item / ItemOrigin / Shape / Exposure / GroupKey 与整数包围盒。
 
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::graphics::{
     ApertureTransform, Arc, BBox, Contour, DCode, Polarity, RegionValidity, Segment, SrcPos,
 };
@@ -26,6 +27,44 @@ pub struct ItemOrigin {
     pub pos: SrcPos,
     /// 最内层对象（实际绘制该图元的 flash / draw）所用的 D 码；region 为 None。
     pub aperture: Option<DCode>,
+    /// 最内层对象的种类。
+    pub kind: ItemKind,
+    /// 行属性对象的属性集：不在块 flash 内时为最内层对象自身的 GraphicsObject.attrs（SR 内即 body
+    /// 中的对象，不是 SR 包装）；在块 flash 内时为最外层块 flash 对象的 attrs。AttrSetId 只在单个
+    /// 文件的 AttrTable 内有效，不能跨文件比较。
+    pub attrs: AttrSetId,
+    /// 块 flash 内的图元为 Some（最外层块 flash 的 D 码与最内层对象自身的属性集），否则 None。
+    pub block: Option<BlockOrigin>,
+}
+
+/// 图元的对象种类：Draw = ObjectKind::Line，Arc = ObjectKind::ArcDraw。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ItemKind {
+    Flash,
+    Draw,
+    Arc,
+    Region,
+}
+
+impl ItemKind {
+    /// "flash" / "draw" / "arc" / "region"。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Flash => "flash",
+            ItemKind::Draw => "draw",
+            ItemKind::Arc => "arc",
+            ItemKind::Region => "region",
+        }
+    }
+}
+
+/// 块 flash 内图元的块信息。AttrSetId 只在单个文件的 AttrTable 内有效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockOrigin {
+    /// 最外层块 flash 所用的块 aperture D 码（其 TA 为行的 aperture 属性）。
+    pub aperture: DCode,
+    /// 实际绘制该图元的最内层对象自身的 GraphicsObject.attrs（块定义时快照）。
+    pub inner_attrs: AttrSetId,
 }
 
 /// Group 部件的曝光：On 并入、Off 挖去（只作用于同一 Group 中排在前面的部件）。

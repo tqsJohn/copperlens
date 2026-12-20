@@ -482,10 +482,12 @@ mod tests {
 
     use copperlens_geom::expand::ItemOrigin;
     use copperlens_geom::flatten::grid_order;
+    use copperlens_model::attrs::AttrSetId;
     use copperlens_model::graphics::{ApertureTransform, DCode, SrcPos};
     use copperlens_model::nm::{Nm, Point};
 
     use super::*;
+    use crate::load::synthetic_kind;
     use crate::render::palette::{Rgb, Style};
     use crate::render::transform::flatten_tolerance_nm;
 
@@ -498,7 +500,6 @@ mod tests {
     fn item(polarity: Polarity, shape: Shape) -> Item {
         Item {
             polarity,
-            shape,
             origin: ItemOrigin {
                 object: 0,
                 instance: 0,
@@ -509,7 +510,11 @@ mod tests {
                     col: 1,
                 },
                 aperture: None,
+                kind: synthetic_kind(&shape),
+                attrs: AttrSetId::EMPTY,
+                block: None,
             },
+            shape,
         }
     }
 

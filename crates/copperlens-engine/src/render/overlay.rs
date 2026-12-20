@@ -9,6 +9,7 @@
 //!   x − x0（bottom 视角镜像时 x1 − x）与 y1 − y。
 
 use copperlens_geom::expand::{Item, ItemOrigin, Shape};
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::graphics::{Arc, ArcDir, BBox, Polarity, SrcPos};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::num::{div_floor, div_round_half_even};
@@ -16,6 +17,7 @@ use copperlens_spec::request::Side;
 
 use super::palette::{Rgb, Style};
 use super::transform::nm_per_inch;
+use crate::load::synthetic_kind;
 
 /// 圆环（中心线）半径，像素。
 pub(crate) const MARKER_RADIUS_PX: u32 = 12;
@@ -122,7 +124,6 @@ fn marker_items(index: usize, at: Point, dpi: u32) -> [Item; 3] {
     };
     [ring, horizontal, vertical].map(|shape| Item {
         polarity: Polarity::Dark,
-        shape,
         origin: ItemOrigin {
             object: u32::try_from(index).unwrap_or(u32::MAX),
             instance: 0,
@@ -133,7 +134,11 @@ fn marker_items(index: usize, at: Point, dpi: u32) -> [Item; 3] {
                 col: 1,
             },
             aperture: None,
+            kind: synthetic_kind(&shape),
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
+        shape,
     })
 }
 

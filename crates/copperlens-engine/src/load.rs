@@ -33,10 +33,10 @@ use copperlens_formats::gerber::GerberImporter;
 use copperlens_formats::importer::Importer;
 use copperlens_formats::{excellon, gerber};
 use copperlens_geom::expand::{
-    expand_layer_metered, ExpandBudget, Expanded, Item, ItemOrigin, Shape, WorkMeter,
+    expand_layer_metered, ExpandBudget, Expanded, Item, ItemKind, ItemOrigin, Shape, WorkMeter,
     PACKAGE_WEIGHT_MAX,
 };
-use copperlens_model::attrs::FileAttribute;
+use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
     assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, LayerCode,
@@ -906,15 +906,29 @@ pub(crate) fn slot_bbox(path: &SlotPath, diameter: Option<Nm>, pos: SrcPos) -> B
 fn ink_bbox(shape: Shape, pos: SrcPos) -> BBox {
     Item {
         polarity: Polarity::Dark,
-        shape,
         origin: ItemOrigin {
             object: 0,
             instance: 0,
             pos,
             aperture: None,
+            kind: synthetic_kind(&shape),
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
+        shape,
     }
     .bbox()
+}
+
+/// 不来自 Gerber 展开的合成图元（钻孔、标记、测试样例）的对象种类：按形状取 Stroke → draw、
+/// ArcStroke → arc、Region → region，其余 → flash。展开图元的种类以 ItemOrigin.kind 为准。
+pub(crate) fn synthetic_kind(shape: &Shape) -> ItemKind {
+    match shape {
+        Shape::Stroke { .. } => ItemKind::Draw,
+        Shape::ArcStroke { .. } => ItemKind::Arc,
+        Shape::Region { .. } => ItemKind::Region,
+        Shape::Circle { .. } | Shape::Polygon { .. } | Shape::Group { .. } => ItemKind::Flash,
+    }
 }
 
 /// tool 的显示名："T01"（至少两位）。

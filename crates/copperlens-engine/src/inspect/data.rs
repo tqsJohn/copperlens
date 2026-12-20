@@ -13,7 +13,7 @@ use copperlens_model::attrs::FileAttribute;
 use copperlens_model::board::{BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::decimal::{decimal_to_nm, Decimal, LengthUnit};
 use copperlens_model::diag::{
-    BlockFolder, CommonCode, Confidence, DiagId, Diagnostic, LayerCode, DIAG_PER_CODE_MAX,
+    BlockFolder, CommonCode, Confidence, DiagId, Diagnostic, DIAG_PER_CODE_MAX,
 };
 use copperlens_model::drill::{DrillDoc, ExcellonFormat, NumberFormat, Plating};
 use copperlens_model::graphics::{
@@ -23,10 +23,10 @@ use copperlens_model::json::checked_json_int;
 use copperlens_model::layer::LayerRole;
 use copperlens_model::nm::Nm;
 use copperlens_model::result::ResultValue;
-use copperlens_model::source::{FormatKind, Provenance, Source, Span};
+use copperlens_model::source::{FormatKind, Provenance, Source};
 use serde::Serialize;
 
-use super::pii;
+use super::pii::Redactor;
 use crate::load::{hole_bbox, slot_bbox, tool_label, BBoxJson, LayerGeometry};
 
 #[derive(Debug, Serialize)]
@@ -629,48 +629,4 @@ fn excellon_format_text(format: &ExcellonFormat) -> String {
         zeros,
         digits,
     })
-}
-
-/// 一层的脱敏：替换疑似 PII 的值，记录第一个被替换值的位置。
-#[derive(Default)]
-struct Redactor {
-    hit: bool,
-    span: Option<Span>,
-}
-
-impl Redactor {
-    fn text(&mut self, value: &str, span: Option<&Span>) -> String {
-        match pii::redact(value) {
-            Some(replacement) => {
-                if self.span.is_none() {
-                    self.span = span.cloned();
-                }
-                self.hit = true;
-                replacement
-            }
-            None => value.to_owned(),
-        }
-    }
-
-    /// 有替换时的 layer_pii_redacted（Info）；位置为第一个被替换的属性，没有位置时为文件开头。
-    fn diagnostic(self, path: &str) -> Option<Diagnostic> {
-        if !self.hit {
-            return None;
-        }
-        let span = self.span.unwrap_or(Span {
-            path: path.to_owned(),
-            byte_start: 0,
-            byte_end: 0,
-            line: 1,
-            col: 1,
-        });
-        Some(
-            Diagnostic::new(
-                LayerCode::PiiRedacted,
-                "values of this layer that look like personal information (e-mail address, \
-                 user directory, owner) were replaced with <redacted>",
-            )
-            .with_span(span),
-        )
-    }
 }

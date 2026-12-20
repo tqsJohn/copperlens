@@ -11,10 +11,18 @@
 //! - 排序：层按叠层顺序（Blocked 时按 path），层内按展开顺序（Excellon 先 hits 后 slots）；
 //! - 分页：limit 1–1000；游标 `"c1.<offset>.<查询指纹>"`，指纹覆盖输入文件、覆盖参数与全部过滤条件
 //!   （不含 limit 与游标），对不上 → invalid_args "cursor does not match this query"；最后一页
-//!   next_cursor 为 null、truncated 为 false。
+//!   next_cursor 为 null、truncated 为 false；
+//! - 行的 X2 字段：kind 为 Gerber 对象种类（flash / draw / arc / region，块 flash 内取最内层对象）或
+//!   钻孔的 hole / slot；attrs 为有效属性（[`crate::x2::effective_attrs`]：flash / draw / arc 为
+//!   aperture TA ∪ 对象 TO、同名取 TO，region 为自身属性集，块 flash 内图元为最外层块 aperture 的 TA
+//!   ∪ 最外层块 flash 的 TO），钻孔行暂为 {}；inner_attrs 只对块 flash 内图元给出最内层对象自身的
+//!   属性集，其余为 null。属性值按 inspect 同一套规则 PII 脱敏为 `"<redacted>"`（键名不脱敏），
+//!   有替换时每层一条 layer_pii_redacted；脱敏只针对本页物化的行，翻页时该诊断可能不同。
 
 mod cursor;
 mod rows;
+
+pub use rows::shape_name;
 
 use std::collections::BTreeSet;
 

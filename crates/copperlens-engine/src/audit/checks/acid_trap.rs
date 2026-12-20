@@ -1145,6 +1145,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use copperlens_geom::expand::ItemOrigin;
+    use copperlens_model::attrs::AttrSetId;
     use copperlens_model::diag::{DiagCode, MeasureCode};
     use copperlens_model::graphics::{ArcDir, Contour, Polarity, RegionValidity, Segment, SrcPos};
     use copperlens_model::nm::Nm;
@@ -1157,7 +1158,7 @@ mod tests {
     use crate::audit::judge::{parse_threshold, Comparator, RuleSeverity, ThresholdCandidate};
     use crate::audit::prepare::prepare;
     use crate::audit::profile::parse;
-    use crate::load::load_board;
+    use crate::load::{load_board, synthetic_kind};
     use crate::measure::budget::Limits;
 
     /// 铜层 Gerber：顶层铜的 X2 角色 + 4.6 格式（坐标即 nm）+ body。
@@ -1600,7 +1601,6 @@ mod tests {
     fn item(shape: Shape) -> Item {
         Item {
             polarity: Polarity::Dark,
-            shape,
             origin: ItemOrigin {
                 object: 0,
                 instance: 0,
@@ -1611,7 +1611,11 @@ mod tests {
                     col: 1,
                 },
                 aperture: None,
+                kind: synthetic_kind(&shape),
+                attrs: AttrSetId::EMPTY,
+                block: None,
             },
+            shape,
         }
     }
 

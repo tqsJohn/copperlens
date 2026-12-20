@@ -464,7 +464,8 @@ fn deviation(items: &[Item]) -> Result<i64, Overflow> {
 
 #[cfg(test)]
 mod tests {
-    use copperlens_geom::expand::{Item, ItemOrigin, Shape};
+    use copperlens_geom::expand::{Item, ItemKind, ItemOrigin, Shape};
+    use copperlens_model::attrs::AttrSetId;
     use copperlens_model::graphics::{Polarity, SrcPos};
     use copperlens_model::nm::{Nm, Point};
 
@@ -498,6 +499,9 @@ mod tests {
                         col: 1,
                     },
                     aperture: None,
+                    kind: ItemKind::Draw,
+                    attrs: AttrSetId::EMPTY,
+                    block: None,
                 },
             })
             .collect();

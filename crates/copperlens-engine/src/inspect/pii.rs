@@ -5,6 +5,9 @@
 //! `C:\Users\`、`/home/`、`/Users/`、`Layout Name:`。手写字节扫描，不引入 regex。
 //! （门禁的 CreationDate 规则针对 fixture 时间戳冻结，不是个人信息，这里不处理。）
 
+use copperlens_model::diag::{Diagnostic, LayerCode};
+use copperlens_model::source::Span;
+
 /// 替换值。
 pub(crate) const REDACTED: &str = "<redacted>";
 
@@ -54,6 +57,50 @@ fn is_email_at(bytes: &[u8], at: usize) -> bool {
             && domain.get(dot + 1).is_some_and(u8::is_ascii_alphabetic)
             && domain.get(dot + 2).is_some_and(u8::is_ascii_alphabetic)
     })
+}
+
+/// 一层的脱敏：替换疑似 PII 的值，记录第一个被替换值的位置。
+#[derive(Default)]
+pub(crate) struct Redactor {
+    hit: bool,
+    span: Option<Span>,
+}
+
+impl Redactor {
+    pub(crate) fn text(&mut self, value: &str, span: Option<&Span>) -> String {
+        match redact(value) {
+            Some(replacement) => {
+                if self.span.is_none() {
+                    self.span = span.cloned();
+                }
+                self.hit = true;
+                replacement
+            }
+            None => value.to_owned(),
+        }
+    }
+
+    /// 有替换时的 layer_pii_redacted（Info）；位置为第一个被替换的属性，没有位置时为文件开头。
+    pub(crate) fn diagnostic(self, path: &str) -> Option<Diagnostic> {
+        if !self.hit {
+            return None;
+        }
+        let span = self.span.unwrap_or(Span {
+            path: path.to_owned(),
+            byte_start: 0,
+            byte_end: 0,
+            line: 1,
+            col: 1,
+        });
+        Some(
+            Diagnostic::new(
+                LayerCode::PiiRedacted,
+                "values of this layer that look like personal information (e-mail address, \
+                 user directory, owner) were replaced with <redacted>",
+            )
+            .with_span(span),
+        )
+    }
 }
 
 #[cfg(test)]

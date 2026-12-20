@@ -55,7 +55,7 @@ pub use budget::{
     contours_weight, item_weight, parts_weight, shape_weight, BudgetExhausted, WorkMeter,
     MACRO_PRIMITIVES_MAX, MACRO_ROTATED_POINT_WEIGHT, PACKAGE_WEIGHT_MAX,
 };
-pub use item::{Exposure, GroupKey, Item, ItemOrigin, Shape};
+pub use item::{BlockOrigin, Exposure, GroupKey, Item, ItemKind, ItemOrigin, Shape};
 
 /// 展开预算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -388,12 +388,26 @@ impl<'a> Expander<'a, '_> {
         }
     }
 
-    fn origin(obj: &GraphicsObject, top: u32, aperture: Option<DCode>) -> ItemOrigin {
+    /// 图元来源：块 flash 内的图元以最外层块 flash 对象为行属性对象，最内层对象自身的属性集记入
+    /// block.inner_attrs；否则行属性对象就是最内层对象。
+    fn origin(
+        obj: &GraphicsObject,
+        ctx: &Ctx,
+        top: u32,
+        kind: ItemKind,
+        aperture: Option<DCode>,
+    ) -> ItemOrigin {
         ItemOrigin {
             object: top,
             instance: 0,
             pos: obj.pos,
             aperture,
+            kind,
+            attrs: ctx.block.map_or(obj.attrs, |(_, outer)| outer),
+            block: ctx.block.map(|(code, _)| BlockOrigin {
+                aperture: code,
+                inner_attrs: obj.attrs,
+            }),
         }
     }
 
@@ -412,7 +426,7 @@ impl<'a> Expander<'a, '_> {
         let unit = self.stream.unit;
         if let ApertureDef::Block { objects } = &entry.def {
             let max_depth = self.budget.max_block_depth;
-            match expand_block_flash(ctx, obj, at, unit, max_depth) {
+            match expand_block_flash(ctx, obj, aperture, at, unit, max_depth) {
                 Ok(child) => stack.push(Frame::Objects {
                     objects,
                     next: 0,
@@ -456,7 +470,7 @@ impl<'a> Expander<'a, '_> {
             Some(shape) => self.push(Item {
                 polarity: ctx.polarity(obj.polarity),
                 shape,
-                origin: Self::origin(obj, top, Some(aperture)),
+                origin: Self::origin(obj, ctx, top, ItemKind::Flash, Some(aperture)),
             }),
             None => self.report(fail_issue(GeomFail::Overflow, vec![obj.pos])),
         }
@@ -601,6 +615,10 @@ impl<'a> Expander<'a, '_> {
             return;
         };
         let d = aperture.0;
+        let kind = match path {
+            DrawPath::Line(..) => ItemKind::Draw,
+            DrawPath::Arc(_) => ItemKind::Arc,
+        };
         let shape = match (pen, path) {
             (Pen::Round(width), DrawPath::Line(from, to)) => {
                 ctx.map_point(from, unit).and_then(|from| {
@@ -642,7 +660,7 @@ impl<'a> Expander<'a, '_> {
                 self.push(Item {
                     polarity: ctx.polarity(obj.polarity),
                     shape,
-                    origin: Self::origin(obj, top, Some(aperture)),
+                    origin: Self::origin(obj, ctx, top, kind, Some(aperture)),
                 })
             }
             Err(f) => self.report(fail_issue(f, vec![obj.pos])),
@@ -686,7 +704,7 @@ impl<'a> Expander<'a, '_> {
             Ok(contours) => self.push(Item {
                 polarity: ctx.polarity(obj.polarity),
                 shape: Shape::Region { contours, validity },
-                origin: Self::origin(obj, top, None),
+                origin: Self::origin(obj, ctx, top, ItemKind::Region, None),
             }),
             Err(f) => self.report(fail_issue(f, vec![obj.pos])),
         }

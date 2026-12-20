@@ -149,6 +149,7 @@ fn attr(name: &str, fields: &[&str]) -> Attribute {
     Attribute {
         name: name.to_owned(),
         fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+        undecodable: false,
     }
 }
 
