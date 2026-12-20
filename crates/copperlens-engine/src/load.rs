@@ -948,7 +948,7 @@ pub(crate) fn tool_label(number: u32) -> String {
 
 /// JSON 中的包围盒 `{"x0":..,"y0":..,"x1":..,"y1":..}`（nm，闭区间）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct BBoxJson {
+pub struct BBoxJson {
     pub x0: Nm,
     pub y0: Nm,
     pub x1: Nm,

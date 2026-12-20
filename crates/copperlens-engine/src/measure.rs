@@ -46,7 +46,7 @@ pub mod budget;
 
 mod annular;
 pub(crate) mod spacing;
-mod uncertain;
+pub(crate) mod uncertain;
 mod width;
 
 use std::collections::BTreeSet;

@@ -168,7 +168,7 @@ pub(crate) fn overlay_contours(
 }
 
 /// 布尔结果展平成轮廓（外轮廓逆时针、孔顺时针，按 NonZero 解释）。
-pub(crate) fn shape_contours(shapes: Vec<ScaledShape>) -> Vec<Vec<ScaledPoint>> {
+pub fn shape_contours(shapes: Vec<ScaledShape>) -> Vec<Vec<ScaledPoint>> {
     shapes
         .into_iter()
         .flat_map(|shape| std::iter::once(shape.outer).chain(shape.holes))

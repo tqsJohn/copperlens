@@ -143,7 +143,7 @@ fn translate_contour(contour: &Contour, d: Point) -> Option<Contour> {
 
 impl Shape {
     /// 整体平移 d（Group 只移动 at，parts 共享）；坐标超出 i64 时返回 None。
-    pub(crate) fn translated(&self, d: Point) -> Option<Shape> {
+    pub fn translated(&self, d: Point) -> Option<Shape> {
         Some(match self {
             Shape::Circle { center, diameter } => Shape::Circle {
                 center: add(*center, d)?,
