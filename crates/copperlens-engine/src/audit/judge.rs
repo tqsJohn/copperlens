@@ -342,10 +342,17 @@ pub fn judge(m: &MeasuredInterval, set: &ThresholdSet, coverage_loss: bool) -> J
     judge_set(set, |t, cmp| judge_one(m, t, cmp, coverage_loss))
 }
 
-/// 搜索半径外、未逐个评估的实体：前提是真值 > radius_nm ≥ 每个候选的 hi（radius_nm 为
-/// `threshold_spacing::radius_nm` 的结果）。每个有阈值的候选都是下限类比较，
-/// 必然满足（pass；coverage_loss 时 uncertain(`coverage_loss`)）；候选集合规则与 [`judge`] 相同
-/// （部分缺阈值 → uncertain，全部缺 → not_applicable）。
+/// 未逐个评估的实体：前提是调用方保证这些实体的真值满足全部下限类阈值。调用方有三类：
+///
+/// - threshold_spacing 搜索半径外的实体：真值 > radius_nm ≥ 每个候选的 hi（radius_nm 为
+///   `threshold_spacing::radius_nm` 的结果）；
+/// - acid_trap 没有标记顶点的轮廓：全部顶点的 S-B 区间判 pass 或可证凸（空气侧角 ≥ 180°，acid_trap
+///   阈值 ≤ 180deg）；
+/// - `FindingSink::count_beyond_uncertain`（copper_to_edge 半径外的板外铜岛）：先取本函数按候选集合规则
+///   给出的原因，再加 `copper_outside_outline` 强制 uncertain，不会把 fail 降级、不绕过集合语义。
+///
+/// 每个有阈值的候选都是下限类比较，必然满足（pass；coverage_loss 时 uncertain(`coverage_loss`)）；
+/// 候选集合规则与 [`judge`] 相同（部分缺阈值 → uncertain，全部缺 → not_applicable）。
 pub fn judge_beyond(set: &ThresholdSet, coverage_loss: bool) -> Judgement {
     judge_set(set, |_, _| {
         if coverage_loss {
