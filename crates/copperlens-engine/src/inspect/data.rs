@@ -4,6 +4,12 @@
 //! （属性字段、识别来源说明、格式来源说明）经 PII 脱敏，每层最多出一条 layer_pii_redacted。光圈尺寸
 //! 超出 2^53−1 nm 时为 null，每层前 DIAG_PER_CODE_MAX（100）个越界 D 码各出一条
 //! json_integer_out_of_range（G2），其余汇总为一条（BlockFolder）。
+//!
+//! 每层的 x2（S3 TASK-005）：Gerber 层且展开 Known 时为对象，nets / components / pads 为
+//! [`crate::x2::LayerX2`] 中网络、元件与焊盘集合的大小（行有效属性的原始值去重，不脱敏、不看
+//! inner_attrs，与 query 的 X2 过滤同源）；component_layer 只对 `.FileFunction` 为
+//! `Component,L<n>,Top|Bot` 的层给出 {index, side}（角色仍为 other）。Excellon 层（对象级属性不可用，
+//! 与 query 的 x2_unavailable_layers 一致）、Unparsed 层与展开被阻断的层为 null。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +26,7 @@ use copperlens_model::graphics::{
     BBox, CoordFormat, FilePolarity, GerberDoc, ImagePolarity, Notation, ZeroOmission,
 };
 use copperlens_model::json::checked_json_int;
-use copperlens_model::layer::LayerRole;
+use copperlens_model::layer::{FileFunction, LayerIdentity, LayerRole, LayerSide};
 use copperlens_model::nm::Nm;
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FormatKind, Provenance, Source};
@@ -28,6 +34,7 @@ use serde::Serialize;
 
 use super::pii::Redactor;
 use crate::load::{hole_bbox, slot_bbox, tool_label, BBoxJson, LayerGeometry};
+use crate::x2::LayerX2;
 
 #[derive(Debug, Serialize)]
 pub(super) struct InspectData {
@@ -133,6 +140,23 @@ pub(super) struct LayerSummary {
     pub object_counts: Option<ObjectCounts>,
     pub apertures: Option<Vec<ApertureSummary>>,
     pub drill: Option<DrillSummary>,
+    pub x2: Option<X2Summary>,
+}
+
+/// 一层的 X2 实体计数（原始值去重）。
+#[derive(Debug, Serialize)]
+pub(super) struct X2Summary {
+    pub component_layer: Option<ComponentLayerSummary>,
+    pub nets: u64,
+    pub components: u64,
+    pub pads: u64,
+}
+
+/// 元件层的层号与板面（side 为 "top" / "bottom"）。
+#[derive(Debug, Serialize)]
+pub(super) struct ComponentLayerSummary {
+    pub index: u32,
+    pub side: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -379,6 +403,7 @@ fn layer_summary(
         object_counts: None,
         apertures: None,
         drill: None,
+        x2: None,
     };
     match &layer.content {
         LayerContent::Gerber(doc) => {
@@ -398,6 +423,9 @@ fn layer_summary(
                 step_repeats: doc.stats.step_repeats,
             });
             summary.apertures = Some(apertures(doc, &layer.path, diags));
+            summary.x2 = geometry
+                .and_then(|g| g.x2.as_ref())
+                .map(|x2| x2_summary(identity, x2));
         }
         LayerContent::Drill(doc) => {
             summary.units = doc.format.known().map(|f| f.unit);
@@ -408,6 +436,25 @@ fn layer_summary(
         LayerContent::Unparsed => {}
     }
     summary
+}
+
+fn x2_summary(identity: &LayerIdentity, x2: &LayerX2) -> X2Summary {
+    let component_layer = match identity.file_function() {
+        Some(FileFunction::Component { index, side }) => Some(ComponentLayerSummary {
+            index,
+            side: match side {
+                LayerSide::Top => "top",
+                LayerSide::Bottom => "bottom",
+            },
+        }),
+        _ => None,
+    };
+    X2Summary {
+        component_layer,
+        nets: x2.nets.len() as u64,
+        components: x2.components.len() as u64,
+        pads: x2.pins.len() as u64,
+    }
 }
 
 /// Gerber FS 的文本形式，例如 "LAX46Y46"。

@@ -16,10 +16,14 @@
 //! Excellon 钻孔行的属性是 tool 定义时 XNC `TA.*` 的原值（[`drill_attrs`]，不做转义解码）；XNC
 //! `.AperFunction` 的字段为 `Plated|NonPlated,<类型>,<功能>`，功能与镀铜分别用 [`xnc_aper_function`]
 //! 与 [`xnc_plating`] 取，与 Gerber 的 [`aper_function`]（字段 0）不同。
+//!
+//! 按层派生的 X2 实体（[`collect_layer_x2`]，S3 TASK-005）：网络、元件、焊盘 → 网络的 net 表与
+//! ComponentMain 计数，只从行有效属性（原始值）计算，不看 inner_attrs（与 query 过滤一致），不改
+//! BoardModel。
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use copperlens_geom::expand::{ItemKind, ItemOrigin};
+use copperlens_geom::expand::{Item, ItemKind, ItemOrigin};
 use copperlens_model::attrs::{AttrSetId, AttrTable};
 use copperlens_model::drill::Tool;
 use copperlens_model::graphics::{DCode, GraphicsStream};
@@ -152,6 +156,46 @@ pub fn xnc_aper_function(attrs: &AttrMap) -> Option<&str> {
 /// Excellon 的 .AperFunction 镀铜字段（字段 0：Plated | NonPlated，原值）。
 pub fn xnc_plating(attrs: &AttrMap) -> Option<&str> {
     attrs.get(".AperFunction")?.first().map(String::as_str)
+}
+
+/// 一层的 X2 实体集合。全部为原始（未脱敏）值，只看行 attrs、不看 inner_attrs（与 query 过滤一致）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LayerX2 {
+    /// 是否有行带对象级 X2 身份属性（[`has_object_x2`]）。
+    pub has_object_x2: bool,
+    /// 各行 .N 的全部字段（含 "" 与 "N/C"）。
+    pub nets: BTreeSet<String>,
+    /// 各行 [`component_refs`] 的并集。
+    pub components: BTreeSet<String>,
+    /// net 表：焊盘 [`pad_key`] → 该焊盘各行 .N 字段的并集。
+    pub pins: BTreeMap<(String, String), BTreeSet<String>>,
+    /// .AperFunction 字段 0 为 "ComponentMain" 的行按 .C 字段 0 计数（> 1 即同一位号重复）。
+    pub component_main: BTreeMap<String, u32>,
+}
+
+/// 单次遍历 items，逐个 [`effective_attrs`] 汇总为 [`LayerX2`]；BTree 保证确定性。
+pub fn collect_layer_x2(table: &AttrTable, stream: &GraphicsStream, items: &[Item]) -> LayerX2 {
+    let mut x2 = LayerX2::default();
+    for item in items {
+        let attrs = effective_attrs(table, stream, &item.origin).attrs;
+        x2.has_object_x2 |= has_object_x2(&attrs);
+        let nets = net_values(&attrs);
+        x2.nets.extend(nets.iter().cloned());
+        x2.components
+            .extend(component_refs(&attrs).into_iter().map(str::to_owned));
+        if let Some((refdes, pin)) = pad_key(&attrs) {
+            x2.pins
+                .entry((refdes.to_owned(), pin.to_owned()))
+                .or_default()
+                .extend(nets.iter().cloned());
+        }
+        if aper_function(&attrs) == Some("ComponentMain") {
+            if let Some(refdes) = attrs.get(".C").and_then(|c| c.first()) {
+                *x2.component_main.entry(refdes.clone()).or_default() += 1;
+            }
+        }
+    }
+    x2
 }
 
 /// 逐字段 PII 脱敏（键名不脱敏）；被替换时 redactor 记录 span。
@@ -358,6 +402,98 @@ mod tests {
         assert_eq!(xnc_plating(&short), Some("Plated"));
         assert_eq!(xnc_plating(&AttrMap::new()), None);
         assert!(drill_attrs(None).is_empty());
+    }
+
+    /// 解析内联 Gerber 并展开（默认预算），返回该层的 [`LayerX2`]。
+    fn layer_x2(text: &str) -> LayerX2 {
+        use copperlens_formats::gerber;
+        use copperlens_geom::expand::{expand_layer, ExpandBudget};
+        use copperlens_model::source::{FormatKind, NameEncoding, SourceFile, SourceFileId};
+
+        let file = SourceFile {
+            id: SourceFileId(0),
+            path: "mem.gbr".to_owned(),
+            raw_name: b"mem.gbr".to_vec(),
+            name_encoding: NameEncoding::FileSystem,
+            archive_chain: Vec::new(),
+            sha256: [0; 32],
+            bytes: text.as_bytes().to_vec(),
+            format: Some(FormatKind::Gerber),
+        };
+        let (doc, _) = gerber::parse(&file, &[]);
+        let doc = doc.expect("gerber doc");
+        let stream = doc.geometry.known().expect("geometry");
+        let expanded = expand_layer("mem.gbr", stream, &ExpandBudget::DEFAULT);
+        let items = expanded.items.known().expect("items");
+        collect_layer_x2(&doc.attrs, stream, items)
+    }
+
+    fn set(values: &[&str]) -> BTreeSet<String> {
+        names(values)
+    }
+
+    fn pin(refdes: &str, pin: &str) -> (String, String) {
+        (refdes.to_owned(), pin.to_owned())
+    }
+
+    #[test]
+    fn collect_layer_x2_empty_items() {
+        let table = AttrTable::new();
+        let stream = stream(&mut AttrTable::new(), &AttrMap::new(), &[]);
+        assert_eq!(collect_layer_x2(&table, &stream, &[]), LayerX2::default());
+    }
+
+    #[test]
+    fn collect_layer_x2_pads_nets() {
+        // 与 fixtures/handwritten/x2-snapshot/pads-nets.gbr 同构
+        let x2 = layer_x2(
+            "%FSLAX46Y46*%\n%MOMM*%\n%TA.AperFunction,SMDPad,CuDef*%\n%ADD10C,0.5*%\n\
+             %TO.C,U1*%%TO.P,U1,1*%%TO.N,A,B*%\nD10*\nX1000000Y1000000D03*\nX1200000Y1000000D03*\n\
+             %TO.P,U1,2*%%TO.N,*%\nX3000000Y1000000D03*\n\
+             %TO.C,U2*%%TO.P,U2,1*%%TO.N,N/C*%\nX5000000Y1000000D03*\n%TD*%\n\
+             %ADD12C,0.1*%\nD12*\nG01*\nX0Y0D02*\nX6000000Y0D01*\nM02*\n",
+        );
+        assert!(x2.has_object_x2);
+        assert_eq!(x2.nets, set(&["", "A", "B", "N/C"]));
+        assert_eq!(x2.components, set(&["U1", "U2"]));
+        assert_eq!(
+            x2.pins,
+            BTreeMap::from([
+                (pin("U1", "1"), set(&["A", "B"])),
+                (pin("U1", "2"), set(&[""])),
+                (pin("U2", "1"), set(&["N/C"])),
+            ])
+        );
+        assert!(x2.component_main.is_empty());
+    }
+
+    #[test]
+    fn collect_layer_x2_component_main() {
+        // 与 fixtures/handwritten/x2-snapshot/component-top.gbr 同构：ComponentMain 一次，轮廓不计
+        let x2 = layer_x2(
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Component,L1,Top*%\n\
+             %TA.AperFunction,ComponentMain*%\n%ADD10C,0.3*%\n%TO.C,U1*%%TO.CRot,90*%\nD10*\n\
+             X5000000Y5000000D03*\n%TD*%\n%TA.AperFunction,ComponentOutline,Body*%\n\
+             %ADD11C,0.1*%\n%TO.C,U1*%\nD11*\nG01*\nX4000000Y4000000D02*\n\
+             X6000000Y4000000D01*\nX6000000Y6000000D01*\nM02*\n",
+        );
+        assert!(x2.has_object_x2);
+        assert_eq!(x2.components, set(&["U1"]));
+        assert!(x2.nets.is_empty() && x2.pins.is_empty());
+        assert_eq!(x2.component_main, BTreeMap::from([("U1".to_owned(), 1)]));
+    }
+
+    #[test]
+    fn collect_layer_x2_block_flash_ignores_inner_attrs() {
+        // 块内对象自身的 .N（INNER）只在 inner_attrs 中，不计入网络
+        let x2 = layer_x2(
+            "%FSLAX46Y46*%\n%MOMM*%\n%TA.AperFunction,ComponentPad*%\n%ABD100*%\n\
+             %ADD11C,0.3*%\n%TO.N,INNER*%\nD11*\nX0Y0D03*\n%AB*%\n%TD*%\n\
+             %TO.N,OUTER*%\n%TO.P,U1,1*%\nD100*\nX2000000Y2000000D03*\nM02*\n",
+        );
+        assert_eq!(x2.nets, set(&["OUTER"]));
+        assert_eq!(x2.components, set(&["U1"]));
+        assert_eq!(x2.pins, BTreeMap::from([(pin("U1", "1"), set(&["OUTER"]))]));
     }
 
     #[test]

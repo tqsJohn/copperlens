@@ -54,6 +54,7 @@ use serde::Serialize;
 use crate::identify::{self, IdentifyInput};
 use crate::ingest::{ingest_paths, IngestError, DEFAULT_LIMITS};
 use crate::inspect::pii;
+use crate::x2::{collect_layer_x2, LayerX2};
 
 /// 层角色覆盖参数（Gerber 与 Excellon 都适用）。
 const LAYER_ROLE: &str = "layer_role";
@@ -328,13 +329,15 @@ fn bbox_in_json_range(b: BBox) -> bool {
     point_in_json_range(b.min) && point_in_json_range(b.max)
 }
 
-/// 一层几何的汇总（inspect 用）：图元包围盒并集、Dark 中心线包围盒与展开诊断。
+/// 一层几何的汇总（inspect 用）：图元包围盒并集、Dark 中心线包围盒、X2 实体与展开诊断。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerGeometry {
     /// 全部图元包围盒的并集（没有图元时为 Known(None)）；展开被阻断时为 Blocked。
     pub bbox: ResultValue<Option<BBox>>,
     /// Dark 图元中心线包围盒的并集（[`dark_centerline_bbox`]）；被阻断或没有 Dark 图元时为 None。
     pub centerline: Option<BBox>,
+    /// 行有效属性派生的 X2 实体（[`collect_layer_x2`]）；展开被阻断时为 None。
+    pub x2: Option<LayerX2>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -345,17 +348,24 @@ pub fn summarize_layers(board: &BoardModel, meter: &mut WorkMeter) -> Vec<Option
         .layers
         .iter()
         .map(|layer| {
+            // 与 expand_one 的前置条件相同：非 Gerber 层与 geometry 为 Blocked 的层不展开、不计费
+            let LayerContent::Gerber(doc) = &layer.content else {
+                return None;
+            };
+            let stream = doc.geometry.known()?;
             let expanded = expand_one(layer, meter)?;
-            let (bbox, centerline) = match &expanded.items {
+            let (bbox, centerline, x2) = match &expanded.items {
                 ResultValue::Known(items) => (
                     ResultValue::Known(items.iter().map(Item::bbox).reduce(BBox::union)),
                     dark_centerline_bbox(items),
+                    Some(collect_layer_x2(&doc.attrs, stream, items)),
                 ),
-                ResultValue::Blocked(ids) => (ResultValue::Blocked(ids.clone()), None),
+                ResultValue::Blocked(ids) => (ResultValue::Blocked(ids.clone()), None, None),
             };
             Some(LayerGeometry {
                 bbox,
                 centerline,
+                x2,
                 diagnostics: expanded.diagnostics,
             })
         })
