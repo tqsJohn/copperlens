@@ -67,7 +67,11 @@ fn run(old: &Layer, new: &Layer) -> MatchOutcome {
 }
 
 fn codes(outcome: &MatchOutcome) -> Vec<&'static str> {
-    outcome.diagnostics.iter().map(|d| d.code.as_str()).collect()
+    outcome
+        .diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect()
 }
 
 fn map(entries: &[(&str, &[&str])]) -> AttrMap {
@@ -206,15 +210,18 @@ fn multiset_leftover_is_ambiguous() {
     assert!(diags[0].resolve_with.is_empty());
     assert_eq!(diags[0].candidates.len(), 6);
     let first = &diags[0].candidates[0].interpretation;
-    assert_eq!(first["old"], format!("{}#{}.0", old.path, old.objects[0].r.object));
-    assert_eq!(first["new"], format!("{}#{}.0", new.path, new.objects[0].r.object));
+    assert_eq!(
+        first["old"],
+        format!("{}#{}.0", old.path, old.objects[0].r.object)
+    );
+    assert_eq!(
+        first["new"],
+        format!("{}#{}.0", new.path, new.objects[0].r.object)
+    );
 
     // 几何：三个同尺寸圆 flash（old 在 x = 0、1 nm，new 在 x = 2 nm）两两在 tol = 2 nm 内连成一个
     // 分量 → 歧义组的键与诊断 span 取 ObjRef 序最小的 old 对象
-    let old = layer(
-        Side::Old,
-        "%ADD10C,0.5*%\nD10*\nX1Y0D03*\nX0Y0D03*\nM02*\n",
-    );
+    let old = layer(Side::Old, "%ADD10C,0.5*%\nD10*\nX1Y0D03*\nX0Y0D03*\nM02*\n");
     let new = layer(Side::New, "%ADD10C,0.5*%\nD10*\nX2Y0D03*\nM02*\n");
     assert_eq!(match_tolerance_nm(old.lsb, new.lsb), Some(2));
     let outcome = run(&old, &new);
@@ -233,7 +240,7 @@ fn multiset_leftover_is_ambiguous() {
         .iter()
         .find(|d| d.code.as_str() == "diff_match_ambiguous")
         .expect("diff_match_ambiguous");
-    assert_eq!(diag.spans, [first.r.span.clone()]);
+    assert_eq!(diag.spans, std::slice::from_ref(&first.r.span));
     assert_eq!(diag.chosen, None);
 }
 
@@ -365,7 +372,10 @@ X1000000Y0D03*\nM02*\n";
         .iter()
         .map(|d| d.spans[0].path.as_str())
         .collect();
-    assert_eq!(paths, BTreeSet::from([old.path.as_str(), new.path.as_str()]));
+    assert_eq!(
+        paths,
+        BTreeSet::from([old.path.as_str(), new.path.as_str()])
+    );
     assert_eq!(inconsistent[0].spans[0], old.objects[0].r.span);
     // 组仍按 X2 轮处理：两侧完全相同的对被消去
     assert_eq!(outcome.matched.len(), 2);
@@ -406,7 +416,11 @@ fn nc_empty_and_missing_net_are_distinct() {
         }]
     );
     // .N 按集合比较；其余字段按有序列表
-    assert!(change(&map(&[(".N", &["A", "B", "A"])]), &map(&[(".N", &["B", "A"])])).is_empty());
+    assert!(change(
+        &map(&[(".N", &["A", "B", "A"])]),
+        &map(&[(".N", &["B", "A"])])
+    )
+    .is_empty());
     assert_eq!(
         change(&map(&[(".X", &["A", "B"])]), &map(&[(".X", &["B", "A"])])).len(),
         1
@@ -531,7 +545,10 @@ fn ls_one_geometry_tier_is_matched() {
         "%AMBOX*21,1,2,1,0,0,0*%\n%ADD20BOX*%\n%LS1.0*%\nD20*\nX0Y0D03*\nM02*\n",
     );
     assert_eq!(old.objects[0].geo, new.objects[0].geo);
-    assert_eq!(old.objects[0].geo.transform, Some(ApertureTransform::IDENTITY));
+    assert_eq!(
+        old.objects[0].geo.transform,
+        Some(ApertureTransform::IDENTITY)
+    );
     let outcome = run(&old, &new);
     assert_eq!(outcome.tier, Tier::Geometry);
     assert_eq!(

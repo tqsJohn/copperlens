@@ -12,15 +12,19 @@
 
 use std::collections::BTreeSet;
 
-use copperlens_geom::expand::{Item, ItemKind};
+use copperlens_geom::expand::{Exposure, Item, ItemKind, Shape};
 use copperlens_model::board::BoardLayer;
-use copperlens_model::graphics::{ApertureTransform, DCode, GerberDoc, Polarity};
-use copperlens_model::nm::Point;
+use copperlens_model::graphics::{
+    ApertureTransform, Arc, ArcDir, Contour, DCode, GerberDoc, GraphicsStream, Mirror, Polarity,
+    RegionValidity, Segment,
+};
+use copperlens_model::nm::{Nm, Point};
 use copperlens_model::source::Span;
 
 use super::matcher::Tier;
 use super::side::Side;
-use crate::x2::AttrMap;
+use crate::query::shape_name;
+use crate::x2::{aper_function, effective_attrs, has_object_x2, pad_key, AttrMap, EffectiveAttrs};
 
 /// 对象的行引用（与 query 行同一身份；layer 与 span.path 带侧前缀）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,12 +41,17 @@ pub struct ObjRef {
 impl ObjRef {
     /// 对象序：(layer, object, instance, span.byte_start)。
     pub fn order_key(&self) -> (&str, u64, u32, u64) {
-        todo!()
+        (
+            &self.layer,
+            self.object,
+            self.instance,
+            self.span.byte_start,
+        )
     }
 
     /// 诊断中的引用文本 `"<layer>#<object>.<instance>"`。
     pub fn label(&self) -> String {
-        todo!()
+        format!("{}#{}.{}", self.layer, self.object, self.instance)
     }
 }
 
@@ -114,22 +123,291 @@ pub struct MatchObject {
 }
 
 /// 一个 Gerber 层的匹配对象，顺序 = 展开顺序。geometry 为 Blocked 时为空。
-pub fn gerber_objects(side: Side, layer: &BoardLayer, doc: &GerberDoc, items: &[Item]) -> Vec<MatchObject> {
-    let _ = (side, layer, doc, items);
-    todo!()
+pub fn gerber_objects(
+    side: Side,
+    layer: &BoardLayer,
+    doc: &GerberDoc,
+    items: &[Item],
+) -> Vec<MatchObject> {
+    let Some(stream) = doc.geometry.known() else {
+        return Vec::new();
+    };
+    let path = side.label(&layer.path);
+    items
+        .iter()
+        .map(|item| gerber_object(&path, doc, stream, item))
+        .collect()
+}
+
+fn gerber_object(path: &str, doc: &GerberDoc, stream: &GraphicsStream, item: &Item) -> MatchObject {
+    let origin = &item.origin;
+    let EffectiveAttrs {
+        attrs,
+        inner_attrs,
+        undecodable,
+        inner_undecodable,
+    } = effective_attrs(&doc.attrs, stream, origin);
+    MatchObject {
+        r: ObjRef {
+            layer: path.to_owned(),
+            shape: shape_name(&item.shape),
+            object: u64::from(origin.object),
+            instance: origin.instance,
+            span: origin.pos.to_span(path),
+        },
+        kind: Some(origin.kind),
+        geo: shape_key(&item.shape, Some(item.polarity)),
+        x2: x2_key(origin.kind, &attrs),
+        has_object_x2: has_object_x2(&attrs) || inner_attrs.as_ref().is_some_and(has_object_x2),
+        attrs,
+        undecodable,
+        inner_attrs,
+        inner_undecodable,
+        aperture: origin.aperture,
+        center: center(item),
+    }
+}
+
+/// flash 的 X2 键：.P 优先，其次 ComponentMain 的 .C。
+fn x2_key(kind: ItemKind, attrs: &AttrMap) -> Option<X2Key> {
+    if kind != ItemKind::Flash {
+        return None;
+    }
+    if let Some((refdes, pin)) = pad_key(attrs) {
+        return Some(X2Key::Pad {
+            refdes: refdes.to_owned(),
+            pin: pin.to_owned(),
+        });
+    }
+    if aper_function(attrs) != Some("ComponentMain") {
+        return None;
+    }
+    let refdes = attrs.get(".C")?.first()?;
+    Some(X2Key::Component {
+        refdes: refdes.clone(),
+    })
+}
+
+/// 形状的几何键（规范化见 [`GeoKey`]）。
+fn shape_key(shape: &Shape, polarity: Option<Polarity>) -> GeoKey {
+    let key = |class, size_nm, points| GeoKey {
+        class,
+        size_nm,
+        points,
+        polarity,
+        transform: None,
+        extra: Vec::new(),
+    };
+    match shape {
+        Shape::Circle { center, diameter } => {
+            key(GeoClass::Circle, vec![diameter.0], vec![*center])
+        }
+        Shape::Stroke { from, to, width } => key(
+            GeoClass::Stroke,
+            vec![width.0],
+            vec![*from.min(to), *from.max(to)],
+        ),
+        Shape::ArcStroke { arc, width } => {
+            let (start, end) = match arc.dir {
+                ArcDir::Ccw => (arc.start, arc.end),
+                ArcDir::Cw => (arc.end, arc.start),
+            };
+            GeoKey {
+                extra: vec![u8::from(arc.full_circle)],
+                ..key(
+                    GeoClass::ArcStroke,
+                    vec![width.0],
+                    vec![start, end, arc.center],
+                )
+            }
+        }
+        Shape::Polygon { vertices } => {
+            key(GeoClass::Polygon, Vec::new(), rotated_from_min(vertices))
+        }
+        Shape::Region { contours, validity } => {
+            let (points, extra) = region_key(contours, *validity);
+            GeoKey {
+                extra,
+                ..key(GeoClass::Region, Vec::new(), points)
+            }
+        }
+        Shape::Group {
+            key: group,
+            at,
+            parts,
+        } => {
+            let mut extra = Vec::new();
+            put_len(&mut extra, parts.len());
+            for (exposure, part) in parts.iter() {
+                extra.push(match exposure {
+                    Exposure::On => 0,
+                    Exposure::Off => 1,
+                });
+                encode_geo(&shape_key(part, None), &mut extra);
+            }
+            GeoKey {
+                transform: Some(group.transform),
+                extra,
+                ..key(GeoClass::Group, Vec::new(), vec![*at])
+            }
+        }
+    }
+}
+
+/// 从字典序最小的顶点起旋转（最小顶点重复时取字典序最小的旋转）。
+fn rotated_from_min(vertices: &[Point]) -> Vec<Point> {
+    let Some(min) = vertices.iter().min() else {
+        return Vec::new();
+    };
+    let rotation = |i: usize| -> Vec<Point> {
+        vertices[i..]
+            .iter()
+            .chain(&vertices[..i])
+            .copied()
+            .collect()
+    };
+    (0..vertices.len())
+        .filter(|&i| vertices[i] == *min)
+        .map(rotation)
+        .min()
+        .unwrap_or_else(|| vertices.to_vec())
+}
+
+/// region 的 points（各轮廓起点、段终点、圆弧段圆心，按原顺序）与 extra（有效性、每条轮廓的段数、
+/// 段类型、圆弧方向与 full_circle）。
+fn region_key(contours: &[Contour], validity: RegionValidity) -> (Vec<Point>, Vec<u8>) {
+    let mut points = Vec::new();
+    let mut extra = vec![match validity {
+        RegionValidity::Valid => 0,
+        RegionValidity::Unclosed => 1,
+        RegionValidity::Degenerate => 2,
+    }];
+    put_len(&mut extra, contours.len());
+    for contour in contours {
+        points.push(contour.start);
+        put_len(&mut extra, contour.segments.len());
+        for segment in &contour.segments {
+            match segment {
+                Segment::Line { to } => {
+                    points.push(*to);
+                    extra.push(0);
+                }
+                Segment::Arc(arc) => {
+                    points.extend([arc.end, arc.center]);
+                    extra.extend([1, arc_dir_tag(arc), u8::from(arc.full_circle)]);
+                }
+            }
+        }
+    }
+    (points, extra)
+}
+
+fn arc_dir_tag(arc: &Arc) -> u8 {
+    match arc.dir {
+        ArcDir::Cw => 0,
+        ArcDir::Ccw => 1,
+    }
+}
+
+/// Circle 圆心、Stroke 中点，其余为包围盒中心（均向下取整）。
+fn center(item: &Item) -> Point {
+    match &item.shape {
+        Shape::Circle { center, .. } => *center,
+        Shape::Stroke { from, to, .. } => midpoint(*from, *to),
+        _ => {
+            let bbox = item.bbox();
+            midpoint(bbox.min, bbox.max)
+        }
+    }
+}
+
+fn midpoint(a: Point, b: Point) -> Point {
+    Point {
+        x: Nm(floor_mid(a.x.0, b.x.0)),
+        y: Nm(floor_mid(a.y.0, b.y.0)),
+    }
+}
+
+/// ⌊(a + b) / 2⌋，不溢出。
+fn floor_mid(a: i64, b: i64) -> i64 {
+    a.div_euclid(2) + b.div_euclid(2) + (a.rem_euclid(2) + b.rem_euclid(2)).div_euclid(2)
 }
 
 /// 键的规范字节（排序与 key_digest 用）：X2 层级且对象有 X2 键时为 `"x2"` + 键字段，否则为
 /// [`geo_bytes`]。
 pub fn key_bytes(tier: Tier, obj: &MatchObject) -> Vec<u8> {
-    let _ = (tier, obj);
-    todo!()
+    match (tier, &obj.x2) {
+        (Tier::X2, Some(key)) => {
+            let mut out = b"x2".to_vec();
+            match key {
+                X2Key::Pad { refdes, pin } => {
+                    out.push(b'P');
+                    put_str(&mut out, refdes);
+                    put_str(&mut out, pin);
+                }
+                X2Key::Component { refdes } => {
+                    out.push(b'C');
+                    put_str(&mut out, refdes);
+                }
+            }
+            out
+        }
+        _ => geo_bytes(&obj.geo),
+    }
 }
 
 /// 几何键的规范字节：`"geo"` + 定长小端编码（变长部分带长度前缀）。
 pub fn geo_bytes(geo: &GeoKey) -> Vec<u8> {
-    let _ = geo;
-    todo!()
+    let mut out = b"geo".to_vec();
+    encode_geo(geo, &mut out);
+    out
+}
+
+/// 几何键的编码：class；size（长度 + i64 LE）；points（长度 + x、y i64 LE）；polarity；transform
+/// （0，或 1 + mirror + rotation / scale 的 (mantissa i128 LE, scale u32 LE)）；extra（长度 + 字节）。
+fn encode_geo(geo: &GeoKey, out: &mut Vec<u8>) {
+    out.push(geo.class as u8);
+    put_len(out, geo.size_nm.len());
+    for size in &geo.size_nm {
+        out.extend(size.to_le_bytes());
+    }
+    put_len(out, geo.points.len());
+    for p in &geo.points {
+        out.extend(p.x.0.to_le_bytes());
+        out.extend(p.y.0.to_le_bytes());
+    }
+    out.push(match geo.polarity {
+        None => 0,
+        Some(Polarity::Dark) => 1,
+        Some(Polarity::Clear) => 2,
+    });
+    match &geo.transform {
+        None => out.push(0),
+        Some(t) => {
+            out.push(1);
+            out.push(match t.mirror {
+                Mirror::None => 0,
+                Mirror::X => 1,
+                Mirror::Y => 2,
+                Mirror::XY => 3,
+            });
+            for d in [t.rotation_deg, t.scale] {
+                out.extend(d.mantissa.to_le_bytes());
+                out.extend(d.scale.to_le_bytes());
+            }
+        }
+    }
+    put_len(out, geo.extra.len());
+    out.extend(&geo.extra);
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize) {
+    out.extend((len as u64).to_le_bytes());
+}
+
+fn put_str(out: &mut Vec<u8>, text: &str) {
+    put_len(out, text.len());
+    out.extend(text.as_bytes());
 }
 
 /// 一个属性的变化。old / new 为该侧的字段（缺失为 None）。
@@ -142,14 +420,212 @@ pub struct AttrChange {
 }
 
 /// 按属性名比较两侧属性（见模块文档与 DD-01）。
-pub fn attribute_changes(old: &AttrMap, old_undecodable: &BTreeSet<String>, new: &AttrMap, new_undecodable: &BTreeSet<String>, key: Option<&X2Key>) -> Vec<AttrChange> {
-    let _ = (old, old_undecodable, new, new_undecodable, key);
-    todo!()
+pub fn attribute_changes(
+    old: &AttrMap,
+    old_undecodable: &BTreeSet<String>,
+    new: &AttrMap,
+    new_undecodable: &BTreeSet<String>,
+    key: Option<&X2Key>,
+) -> Vec<AttrChange> {
+    let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    names
+        .into_iter()
+        .filter(|name| !(matches!(key, Some(X2Key::Component { .. })) && *name == ".C"))
+        .filter_map(|name| {
+            let (o, n) = (old.get(name), new.get(name));
+            let co = o.map(|f| compared(name, key, f));
+            let cn = n.map(|f| compared(name, key, f));
+            let undecodable = old_undecodable.contains(name) || new_undecodable.contains(name);
+            let uncertain = if co == cn {
+                // 文本相同：只有解码失败且含 U+FFFD（原字节可能不同）时输出
+                let replaced = co.iter().flatten().any(|f| f.contains('\u{FFFD}'));
+                if !(undecodable && replaced) {
+                    return None;
+                }
+                true
+            } else {
+                undecodable
+            };
+            Some(AttrChange {
+                name: name.clone(),
+                old: o.cloned(),
+                new: n.cloned(),
+                uncertain,
+            })
+        })
+        .collect()
+}
+
+/// 参与比较的字段：Pad 键时 .P 只取字段 2 起；.N 去重排序（按集合比较）；其余为有序列表。
+fn compared<'a>(name: &str, key: Option<&X2Key>, fields: &'a [String]) -> Vec<&'a str> {
+    let fields = match key {
+        Some(X2Key::Pad { .. }) if name == ".P" => fields.get(2..).unwrap_or(&[]),
+        _ => fields,
+    };
+    let mut values: Vec<&str> = fields.iter().map(String::as_str).collect();
+    if name == ".N" {
+        values.sort_unstable();
+        values.dedup();
+    }
+    values
 }
 
 /// 两个对象的属性面是否相同：attrs（按 key 规则）与 inner_attrs（key 为 None）的
 /// [`attribute_changes`] 都为空。匹配消去与字段比较共用这一判定。
 pub fn same_attributes(old: &MatchObject, new: &MatchObject, key: Option<&X2Key>) -> bool {
-    let _ = (old, new, key);
-    todo!()
+    let empty = AttrMap::new();
+    let old_inner = old.inner_attrs.as_ref().unwrap_or(&empty);
+    let new_inner = new.inner_attrs.as_ref().unwrap_or(&empty);
+    attribute_changes(
+        &old.attrs,
+        &old.undecodable,
+        &new.attrs,
+        &new.undecodable,
+        key,
+    )
+    .is_empty()
+        && attribute_changes(
+            old_inner,
+            &old.inner_undecodable,
+            new_inner,
+            &new.inner_undecodable,
+            None,
+        )
+        .is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc as Shared;
+
+    use copperlens_geom::expand::GroupKey;
+    use copperlens_model::graphics::{Arc, ArcDir, Contour, Segment, SrcPos};
+
+    use super::*;
+
+    fn pt(x: i64, y: i64) -> Point {
+        Point { x: Nm(x), y: Nm(y) }
+    }
+
+    fn key(shape: &Shape) -> GeoKey {
+        shape_key(shape, Some(Polarity::Dark))
+    }
+
+    #[test]
+    fn reversed_stroke_has_the_same_key() {
+        let stroke = |from, to| Shape::Stroke {
+            from,
+            to,
+            width: Nm(100),
+        };
+        let a = key(&stroke(pt(5, 0), pt(0, 7)));
+        assert_eq!(a, key(&stroke(pt(0, 7), pt(5, 0))));
+        assert_eq!(a.points, [pt(0, 7), pt(5, 0)]);
+        assert_eq!(a.size_nm, [100]);
+    }
+
+    #[test]
+    fn clockwise_arc_is_normalized_to_counterclockwise() {
+        let arc = |start, end, dir| Shape::ArcStroke {
+            arc: Arc {
+                start,
+                end,
+                center: pt(0, 0),
+                dir,
+                full_circle: false,
+            },
+            width: Nm(50),
+        };
+        let ccw = key(&arc(pt(10, 0), pt(0, 10), ArcDir::Ccw));
+        assert_eq!(ccw, key(&arc(pt(0, 10), pt(10, 0), ArcDir::Cw)));
+        assert_eq!(ccw.points, [pt(10, 0), pt(0, 10), pt(0, 0)]);
+        // 同一端点、相反方向是另一段圆弧
+        assert_ne!(ccw, key(&arc(pt(10, 0), pt(0, 10), ArcDir::Cw)));
+    }
+
+    #[test]
+    fn rotated_polygon_has_the_same_key() {
+        let square = [pt(0, 0), pt(10, 0), pt(10, 10), pt(0, 10)];
+        let a = key(&Shape::Polygon {
+            vertices: square.to_vec(),
+        });
+        let mut rotated = square.to_vec();
+        rotated.rotate_left(2);
+        assert_eq!(a, key(&Shape::Polygon { vertices: rotated }));
+        assert_eq!(a.points[0], pt(0, 0));
+        assert!(a.size_nm.is_empty() && a.transform.is_none());
+    }
+
+    #[test]
+    fn region_and_group_have_no_size() {
+        let contour = Contour {
+            start: pt(0, 0),
+            segments: vec![
+                Segment::Line { to: pt(10, 0) },
+                Segment::Arc(Arc {
+                    start: pt(10, 0),
+                    end: pt(0, 0),
+                    center: pt(5, 0),
+                    dir: ArcDir::Ccw,
+                    full_circle: false,
+                }),
+            ],
+            pos: SrcPos {
+                byte_start: 0,
+                byte_end: 0,
+                line: 1,
+                col: 1,
+            },
+        };
+        let region = key(&Shape::Region {
+            contours: vec![contour],
+            validity: RegionValidity::Valid,
+        });
+        assert_eq!(region.class, GeoClass::Region);
+        assert!(region.size_nm.is_empty());
+        // 圆弧段的圆心也在 points 中（随 align 平移、按容差比较）
+        assert_eq!(region.points, [pt(0, 0), pt(10, 0), pt(0, 0), pt(5, 0)]);
+
+        let group = key(&Shape::Group {
+            key: GroupKey {
+                aperture: DCode(10),
+                transform: ApertureTransform::IDENTITY,
+            },
+            at: pt(3, 4),
+            parts: Shared::from([(
+                Exposure::On,
+                Shape::Circle {
+                    center: pt(0, 0),
+                    diameter: Nm(8),
+                },
+            )]),
+        });
+        assert!(group.size_nm.is_empty());
+        assert_eq!(group.points, [pt(3, 4)]);
+        assert_eq!(group.transform, Some(ApertureTransform::IDENTITY));
+        // D 码不进键
+        let other = key(&Shape::Group {
+            key: GroupKey {
+                aperture: DCode(11),
+                transform: ApertureTransform::IDENTITY,
+            },
+            at: pt(3, 4),
+            parts: Shared::from([(
+                Exposure::On,
+                Shape::Circle {
+                    center: pt(0, 0),
+                    diameter: Nm(8),
+                },
+            )]),
+        });
+        assert_eq!(group, other);
+    }
+
+    #[test]
+    fn floor_mid_rounds_down() {
+        assert_eq!(floor_mid(1, 0), 0);
+        assert_eq!(floor_mid(-1, 0), -1);
+        assert_eq!(floor_mid(i64::MAX, i64::MAX), i64::MAX);
+        assert_eq!(floor_mid(i64::MIN, i64::MIN), i64::MIN);
+    }
 }
