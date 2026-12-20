@@ -458,6 +458,87 @@ fn annular_ring_gap_ring_stays_without_pad() {
     assert_eq!(diags(&out, "measure_hole_without_pad").len(), 1, "{out}");
 }
 
+/// 带孔焊盘的孔内另有一个带孔焊盘：内层整个在被填实的孔内，不是边界，环宽仍约 0.4 mm（CORR-OWN-001，ISS-20261220-006）。
+#[test]
+fn annular_ring_shape_inside_filled_hole_is_ignored() {
+    assert_hole_pad_measured(
+        "%ADD10C,1.6X0.8*%\n%ADD12C,0.6X0.4*%\nD10*\nX0Y0D03*\nD12*\nX0Y0D03*\n",
+        "boolean_e6",
+    );
+}
+
+/// 三层嵌套带孔焊盘：被填实孔内的形状自身带孔、孔内还有带孔形状，全部丢弃（CORR-OWN-001）。
+#[test]
+fn annular_ring_nested_hole_pads_inside_filled_hole_are_ignored() {
+    assert_hole_pad_measured(
+        "%ADD10C,1.6X0.8*%\n%ADD12C,0.6X0.4*%\n%ADD13C,0.3X0.24*%\nD10*\nX0Y0D03*\nD12*\nX0Y0D03*\nD13*\nX0Y0D03*\n",
+        "boolean_e6",
+    );
+}
+
+/// 被填实孔内不含孔心的偏心实心小盘（包围盒含孔心、整个在孔内）同样丢弃（CORR-OWN-001）。
+#[test]
+fn annular_ring_offset_disk_inside_filled_hole_is_ignored() {
+    assert_hole_pad_measured(
+        "%ADD10C,1.6X0.8*%\n%ADD14C,0.2*%\nD10*\nX0Y0D03*\nD14*\nX85000Y85000D03*\n",
+        "boolean_e6",
+    );
+}
+
+/// 外层间隙环（Foreign）套着带孔焊盘：owner 是内层，内层不被丢弃，环宽约 0.4 mm（CORR-OWN-001 守护）。
+#[test]
+fn annular_ring_gap_ring_around_hole_pad_measures_inner() {
+    assert_hole_pad_measured(
+        "%ADD15C,2.4X2.0*%\n%ADD10C,1.6X0.8*%\nD15*\nX0Y0D03*\nD10*\nX0Y0D03*\n",
+        "boolean_e6",
+    );
+}
+
+/// 外层间隙环套着整个落在 0.8 mm 钻孔内的带孔小焊盘（外径 0.6 mm）：小焊盘会被钻掉，按孔没有焊盘处理
+/// （CORR-OWN-001 / UD-1，ISS-20261220-007 的 own1-gap-inner）。
+#[test]
+fn annular_ring_pad_hole_inside_drill_stays_without_pad() {
+    let dir = scratch();
+    let pad = write(
+        dir.path(),
+        "pad.gbr",
+        &copper("%ADD16C,1.6X1.0*%\n%ADD12C,0.6X0.4*%\nD16*\nX0Y0D03*\nD12*\nX0Y0D03*\n"),
+    );
+    let holes = write(
+        dir.path(),
+        "pth.drl",
+        &drill(Some("Plated,1,2,PTH"), &[(1, "0.800")], &[(1, "X0.0Y0.0")]),
+    );
+    let out = measure(&[pad, holes]);
+    let ring = &out["data"]["annular_ring"];
+    assert_eq!(ring["plated"], no_measured_holes(), "{out}");
+    assert_eq!(ring["per_layer"][0]["hole_count"], 0, "{out}");
+    assert_eq!(diags(&out, "measure_hole_without_pad").len(), 1, "{out}");
+}
+
+/// 带孔小焊盘外径恰为钻孔直径（0.8 mm）：计入偏差后不能证明整个在钻孔内，仍出数且区间含 0（UD-1 保守方向守护）。
+#[test]
+fn annular_ring_pad_hole_touching_drill_is_measured() {
+    let dir = scratch();
+    let pad = write(
+        dir.path(),
+        "pad.gbr",
+        &copper("%ADD16C,1.6X1.0*%\n%ADD12C,0.8X0.4*%\nD16*\nX0Y0D03*\nD12*\nX0Y0D03*\n"),
+    );
+    let holes = write(
+        dir.path(),
+        "pth.drl",
+        &drill(Some("Plated,1,2,PTH"), &[(1, "0.800")], &[(1, "X0.0Y0.0")]),
+    );
+    let out = measure(&[pad, holes]);
+    let ring = &out["data"]["annular_ring"];
+    let (lower, _, upper) = interval(&ring["plated"]);
+    assert!(lower <= 0 && 0 <= upper, "[{lower}, {upper}] {out}");
+    assert_eq!(ring["plated"]["bound_kind"], "empirical", "{out}");
+    assert_eq!(ring["per_layer"][0]["hole_count"], 1, "{out}");
+    assert!(diags(&out, "measure_hole_without_pad").is_empty(), "{out}");
+}
+
 #[test]
 fn uncertain_lower_below_1um() {
     let dir = scratch();
