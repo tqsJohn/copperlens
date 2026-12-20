@@ -7,13 +7,14 @@
 //! - 体：`T<n>C<d>` 定义并选用 tool（无头文件与内联定义）；`%` / M95 为空操作（PADS、Fritzing 的
 //!   首行 `%`）；M48 重新进入头；M30 之后的内容不再扫描；
 //! - 只有整行注释参与结构化提取，`;` 与关键字之间允许空白（KiCad 写 `; FORMAT={`），关键字与取值
-//!   的文法严格：`#@! TF.*`（FileAttribute）/ `#@! TA.AperFunction` / `#@! TD`（Source::XncAttribute）、
+//!   的文法严格：`#@! TF.*`（FileAttribute）/ `#@! TA.*` / `#@! TD`（Source::XncAttribute；TA 字典原值
+//!   快照到随后定义的 tool）/ `#@! TO.*`（不支持，发 excellon_object_attribute_ignored）、
 //!   `FILE_FORMAT=<i>:<d>` 与 `FORMAT={…}`（Source::GeneratorComment）、`TYPE=PLATED|NON_PLATED`、
 //!   `T<n> Holesize …`；其他注释（含 Eagle 头部 `;…*%`）只是说明文字，不参与格式，也不产生诊断。
 
 use std::collections::BTreeMap;
 
-use copperlens_model::attrs::FileAttribute;
+use copperlens_model::attrs::{Attribute, FileAttribute};
 use copperlens_model::decimal::LengthUnit;
 use copperlens_model::diag::{Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX};
 use copperlens_model::drill::{DrillFunction, Plating, ZeroMode};
@@ -39,11 +40,13 @@ pub(super) struct Scan<'a> {
     pub file_attrs: Vec<FileAttribute>,
     /// `TA.AperFunction` 第三字段给出的钻孔功能（ViaDrill / ComponentDrill），按 tool 号。
     pub functions: BTreeMap<u32, DrillFunction>,
+    /// tool 定义时 `TA.*` 字典的原值（按名称排序），按 tool 号；字典为空的 tool 不在表中。
+    pub tool_attrs: BTreeMap<u32, Vec<Attribute>>,
     /// 不含 `.` 且不全为 0 的坐标数字串的位数分布。
     pub digits: DigitStats,
     /// 第一条依赖格式的语句（tool 定义或坐标）。
     pub first_dependent: Option<SrcPos>,
-    /// 扫描阶段的诊断：incremental_mode、unknown_command、end_missing。
+    /// 扫描阶段的诊断：incremental_mode、unknown_command、end_missing、object_attribute_ignored。
     pub diags: Vec<Diagnostic>,
 }
 
@@ -66,12 +69,14 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             claims: Vec::new(),
             file_attrs: Vec::new(),
             functions: BTreeMap::new(),
+            tool_attrs: BTreeMap::new(),
             digits: DigitStats::default(),
             first_dependent: None,
             diags: Vec::new(),
         },
         aper_plating: None,
         aper_function: None,
+        aper_attrs: BTreeMap::new(),
         type_section: None,
         incremental: None,
         unknown: BTreeMap::new(),
@@ -99,6 +104,8 @@ struct Scanner<'a, 'p> {
     aper_plating: Option<(Plating, SrcPos)>,
     /// `TA.AperFunction` 第三字段给出的钻孔功能，作用于随后定义的 tool。
     aper_function: Option<DrillFunction>,
+    /// 当前 `TA.*` 字典：名称（带前导 "."）→ 原值字段，作用于随后定义的 tool。
+    aper_attrs: BTreeMap<String, Vec<String>>,
     /// Altium `;TYPE=` 段。
     type_section: Option<(Plating, SrcPos)>,
     /// 第一次进入增量模式的位置与次数。
@@ -190,11 +197,24 @@ impl<'a> Scanner<'a, '_> {
         self.out.decls.push(Decl { comp, source, pos });
     }
 
-    /// tool 定义：记录 TA.AperFunction 与 `;TYPE=` 段给出的镀铜线索与钻孔功能。
+    /// tool 定义：记录 TA.AperFunction 与 `;TYPE=` 段给出的镀铜线索与钻孔功能，快照当前 TA 字典。
     fn tool_def(&mut self, number: u32, diameter: &'a [u8], select: bool, pos: SrcPos) {
         self.out.first_dependent.get_or_insert(pos);
         if let Some(function) = self.aper_function {
             self.out.functions.insert(number, function);
+        }
+        if !self.aper_attrs.is_empty() {
+            // XNC 不做转义解码，undecodable 恒 false
+            let attrs = self
+                .aper_attrs
+                .iter()
+                .map(|(name, fields)| Attribute {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                    undecodable: false,
+                })
+                .collect();
+            self.out.tool_attrs.insert(number, attrs);
         }
         for (current, source, detail) in [
             (
@@ -271,8 +291,10 @@ impl<'a> Scanner<'a, '_> {
         }
     }
 
-    /// `; #@! TF.<name>,<fields>` → FileAttribute；`TA.AperFunction,Plated|NonPlated,<类型>,ViaDrill|ComponentDrill`
-    /// 的镀铜与功能作用于随后定义的 tool；`TD` / `TD.AperFunction` 清除它们。
+    /// `; #@! TF.<name>,<fields>` → FileAttribute；`TA.<name>,<fields>` 记入当前 TA 字典（原值），其中
+    /// `TA.AperFunction,Plated|NonPlated,<类型>,ViaDrill|ComponentDrill` 的镀铜与功能作用于随后定义的
+    /// tool；`TD` 清空字典与镀铜 / 功能，`TD.<name>` 只删除该项（`TD.AperFunction` 同时清除镀铜与功能）；
+    /// `TO.<name>` 不支持，只发 excellon_object_attribute_ignored（ISS-20261220-019）。
     fn attribute(&mut self, text: &[u8], pos: SrcPos) {
         let Ok(text) = std::str::from_utf8(text) else {
             return;
@@ -303,16 +325,35 @@ impl<'a> Scanner<'a, '_> {
                 source: Source::XncAttribute,
                 pos,
             });
-        } else if name == "TA.AperFunction" {
-            self.aper_plating = plating.map(|value| (value, pos));
-            self.aper_function = match fields.get(2).map(String::as_str) {
-                Some("ViaDrill") => Some(DrillFunction::Via),
-                Some("ComponentDrill") => Some(DrillFunction::Component),
-                _ => None,
-            };
-        } else if name == "TD" || name == "TD.AperFunction" {
+        } else if let Some(attribute) = name.strip_prefix("TA.").filter(|a| !a.is_empty()) {
+            if attribute == "AperFunction" {
+                self.aper_plating = plating.map(|value| (value, pos));
+                self.aper_function = match fields.get(2).map(String::as_str) {
+                    Some("ViaDrill") => Some(DrillFunction::Via),
+                    Some("ComponentDrill") => Some(DrillFunction::Component),
+                    _ => None,
+                };
+            }
+            self.aper_attrs.insert(format!(".{attribute}"), fields);
+        } else if name == "TD" {
             self.aper_plating = None;
             self.aper_function = None;
+            self.aper_attrs.clear();
+        } else if let Some(attribute) = name.strip_prefix("TD.").filter(|a| !a.is_empty()) {
+            if attribute == "AperFunction" {
+                self.aper_plating = None;
+                self.aper_function = None;
+            }
+            self.aper_attrs.remove(&format!(".{attribute}"));
+        } else if let Some(attribute) = name.strip_prefix("TO.").filter(|a| !a.is_empty()) {
+            let message = format!(
+                "XNC object attribute TO.{attribute} is not supported and is ignored; drill holes \
+                 carry no net, component or pin attributes"
+            );
+            self.out.diags.push(
+                Diagnostic::new(ExcellonCode::ObjectAttributeIgnored, message)
+                    .with_span(pos.to_span(self.path)),
+            );
         }
     }
 
@@ -594,6 +635,42 @@ mod tests {
                      ; #@! TD\nT2C0.400\n%\nM30\n";
         assert_eq!(function_of(text, 1), Some(DrillFunction::Via));
         assert_eq!(function_of(text, 2), None);
+    }
+
+    #[test]
+    fn tool_attrs_snapshot_ta_dictionary() {
+        let text = b"M48\nMETRIC\n; #@! TA.AperFunction,Plated,PTH,ViaDrill\n\
+                     ; #@! TA.DrillTolerance,0.05,0.05\nT1C0.300\n; #@! TD.DrillTolerance\n\
+                     T2C0.400\n; #@! TD\nT3C0.500\n%\nM30\n";
+        let scan = scan_text(text);
+        let attr = |name: &str, fields: &[&str]| Attribute {
+            name: name.to_owned(),
+            fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+            undecodable: false,
+        };
+        assert_eq!(
+            scan.tool_attrs.get(&1),
+            Some(&vec![
+                attr(".AperFunction", &["Plated", "PTH", "ViaDrill"]),
+                attr(".DrillTolerance", &["0.05", "0.05"]),
+            ])
+        );
+        assert_eq!(
+            scan.tool_attrs.get(&2),
+            Some(&vec![attr(".AperFunction", &["Plated", "PTH", "ViaDrill"])])
+        );
+        // TD 清空字典：没有属性的 tool 不在表中
+        assert_eq!(scan.tool_attrs.get(&3), None);
+        assert_eq!(function_of(text, 2), Some(DrillFunction::Via));
+        assert_eq!(function_of(text, 3), None);
+    }
+
+    #[test]
+    fn object_attribute_is_ignored_with_warning() {
+        let scan = scan_text(b"M48\nMETRIC\nT1C0.300\n%\nT1\n; #@! TO.N,GND\nX1.0Y1.0\nM30\n");
+        let codes: Vec<&str> = scan.diags.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, ["excellon_object_attribute_ignored"]);
+        assert!(scan.tool_attrs.is_empty());
     }
 
     #[test]

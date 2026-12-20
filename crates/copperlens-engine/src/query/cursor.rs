@@ -1,8 +1,10 @@
 //! 不透明游标 `"c1.<offset：16 位十六进制>.<查询指纹：16 位十六进制>"`。
 //!
 //! 指纹 = SHA-256(规范化查询) 的前 8 字节：输入文件（path 与 sha256，按 path 排序）、覆盖参数
-//! （排序）、layer、role、bbox、aperture、tool（均为去重排序后的规范值），不含 limit 与游标本身。
-//! 输入文件或过滤条件变化后旧游标被拒绝，而不是续读出不一致的结果。
+//! （排序）、layer、role、bbox、aperture、tool（均为去重排序后的规范值），不含 limit 与游标本身；
+//! X2 过滤（net / component / pin / aper_function）任一非空时才在其后追加 "x2" 与四组值，全空时不写入
+//! 任何字节，所以改动前发出的游标继续有效。输入文件或过滤条件变化后旧游标被拒绝，而不是续读出不一致
+//! 的结果。编码、解码与哈希辅助函数供 diff 分页复用（diff 用自己的指纹前缀串）。
 
 use copperlens_model::board::BoardModel;
 use copperlens_model::source::FileOverride;
@@ -15,17 +17,17 @@ const VERSION: &str = "c1";
 
 /// 解码后的游标。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Cursor {
+pub(crate) struct Cursor {
     pub offset: u64,
     pub fingerprint: String,
 }
 
-pub(super) fn encode(offset: u64, fingerprint: &str) -> String {
+pub(crate) fn encode(offset: u64, fingerprint: &str) -> String {
     format!("{VERSION}.{offset:016x}.{fingerprint}")
 }
 
 /// 解码失败 → invalid_args（与指纹不符同一条消息）。
-pub(super) fn decode(text: &str) -> Result<Cursor, CommandError> {
+pub(crate) fn decode(text: &str) -> Result<Cursor, CommandError> {
     let mut parts = text.split('.');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(VERSION), Some(offset), Some(fingerprint), None)
@@ -41,7 +43,7 @@ pub(super) fn decode(text: &str) -> Result<Cursor, CommandError> {
     }
 }
 
-pub(super) fn mismatch() -> CommandError {
+pub(crate) fn mismatch() -> CommandError {
     CommandError::invalid_args("cursor does not match this query")
 }
 
@@ -99,6 +101,21 @@ pub(super) fn query_fingerprint(
             hasher.update(code.to_le_bytes());
         }
     }
+    // 全空时不写入任何字节：指纹与改动前相同
+    if filter.filters_x2() {
+        put_str(&mut hasher, "x2");
+        for set in [
+            &filter.net,
+            &filter.component,
+            &filter.pin,
+            &filter.aper_function,
+        ] {
+            put_len(&mut hasher, set.len());
+            for v in set {
+                put_str(&mut hasher, v);
+            }
+        }
+    }
 
     hasher.finalize()[..8]
         .iter()
@@ -107,11 +124,11 @@ pub(super) fn query_fingerprint(
 }
 
 /// 长度前缀（u64 小端），使拼接无歧义。
-fn put_len(hasher: &mut Sha256, len: usize) {
+pub(crate) fn put_len(hasher: &mut Sha256, len: usize) {
     hasher.update((len as u64).to_le_bytes());
 }
 
-fn put_str(hasher: &mut Sha256, text: &str) {
+pub(crate) fn put_str(hasher: &mut Sha256, text: &str) {
     put_len(hasher, text.len());
     hasher.update(text.as_bytes());
 }

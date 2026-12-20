@@ -142,3 +142,83 @@ fn query_cli_json_equals_mcp_text() {
     );
     assert_eq!(envelope(&mismatch)["error_code"], "invalid_args");
 }
+
+#[test]
+fn query_x2_filters_cli_mcp() {
+    let kicad = fixture("generated/packages/kicad-style.zip");
+    let text = assert_parity(
+        &["query", &kicad, "--net", "GND"],
+        "pcb_query",
+        json!({"inputs": [kicad], "net": ["GND"]}),
+    );
+    let out = envelope(&text);
+    let data = &out["data"];
+    assert!(data["total"].as_u64().expect("total") >= 1, "{text}");
+    for row in data["rows"].as_array().expect("rows") {
+        let nets = row["attrs"][".N"].as_array().expect(".N");
+        assert!(nets.contains(&json!("GND")), "{row}");
+    }
+    let unavailable = data["x2_unavailable_layers"]
+        .as_array()
+        .expect("x2_unavailable_layers");
+    assert!(
+        unavailable.contains(&json!({
+            "path": "kicad-style.zip!/board-PTH.drl",
+            "reason": "excellon_no_object_attributes"
+        })),
+        "{text}"
+    );
+
+    assert_parity(
+        &["query", &kicad, "--pin", "U1:1"],
+        "pcb_query",
+        json!({"inputs": [kicad], "pin": ["U1:1"]}),
+    );
+    assert_parity(
+        &["query", &kicad, "--component", "U1"],
+        "pcb_query",
+        json!({"inputs": [kicad], "component": ["U1"]}),
+    );
+    assert_parity(
+        &["query", &kicad, "--aper-function", "ViaDrill"],
+        "pcb_query",
+        json!({"inputs": [kicad], "aper_function": ["ViaDrill"]}),
+    );
+
+    // 带 X2 过滤的分页与续页
+    let first = assert_parity(
+        &["query", &kicad, "--net", "GND", "--limit", "2"],
+        "pcb_query",
+        json!({"inputs": [kicad], "net": ["GND"], "limit": 2}),
+    );
+    let cursor = envelope(&first)["data"]["next_cursor"]
+        .as_str()
+        .expect("GND spans more than one page of 2")
+        .to_owned();
+    let second = assert_parity(
+        &[
+            "query", &kicad, "--net", "GND", "--limit", "2", "--cursor", &cursor,
+        ],
+        "pcb_query",
+        json!({"inputs": [kicad], "net": ["GND"], "limit": 2, "cursor": cursor}),
+    );
+    assert_eq!(envelope(&second)["ok"], true);
+
+    // 改动前发出的游标（基线 golden query-kicad-style-copper-top）仍有效
+    let old = "c1.0000000000000005.658dc808fec561bd";
+    let text = assert_parity(
+        &[
+            "query",
+            &kicad,
+            "--role",
+            "copper_top",
+            "--limit",
+            "5",
+            "--cursor",
+            old,
+        ],
+        "pcb_query",
+        json!({"inputs": [kicad], "role": ["copper_top"], "limit": 5, "cursor": old}),
+    );
+    assert_eq!(envelope(&text)["data"]["returned"], 5);
+}

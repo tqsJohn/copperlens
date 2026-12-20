@@ -53,6 +53,10 @@ fn request(inputs: &[PathBuf]) -> QueryRequest {
         bbox: None,
         aperture: Vec::new(),
         tool: Vec::new(),
+        net: Vec::new(),
+        component: Vec::new(),
+        pin: Vec::new(),
+        aper_function: Vec::new(),
         limit: 1000,
         cursor: None,
     }
@@ -224,8 +228,9 @@ fn rows_are_deterministic() {
     assert_eq!(query_text(&req), query_text(&req));
 }
 
+/// 钻孔行 attrs 为 tool 定义时的 XNC TA 原值（S3 TASK-003 起；TASK-001 中暂为 {}）。
 #[test]
-fn drill_rows_have_kind_and_empty_attrs() {
+fn drill_rows_have_kind_and_tool_attrs() {
     let kicad = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/generated/packages/kicad-style.zip");
     let out = query(&request(&[kicad]));
@@ -237,7 +242,17 @@ fn drill_rows_have_kind_and_empty_attrs() {
     for row in &drills {
         assert!(row["kind"] == "hole" || row["kind"] == "slot", "{row}");
         assert_eq!(row["kind"], row["shape"], "{row}");
-        assert_eq!(row["attrs"], json!({}), "{row}");
+        let function = match (row["layer"].as_str(), row["tool"].as_str()) {
+            (Some("kicad-style.zip!/board-PTH.drl"), Some("T01")) => ["Plated", "PTH", "ViaDrill"],
+            (Some("kicad-style.zip!/board-PTH.drl"), Some("T02")) => {
+                ["Plated", "PTH", "ComponentDrill"]
+            }
+            (Some("kicad-style.zip!/board-NPTH.drl"), Some("T01")) => {
+                ["NonPlated", "NPTH", "ComponentDrill"]
+            }
+            _ => panic!("unexpected drill row {row}"),
+        };
+        assert_eq!(row["attrs"], json!({".AperFunction": function}), "{row}");
         assert_eq!(row["inner_attrs"], Value::Null, "{row}");
     }
 }

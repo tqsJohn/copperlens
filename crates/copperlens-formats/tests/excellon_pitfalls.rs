@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use copperlens_formats::excellon::plating::unknown_plating_diagnostic;
 use copperlens_formats::excellon::sidecar::hints_from_package;
 use copperlens_formats::excellon::{apply_hints, parse, rerank_with_geometry};
-use copperlens_model::attrs::FileAttribute;
+use copperlens_model::attrs::{Attribute, FileAttribute};
 use copperlens_model::decimal::LengthUnit;
 use copperlens_model::diag::{
     Candidate, Confidence, ConsequenceValue, Diagnostic, Severity, Stance,
 };
 use copperlens_model::drill::{
-    DrillDoc, DrillSlot, ExcellonFormat, FormatHint, NumberFormat, Plating, SlotPath, ToolCounts,
-    ZeroMode,
+    DrillDoc, DrillFunction, DrillSlot, ExcellonFormat, FormatHint, NumberFormat, Plating,
+    SlotPath, ToolCounts, ZeroMode,
 };
 use copperlens_model::graphics::{ArcDir, BBox, Segment};
 use copperlens_model::nm::{Nm, Point};
@@ -928,4 +928,54 @@ fn format_comment_with_space_after_semicolon() {
         .iter()
         .all(|p| p.source == Source::GeneratorComment));
     assert_eq!(points(&doc), [pt(12_500_000, 5_000_000)]);
+}
+
+fn attribute(name: &str, fields: &[&str]) -> Attribute {
+    Attribute {
+        name: name.to_owned(),
+        fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+        undecodable: false,
+    }
+}
+
+#[test]
+fn xnc_tool_attributes_keep_raw_values() {
+    // TA.DrillTolerance 原值保留（不进 measure / audit）；TD.<name> 只删除该项
+    let text = "M48\nMETRIC\n; #@! TA.AperFunction,Plated,PTH,ViaDrill\n\
+                ; #@! TA.DrillTolerance,0.05,0.05\nT1C0.300\n; #@! TD.DrillTolerance\nT2C0.400\n%\n\
+                T1\nX1.0Y1.0\nT2\nX2.0Y2.0\nM30\n";
+    let (doc, diags) = run(&source("xnc-ta.drl", text.as_bytes()), &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(
+        doc.tools[&1].attrs,
+        [
+            attribute(".AperFunction", &["Plated", "PTH", "ViaDrill"]),
+            attribute(".DrillTolerance", &["0.05", "0.05"]),
+        ]
+    );
+    assert_eq!(doc.tools[&1].function, Some(DrillFunction::Via));
+    assert_eq!(
+        doc.tools[&2].attrs,
+        [attribute(".AperFunction", &["Plated", "PTH", "ViaDrill"])]
+    );
+    assert_eq!(doc.tools[&2].function, Some(DrillFunction::Via));
+}
+
+#[test]
+fn xnc_object_attribute_is_ignored_with_warning() {
+    let plain = "M48\nMETRIC\nT1C0.300\n%\nT1\nX1.0Y1.0\nX2.0Y2.0\nM30\n";
+    let with_to = "M48\nMETRIC\nT1C0.300\n%\nT1\n; #@! TO.N,GND\nX1.0Y1.0\nX2.0Y2.0\nM30\n";
+    let (base, base_diags) = run(&source("plain.drl", plain.as_bytes()), &[]);
+    assert!(base_diags.is_empty(), "{:?}", codes(&base_diags));
+    let (doc, diags) = run(&source("xnc-to.drl", with_to.as_bytes()), &[]);
+    assert_eq!(codes(&diags), ["excellon_object_attribute_ignored"]);
+    let diag = only(&diags, "excellon_object_attribute_ignored");
+    assert_eq!(diag.severity, Severity::Warning);
+    assert_eq!(diag.spans[0].line, 6);
+    // 孔位与 tool 不受影响（源码位置随插入的注释行后移）
+    assert_eq!(points(&doc), points(&base));
+    assert_eq!(doc.counts, base.counts);
+    assert_eq!(doc.tools.len(), 1);
+    assert_eq!(doc.tools[&1].diameter, base.tools[&1].diameter);
+    assert!(doc.tools[&1].attrs.is_empty());
 }

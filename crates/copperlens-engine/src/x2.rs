@@ -12,11 +12,16 @@
 //! 属性值是单文件内的原始值（已按 GS 解码、未脱敏）；AttrSetId 与 D 码只在单个文件内有效，跨文件
 //! 只比较 [`AttrMap`] 内容。解码失败的字段保留原文，其属性名记入 [`EffectiveAttrs::undecodable`]
 //! （UD-09：比较结果为 uncertain）。输出前用 [`redacted`] 脱敏；过滤与计数用原始值。
+//!
+//! Excellon 钻孔行的属性是 tool 定义时 XNC `TA.*` 的原值（[`drill_attrs`]，不做转义解码）；XNC
+//! `.AperFunction` 的字段为 `Plated|NonPlated,<类型>,<功能>`，功能与镀铜分别用 [`xnc_aper_function`]
+//! 与 [`xnc_plating`] 取，与 Gerber 的 [`aper_function`]（字段 0）不同。
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_geom::expand::{ItemKind, ItemOrigin};
 use copperlens_model::attrs::{AttrSetId, AttrTable};
+use copperlens_model::drill::Tool;
 use copperlens_model::graphics::{DCode, GraphicsStream};
 use copperlens_model::source::Span;
 
@@ -126,6 +131,26 @@ pub fn component_refs(attrs: &AttrMap) -> Vec<&str> {
 
 /// Gerber 的 .AperFunction（字段 0）。
 pub fn aper_function(attrs: &AttrMap) -> Option<&str> {
+    attrs.get(".AperFunction")?.first().map(String::as_str)
+}
+
+/// Excellon 钻孔行的属性：tool 定义时 XNC `TA.*` 的原值；tool 未定义时为空。
+pub fn drill_attrs(tool: Option<&Tool>) -> AttrMap {
+    tool.map_or_else(AttrMap::new, |tool| {
+        tool.attrs
+            .iter()
+            .map(|a| (a.name.clone(), a.fields.clone()))
+            .collect()
+    })
+}
+
+/// Excellon 的 .AperFunction 功能字段（字段 2，XNC `Plated|NonPlated,<类型>,<功能>`，如 ViaDrill）。
+pub fn xnc_aper_function(attrs: &AttrMap) -> Option<&str> {
+    attrs.get(".AperFunction")?.get(2).map(String::as_str)
+}
+
+/// Excellon 的 .AperFunction 镀铜字段（字段 0：Plated | NonPlated，原值）。
+pub fn xnc_plating(attrs: &AttrMap) -> Option<&str> {
     attrs.get(".AperFunction")?.first().map(String::as_str)
 }
 
@@ -324,6 +349,15 @@ mod tests {
             Some("ViaPad")
         );
         assert_eq!(aper_function(&AttrMap::new()), None);
+
+        let xnc = map(&[(".AperFunction", &["NonPlated", "NPTH", "ComponentDrill"])]);
+        assert_eq!(xnc_aper_function(&xnc), Some("ComponentDrill"));
+        assert_eq!(xnc_plating(&xnc), Some("NonPlated"));
+        let short = map(&[(".AperFunction", &["Plated", "PTH"])]);
+        assert_eq!(xnc_aper_function(&short), None);
+        assert_eq!(xnc_plating(&short), Some("Plated"));
+        assert_eq!(xnc_plating(&AttrMap::new()), None);
+        assert!(drill_attrs(None).is_empty());
     }
 
     #[test]

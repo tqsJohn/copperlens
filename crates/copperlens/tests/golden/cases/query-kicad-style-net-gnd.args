@@ -1,0 +1,5 @@
+query
+{fixtures}/generated/packages/kicad-style.zip
+--net
+GND
+--json

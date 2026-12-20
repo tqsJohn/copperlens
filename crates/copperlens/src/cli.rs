@@ -150,6 +150,18 @@ pub struct QueryArgs {
     pub aperture: Vec<String>,
     #[arg(long, action = ArgAction::Append, help = help("query", "tool"))]
     pub tool: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "net"))]
+    pub net: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "component"))]
+    pub component: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "pin"))]
+    pub pin: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "aper_function"))]
+    pub aper_function: Vec<String>,
     #[arg(long, default_value = "100", allow_negative_numbers = true,
           help = help("query", "limit"))]
     pub limit: i64,
@@ -335,6 +347,10 @@ impl CliCommand {
                 }
                 v.insert("aperture", ArgValue::Texts(a.aperture));
                 v.insert("tool", ArgValue::Texts(a.tool));
+                v.insert("net", ArgValue::Texts(a.net));
+                v.insert("component", ArgValue::Texts(a.component));
+                v.insert("pin", ArgValue::Texts(a.pin));
+                v.insert("aper_function", ArgValue::Texts(a.aper_function));
                 v.insert("limit", ArgValue::Int(a.limit));
                 if let Some(cursor) = a.cursor {
                     v.insert("cursor", ArgValue::Text(cursor));

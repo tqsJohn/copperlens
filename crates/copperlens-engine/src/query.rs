@@ -8,6 +8,16 @@
 //! - 过滤：同一条件内任一值匹配即可，空表示不过滤，不同条件之间为 AND。layer 与 path 逐字节相等；
 //!   role 为 LayerRole 的 snake 名（未知名 → invalid_args）；bbox 与行包围盒相交（共享边也算）；
 //!   aperture 只匹配 Gerber 行（"D10" 与 "D010" 按整数归一），tool 只匹配钻孔行（"T1" / "T01" 归一）；
+//! - X2 过滤（net / component / pin / aper_function）按原始（未脱敏）属性值精确、区分大小写匹配，只看
+//!   行 attrs、不看 inner_attrs，没有该属性的行不命中：net 为 .N 任一字段；component 为 .C 或 .P 的
+//!   位号；pin 为 .P 的位号（该元件全部焊盘）或 "位号:焊盘号" 拼接串；aper_function 对 Gerber 行比较
+//!   .AperFunction 字段 0，对钻孔行比较 tool 的 XNC TA.AperFunction 功能字段（字段 2）或镀铜字段
+//!   （字段 0：Plated / NonPlated）。钻孔没有对象属性，net / component / pin 过滤下恒不命中；
+//! - x2_absent_layers / x2_unavailable_layers：只在 net / component / pin 任一非空时填充（否则为 []），
+//!   按层序。前者为选中的、图元已知的 Gerber 层中没有任何图元（attrs 或 inner_attrs）带对象级 X2
+//!   （.N / .P / .C*）的层 path；后者为选中的 Excellon 层，原因 excellon_no_object_attributes（XNC TO
+//!   不支持，ISS-20261220-019）。过滤结果为空时由这两个列表说明原因，而不是静默为空
+//!   （ISS-20261220-017）；
 //! - 排序：层按叠层顺序（Blocked 时按 path），层内按展开顺序（Excellon 先 hits 后 slots）；
 //! - 分页：limit 1–1000；游标 `"c1.<offset>.<查询指纹>"`，指纹覆盖输入文件、覆盖参数与全部过滤条件
 //!   （不含 limit 与游标），对不上 → invalid_args "cursor does not match this query"；最后一页
@@ -15,11 +25,11 @@
 //! - 行的 X2 字段：kind 为 Gerber 对象种类（flash / draw / arc / region，块 flash 内取最内层对象）或
 //!   钻孔的 hole / slot；attrs 为有效属性（[`crate::x2::effective_attrs`]：flash / draw / arc 为
 //!   aperture TA ∪ 对象 TO、同名取 TO，region 为自身属性集，块 flash 内图元为最外层块 aperture 的 TA
-//!   ∪ 最外层块 flash 的 TO），钻孔行暂为 {}；inner_attrs 只对块 flash 内图元给出最内层对象自身的
-//!   属性集，其余为 null。属性值按 inspect 同一套规则 PII 脱敏为 `"<redacted>"`（键名不脱敏），
+//!   ∪ 最外层块 flash 的 TO），钻孔行为 tool 定义时的 XNC TA 原值（[`crate::x2::drill_attrs`]）；
+//!   inner_attrs 只对块 flash 内图元给出最内层对象自身的属性集，其余为 null。属性值按 inspect 同一套规则 PII 脱敏为 `"<redacted>"`（键名不脱敏），
 //!   有替换时每层一条 layer_pii_redacted；脱敏只针对本页物化的行，翻页时该诊断可能不同。
 
-mod cursor;
+pub(crate) mod cursor;
 mod rows;
 
 pub use rows::shape_name;
@@ -49,6 +59,8 @@ struct QueryData {
     truncated: bool,
     rows: Vec<rows::QueryRow>,
     skipped_layers: Vec<SkippedLayer>,
+    x2_absent_layers: Vec<String>,
+    x2_unavailable_layers: Vec<X2Unavailable>,
 }
 
 /// 无法产生行的层及阻断它的诊断。
@@ -58,7 +70,14 @@ struct SkippedLayer {
     blocked_by: Vec<DiagId>,
 }
 
-/// 规范化后的过滤条件（去重、排序；D 码与刀具号为整数）。
+/// net / component / pin 过滤下无法提供对象属性的层及原因。
+#[derive(Debug, Serialize)]
+struct X2Unavailable {
+    path: String,
+    reason: &'static str,
+}
+
+/// 规范化后的过滤条件（去重、排序；D 码与刀具号为整数；X2 过滤值原样，不校验）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Filter {
     layer: BTreeSet<String>,
@@ -66,6 +85,10 @@ struct Filter {
     bbox: Option<BBox>,
     aperture: BTreeSet<u32>,
     tool: BTreeSet<u32>,
+    net: BTreeSet<String>,
+    component: BTreeSet<String>,
+    pin: BTreeSet<String>,
+    aper_function: BTreeSet<String>,
 }
 
 impl Filter {
@@ -95,7 +118,21 @@ impl Filter {
             }),
             aperture: codes("aperture", 'D', "D10", &req.aperture)?,
             tool: codes("tool", 'T', "T01", &req.tool)?,
+            net: req.net.iter().cloned().collect(),
+            component: req.component.iter().cloned().collect(),
+            pin: req.pin.iter().cloned().collect(),
+            aper_function: req.aper_function.iter().cloned().collect(),
         })
+    }
+
+    /// net / component / pin 任一非空：需要对象级 X2 属性。
+    fn needs_object_x2(&self) -> bool {
+        !(self.net.is_empty() && self.component.is_empty() && self.pin.is_empty())
+    }
+
+    /// 任一 X2 过滤非空。
+    fn filters_x2(&self) -> bool {
+        self.needs_object_x2() || !self.aper_function.is_empty()
     }
 }
 
@@ -168,6 +205,8 @@ pub fn run(req: &QueryRequest) -> Result<CommandOutput, CommandError> {
         next_cursor,
         rows: page.rows,
         skipped_layers: page.skipped,
+        x2_absent_layers: page.x2_absent,
+        x2_unavailable_layers: page.x2_unavailable,
     };
     sort_diagnostics(&mut diagnostics);
     assign_ids(&mut diagnostics);

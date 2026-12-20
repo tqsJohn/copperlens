@@ -398,7 +398,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         mcp_tool_name: Some("pcb_query"),
         summary: "List the graphical objects of a fabrication package (Gerber flashes, draws, \
                   arcs, regions; drill hits and slots) as rows, filtered by layer, role, \
-                  bounding box, aperture and tool, with cursor pagination.",
+                  bounding box, aperture and tool, and by X2 net, component, pin and aperture \
+                  function, with cursor pagination.",
         args: &[
             INPUTS,
             flag(
@@ -432,6 +433,35 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                 "Only drill rows of these tools, e.g. T01 (T1, T01 and T001 are the same). \
                  Repeatable.",
             ),
+            flag(
+                "net",
+                ArgType::StringList,
+                "Only rows whose net attribute (.N, any of its values) equals one of these names \
+                 exactly (case-sensitive; \"\" and N/C are ordinary values). Excellon holes have \
+                 no net and never match; such layers are listed in x2_unavailable_layers. \
+                 Repeatable.",
+            ),
+            flag(
+                "component",
+                ArgType::StringList,
+                "Only rows whose component reference (.C, or the reference of .P) equals one of \
+                 these exactly. Repeatable.",
+            ),
+            flag(
+                "pin",
+                ArgType::StringList,
+                "Only pad rows (.P): a value equal to the reference matches every pin of that \
+                 component; a value equal to REFDES:PIN (reference and pin joined by ':') matches \
+                 that pin. Repeatable.",
+            ),
+            flag(
+                "aper_function",
+                ArgType::StringList,
+                "Only rows whose aperture function equals one of these exactly: the first field \
+                 of .AperFunction for Gerber rows, the function field of the tool's XNC \
+                 TA.AperFunction for drill rows (e.g. SMDPad, ViaDrill); for drill rows its \
+                 plating field (Plated, NonPlated) also matches. Repeatable.",
+            ),
             ArgSpec {
                 default_json: Some("100"),
                 range: Some((1, 1000)),
@@ -459,6 +489,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         examples: &[
             "copperlens query board.zip --layer top.gbr --limit 50 --json",
             "copperlens query board.zip --bbox 0,0,10000000,5000000 --tool T01 --json",
+            "copperlens query board.zip --net GND --json",
+            "copperlens query board.zip --pin U1:1 --json",
         ],
     },
     CommandSpec {

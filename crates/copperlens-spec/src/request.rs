@@ -37,7 +37,8 @@ pub struct InspectRequest {
     pub overrides: Vec<FileOverride>,
 }
 
-/// layer / role / aperture / tool：同一条件内任一值匹配即可，空表示不过滤。
+/// layer / role / aperture / tool / net / component / pin / aper_function：同一条件内任一值匹配即可，
+/// 空表示不过滤。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryRequest {
     pub inputs: Vec<PathBuf>,
@@ -47,6 +48,11 @@ pub struct QueryRequest {
     pub bbox: Option<BBoxNm>,
     pub aperture: Vec<String>,
     pub tool: Vec<String>,
+    /// X2 过滤值（原样，按原始属性值精确、区分大小写匹配）。
+    pub net: Vec<String>,
+    pub component: Vec<String>,
+    pub pin: Vec<String>,
+    pub aper_function: Vec<String>,
     /// 1–1000，默认 100。
     pub limit: u32,
     pub cursor: Option<String>,
@@ -474,6 +480,10 @@ impl Request {
                 bbox: a.bbox("bbox")?,
                 aperture: a.texts("aperture")?,
                 tool: a.texts("tool")?,
+                net: a.texts("net")?,
+                component: a.texts("component")?,
+                pin: a.texts("pin")?,
+                aper_function: a.texts("aper_function")?,
                 limit: a.u32("limit")?,
                 cursor: a.text("cursor")?,
                 overrides: a.overrides()?,
@@ -995,6 +1005,10 @@ mod tests {
                 bbox: None,
                 aperture: vec![],
                 tool: vec![],
+                net: vec![],
+                component: vec![],
+                pin: vec![],
+                aper_function: vec![],
                 limit: 100,
                 cursor: None,
             })
@@ -1374,7 +1388,9 @@ mod tests {
             (
                 "pcb_query",
                 json!({"inputs": ["a"], "layer": ["l"], "role": ["copper_top"], "bbox": "0,0,1,1",
-                       "aperture": ["D10"], "tool": ["T01"], "limit": 5, "cursor": "c1"}),
+                       "aperture": ["D10"], "tool": ["T01"], "net": ["GND"],
+                       "component": ["U1"], "pin": ["U1:1"], "aper_function": ["SMDPad"],
+                       "limit": 5, "cursor": "c1"}),
             ),
             (
                 "pcb_measure",
@@ -1544,6 +1560,29 @@ mod tests {
             parse_pair("old:a=new:b").unwrap(),
             ("a".to_owned(), "b".to_owned())
         );
+    }
+
+    #[test]
+    fn query_x2_filters_keep_raw_values_from_both_entries() {
+        let spec = find_command("query").unwrap();
+        let mut values = ArgValues::new();
+        values.insert("inputs", ArgValue::Paths(vec![PathBuf::from("a")]));
+        values.insert("net", ArgValue::Texts(vec![String::new()]));
+        values.insert("pin", ArgValue::Texts(vec!["U1:1".to_owned()]));
+        let cli = Request::build(spec, values).unwrap();
+        let mcp = Request::from_mcp(
+            "pcb_query",
+            &args(json!({"inputs": ["a"], "net": [""], "pin": ["U1:1"]})),
+        )
+        .unwrap();
+        assert_eq!(cli, mcp);
+        let Request::Query(query) = mcp else {
+            panic!("not a query request: {mcp:?}")
+        };
+        // 空串是普通值，原样保留
+        assert_eq!(query.net, [""]);
+        assert_eq!(query.pin, ["U1:1"]);
+        assert!(query.component.is_empty() && query.aper_function.is_empty());
     }
 
     #[test]

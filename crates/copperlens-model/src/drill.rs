@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::attrs::FileAttribute;
+use crate::attrs::{Attribute, FileAttribute};
 use crate::decimal::{Decimal, LengthUnit};
 use crate::graphics::{Segment, SrcPos};
 use crate::nm::{Nm, Point};
@@ -114,6 +114,9 @@ pub struct Tool {
     pub plating: PlatingInfo,
     /// XNC `TA.AperFunction` 第三字段 ViaDrill / ComponentDrill；其余值或缺失为 None（不按孔径猜测）。
     pub function: Option<DrillFunction>,
+    /// tool 定义时 XNC `TA.*` 字典的原值：名称带前导 "."，按名称排序，字段不做转义解码
+    /// （undecodable 恒 false）；没有时为空。
+    pub attrs: Vec<Attribute>,
     pub pos: SrcPos,
 }
 
