@@ -115,6 +115,7 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
         counts_trusted: exec.counts_trusted,
         file_attrs: scan.file_attrs,
         hints: Vec::new(),
+        coord_decimals: exec.coord_decimals,
     };
     drop(index);
     (Some(doc), diags)

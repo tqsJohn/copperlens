@@ -170,4 +170,8 @@ pub struct DrillDoc {
     pub counts_trusted: bool,
     pub file_attrs: Vec<FileAttribute>,
     pub hints: Vec<FormatHint>,
+    /// 每个单位下成功解码的 X / Y 坐标数字串的最大小数位数：含小数点的串取小数点后位数，定长串取
+    /// 格式的 dec_digits；全零串（值恰为 0）不计；体中 M71 / M72 切换单位后按切换后的单位记。只供
+    /// diff 跨文件容差推导，不进入任何输出。
+    pub coord_decimals: BTreeMap<LengthUnit, u8>,
 }
