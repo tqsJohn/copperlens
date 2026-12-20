@@ -38,6 +38,17 @@ X2 属性快照时机与组合规则的 query 输出层样例（S3 TASK-004，`c
 | `component-top.gbr` | FD-03 (8)：元件层 ComponentMain / `.C` / `.CRot` |
 | `xnc-to.drl` | UD-14：XNC tool 级 TA（含 `.DrillTolerance`）保留，`TO` 被忽略并诊断 |
 
+### handwritten/diff-eco
+
+FD-03 (9) 的 ECO 包对（S3 TASK-013，`crates/copperlens/tests/parity_diff.rs` 与 `diff-eco-*` golden 依赖它们）。
+全部手写、MIT；钻孔 tool 的 `TA.AperFunction` 一律显式写出，钻孔记录只来自孔径 / 孔位变化。
+
+| 目录 | 相对 `rev-a` 的变化 |
+|------|------|
+| `rev-a/` | 基线：顶层铜焊盘 R1 / R2 / U1 与一条走线，底层铜 J1.1 + 走线 + region（网络 A），元件层、PTH / NPTH 钻孔、板框 |
+| `rev-b/` | 顶层铜 D10 / D11 互换（只换 D 码）、R1.1 网络 GND → VCC、R2 改号 R5、U1.1 移到 (30,12) mm；底层铜网络 A 改名 B（几何不变，走线 / region 只改 net 名，UD-05a）；元件层 R2 → R5、U1 移动；钻孔合并为无 `TF.FileFunction` 的 `board.drl`（tool 重排、(12,10) 孔径 0.4 → 0.5、U1 孔移动）；板框不变 |
+| `shift/` | `rev-a` 全部坐标（含板框与钻孔）平移 (+1 mm, +2 mm)，其他不变 |
+
 ## MANIFEST.tsv
 
 每个 set 目录一个，用 TAB 分隔，只用 LF，表头固定：
