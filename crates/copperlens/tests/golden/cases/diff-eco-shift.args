@@ -1,0 +1,6 @@
+diff
+--old
+{fixtures}/handwritten/diff-eco/rev-a
+--new
+{fixtures}/handwritten/diff-eco/shift
+--json

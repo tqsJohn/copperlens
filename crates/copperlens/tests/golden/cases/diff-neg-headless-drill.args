@@ -1,0 +1,6 @@
+diff
+--old
+{fixtures}/handwritten/negative/excellon-headless.drl
+--new
+{fixtures}/handwritten/negative/excellon-headless.drl
+--json

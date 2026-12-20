@@ -1,0 +1,8 @@
+diff
+--old
+{fixtures}/handwritten/diff-eco/rev-a
+--new
+{fixtures}/handwritten/diff-eco/shift
+--align
+1000000,2000000
+--json

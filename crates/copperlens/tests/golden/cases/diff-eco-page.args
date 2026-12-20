@@ -1,0 +1,8 @@
+diff
+--old
+{fixtures}/handwritten/diff-eco/rev-a
+--new
+{fixtures}/handwritten/diff-eco/rev-b
+--limit
+3
+--json
