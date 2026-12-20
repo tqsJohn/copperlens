@@ -67,7 +67,10 @@ fn ta_is_snapshotted_at_aperture_definition() {
     let rows = rows(&env);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["aperture"], "D10");
-    assert_eq!(rows[0]["attrs"][".AperFunction"], json!(["SMDPad", "CuDef"]));
+    assert_eq!(
+        rows[0]["attrs"][".AperFunction"],
+        json!(["SMDPad", "CuDef"])
+    );
     assert_eq!(rows[1]["aperture"], "D11");
     assert_eq!(rows[1]["attrs"][".AperFunction"], json!(["ViaPad"]));
 }
