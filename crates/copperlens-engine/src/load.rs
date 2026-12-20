@@ -224,13 +224,23 @@ pub fn expand_layers(board: &BoardModel) -> Vec<Option<Expanded>> {
 /// JSON 整数界检查（[`json_range_guard`]）：越界时追加 json_integer_out_of_range，items 为
 /// Blocked。非 Gerber 层与 geometry 为 Blocked 的层为 None。
 pub fn expand_one(layer: &BoardLayer, meter: &mut WorkMeter) -> Option<Expanded> {
+    expand_one_labeled(layer, &layer.path, meter)
+}
+
+/// 与 [`expand_one`] 相同，只是展开与 JSON 整数界检查产生的诊断以 path（而不是 `layer.path`）
+/// 标注：diff 用它给图元来源与诊断加侧前缀。
+pub fn expand_one_labeled(
+    layer: &BoardLayer,
+    path: &str,
+    meter: &mut WorkMeter,
+) -> Option<Expanded> {
     let LayerContent::Gerber(doc) = &layer.content else {
         return None;
     };
     let stream = doc.geometry.known()?;
-    let mut expanded = expand_layer_metered(&layer.path, stream, &ExpandBudget::DEFAULT, meter);
+    let mut expanded = expand_layer_metered(path, stream, &ExpandBudget::DEFAULT, meter);
     let guard = match &expanded.items {
-        ResultValue::Known(items) => json_range_guard(&layer.path, items),
+        ResultValue::Known(items) => json_range_guard(path, items),
         ResultValue::Blocked(_) => None,
     };
     if let Some(diag) = guard {

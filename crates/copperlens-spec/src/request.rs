@@ -246,10 +246,22 @@ pub struct AuditRequest {
     pub params: AuditParams,
 }
 
+/// 覆盖参数与 pair 中的文件以侧前缀 `old:` / `new:` 命名，这里已按侧拆分并去掉前缀。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffRequest {
     pub old: Vec<PathBuf>,
     pub new: Vec<PathBuf>,
+    /// 旧版本的覆盖参数，file 已去掉 "old:" 前缀。
+    pub old_overrides: Vec<FileOverride>,
+    /// 新版本的覆盖参数，file 已去掉 "new:" 前缀。
+    pub new_overrides: Vec<FileOverride>,
+    /// --pair：(旧版本 path, 新版本 path)，均不含侧前缀，按给出顺序。
+    pub pairs: Vec<(String, String)>,
+    /// --align (dx, dy)，nm：新版本坐标先减去它再匹配与 XOR。
+    pub align: Option<(Nm, Nm)>,
+    /// 1–1000，默认 100。
+    pub limit: u32,
+    pub cursor: Option<String>,
 }
 
 /// out / format / side / dpi / bbox / force 的含义与 [`RenderRequest`] 相同。
@@ -346,6 +358,71 @@ pub fn parse_bbox(raw: &str) -> Result<BBoxNm, CommandError> {
     })
 }
 
+/// diff 的 `--pair`：`"old:<path>=new:<path>"`，在第一个 `"=new:"` 处切分，两侧 path 非空；
+/// 返回去掉侧前缀的 (旧 path, 新 path)。
+pub fn parse_pair(raw: &str) -> Result<(String, String), CommandError> {
+    let split = raw
+        .strip_prefix("old:")
+        .and_then(|rest| rest.split_once("=new:"));
+    match split {
+        Some((old, new)) if !old.is_empty() && !new.is_empty() => {
+            Ok((old.to_owned(), new.to_owned()))
+        }
+        _ => Err(CommandError::invalid_args(format!(
+            "argument 'pair' must look like old:<path>=new:<path>, got '{raw}'"
+        ))),
+    }
+}
+
+/// diff 的 `--align`：`"dx,dy"`（整数 nm，各项可带首尾空白，|v| ≤ 2^53−1）。
+pub fn parse_align(raw: &str) -> Result<(Nm, Nm), CommandError> {
+    let invalid = || {
+        CommandError::invalid_args(format!(
+            "argument 'align' must be two integers dx,dy in nm with |value| <= \
+             9007199254740991, got '{raw}'"
+        ))
+    };
+    let int = |part: &str| {
+        part.trim()
+            .parse::<i64>()
+            .ok()
+            .and_then(checked_json_int)
+            .map(Nm)
+    };
+    match raw.split(',').collect::<Vec<&str>>()[..] {
+        [dx, dy] => match (int(dx), int(dy)) {
+            (Some(dx), Some(dy)) => Ok((dx, dy)),
+            _ => Err(invalid()),
+        },
+        _ => Err(invalid()),
+    }
+}
+
+/// diff 的按文件覆盖参数：file 必须以 `"old:"` / `"new:"` 开头且余下非空，去掉前缀后分入两侧
+/// （保持给出顺序）。
+pub fn split_side_overrides(
+    overrides: Vec<FileOverride>,
+) -> Result<(Vec<FileOverride>, Vec<FileOverride>), CommandError> {
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for o in overrides {
+        let unprefixed = |prefix: &str| o.file.strip_prefix(prefix).filter(|f| !f.is_empty());
+        let (list, file) = match (unprefixed("old:"), unprefixed("new:")) {
+            (Some(file), _) => (&mut old, file.to_owned()),
+            (None, Some(file)) => (&mut new, file.to_owned()),
+            (None, None) => {
+                return Err(CommandError::invalid_args(format!(
+                    "argument '{}' of diff must name a file as old:<path> or new:<path>, \
+                     got '{}={}'",
+                    o.arg, o.file, o.value
+                )))
+            }
+        };
+        list.push(FileOverride { file, ..o });
+    }
+    Ok((old, new))
+}
+
 impl Request {
     /// MCP tools/call 入口：tool 为 MCP 工具名；按 ArgSpec 校验类型（null 视为未提供），
     /// 未知键与 cli_only 参数 → invalid_args，然后交给 [`Request::build`]。
@@ -426,10 +503,29 @@ impl Request {
             "audit" => Request::Audit(AuditRequest {
                 params: audit_params(&mut a)?,
             }),
-            "diff" => Request::Diff(DiffRequest {
-                old: a.paths("old")?,
-                new: a.paths("new")?,
-            }),
+            "diff" => {
+                let old = a.paths("old")?;
+                let new = a.paths("new")?;
+                let pairs = a
+                    .texts("pair")?
+                    .iter()
+                    .map(|raw| parse_pair(raw))
+                    .collect::<Result<_, _>>()?;
+                let align = a.text("align")?.as_deref().map(parse_align).transpose()?;
+                let limit = a.u32("limit")?;
+                let cursor = a.text("cursor")?;
+                let (old_overrides, new_overrides) = split_side_overrides(a.overrides()?)?;
+                Request::Diff(DiffRequest {
+                    old,
+                    new,
+                    old_overrides,
+                    new_overrides,
+                    pairs,
+                    align,
+                    limit,
+                    cursor,
+                })
+            }
             "annotate" => {
                 // 视图参数先读，audit_params 最后读：缺 profile 的判定在全部参数解析之后
                 let out = a.path("out")?;
@@ -1302,15 +1398,152 @@ mod tests {
                        "edge_type": "routed", "checks": ["mask_bridge"], "layer": ["l"],
                        "side": "bottom", "dpi": 72, "bbox": "0,0,1,1"}),
             ),
+            (
+                "pcb_diff",
+                json!({"old": ["a"], "new": ["b"], "pair": ["old:l=new:m"], "align": "1,-2",
+                       "limit": 5, "cursor": "c1"}),
+            ),
         ];
         for (tool, value) in full {
             let mut value = value;
+            // diff 的覆盖参数以侧前缀命名文件
+            let file = if tool == "pcb_diff" {
+                "old:f.gbr=v"
+            } else {
+                "f.gbr=v"
+            };
             for arg in FILE_OVERRIDE_ARGS {
-                value[arg.name] = json!(["f.gbr=v"]);
+                value[arg.name] = json!([file]);
             }
             Request::from_mcp(tool, &args(value)).unwrap();
         }
         assert_eq!(COMMAND_SPECS.len(), 7);
+    }
+
+    #[test]
+    fn diff_parses_pairs_align_and_side_overrides() {
+        let req = Request::from_mcp(
+            "pcb_diff",
+            &args(json!({
+                "old": ["a.zip"],
+                "new": ["b.zip"],
+                "pair": ["old:a.zip!/top.gbr=new:b.zip!/F_Cu.gbr", "old:x=y=new:z=new:w"],
+                "align": " -5, 3 ",
+                "limit": 7,
+                "cursor": "c1",
+                "excellon_format": ["new:d.drl=inch", "old:d.drl=metric"],
+                "region_fill": ["old:t.gbr=evenodd"],
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            req,
+            Request::Diff(DiffRequest {
+                old: vec![PathBuf::from("a.zip")],
+                new: vec![PathBuf::from("b.zip")],
+                old_overrides: vec![
+                    FileOverride {
+                        file: "d.drl".to_owned(),
+                        arg: "excellon_format".to_owned(),
+                        value: "metric".to_owned(),
+                    },
+                    FileOverride {
+                        file: "t.gbr".to_owned(),
+                        arg: "region_fill".to_owned(),
+                        value: "evenodd".to_owned(),
+                    },
+                ],
+                new_overrides: vec![FileOverride {
+                    file: "d.drl".to_owned(),
+                    arg: "excellon_format".to_owned(),
+                    value: "inch".to_owned(),
+                }],
+                pairs: vec![
+                    ("a.zip!/top.gbr".to_owned(), "b.zip!/F_Cu.gbr".to_owned()),
+                    ("x=y".to_owned(), "z=new:w".to_owned()),
+                ],
+                align: Some((Nm(-5), Nm(3))),
+                limit: 7,
+                cursor: Some("c1".to_owned()),
+            })
+        );
+        let req =
+            Request::from_mcp("pcb_diff", &args(json!({"old": ["a"], "new": ["b"]}))).unwrap();
+        let Request::Diff(diff) = req else {
+            panic!("not a diff request: {req:?}")
+        };
+        assert_eq!(
+            (diff.pairs.len(), diff.align, diff.limit, diff.cursor),
+            (0, None, 100, None)
+        );
+        assert!(diff.old_overrides.is_empty() && diff.new_overrides.is_empty());
+    }
+
+    #[test]
+    fn diff_rejects_unprefixed_overrides_and_bad_pair_or_align() {
+        let base = || json!({"old": ["a"], "new": ["b"]});
+        let with = |key: &str, value: Value| {
+            let mut v = base();
+            v[key] = value;
+            v
+        };
+        let pair = |raw: &str| {
+            format!("argument 'pair' must look like old:<path>=new:<path>, got '{raw}'")
+        };
+        let align = |raw: &str| {
+            format!(
+                "argument 'align' must be two integers dx,dy in nm with |value| <= \
+                 9007199254740991, got '{raw}'"
+            )
+        };
+        let cases = [
+            (
+                with("excellon_format", json!(["board-PTH.drl=metric"])),
+                "argument 'excellon_format' of diff must name a file as old:<path> or new:<path>, \
+                 got 'board-PTH.drl=metric'"
+                    .to_owned(),
+            ),
+            (
+                with("layer_role", json!(["old:=Copper:L1:Top"])),
+                "argument 'layer_role' of diff must name a file as old:<path> or new:<path>, \
+                 got 'old:=Copper:L1:Top'"
+                    .to_owned(),
+            ),
+            (
+                with("gerber_units", json!(["new:top.gbr"])),
+                "argument 'gerber_units' must look like <file>=<value>, got 'new:top.gbr'"
+                    .to_owned(),
+            ),
+            (with("pair", json!(["a=b"])), pair("a=b")),
+            (with("pair", json!(["old:=new:b"])), pair("old:=new:b")),
+            (with("pair", json!(["old:a=new:"])), pair("old:a=new:")),
+            (with("pair", json!(["old:a=b"])), pair("old:a=b")),
+            (with("pair", json!(["new:a=old:b"])), pair("new:a=old:b")),
+            (with("align", json!("1,2,3")), align("1,2,3")),
+            (with("align", json!("1")), align("1")),
+            (with("align", json!("1.5,2")), align("1.5,2")),
+            (
+                with("align", json!("9007199254740992,0")),
+                align("9007199254740992,0"),
+            ),
+            (
+                with("limit", json!(0)),
+                "argument 'limit' must be between 1 and 1000, got 0".to_owned(),
+            ),
+        ];
+        for (value, message) in cases {
+            let err = mcp_err("pcb_diff", value.clone());
+            assert_eq!(err.code, ErrorCode::InvalidArgs, "{value}");
+            assert_eq!(err.message, message, "{value}");
+        }
+        assert_eq!(
+            parse_align("-9007199254740991,9007199254740991").unwrap(),
+            (Nm(-9_007_199_254_740_991), Nm(9_007_199_254_740_991))
+        );
+        assert_eq!(
+            parse_pair("old:a=new:b").unwrap(),
+            ("a".to_owned(), "b".to_owned())
+        );
     }
 
     #[test]
