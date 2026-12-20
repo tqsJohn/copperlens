@@ -155,7 +155,13 @@ fn referenced_ids(out: &Value) -> BTreeSet<String> {
 fn blocked_inputs() -> (tempfile::TempDir, DiffRequest) {
     let dir = kicad_copy(&[]);
     let root = package(&dir);
-    fs::copy(root.join("board-F_Cu.gbr"), root.join("extra-F_Cu.gbr")).expect("copy F_Cu");
+    // 内容不同（否则按重复内容丢弃），层身份相同：与旧侧的 F_Cu 无法一对一配对
+    let f_cu = fs::read_to_string(root.join("board-F_Cu.gbr")).expect("read F_Cu");
+    fs::write(
+        root.join("extra-F_Cu.gbr"),
+        f_cu.replacen("M02*", "G04 extra copy*\nM02*", 1),
+    )
+    .expect("write extra F_Cu");
     fs::copy(
         fixture("handwritten/negative/excellon-headless.drl"),
         root.join("headless.drl"),
@@ -339,7 +345,11 @@ fn ids_are_sequential_and_sorted() {
     loop {
         let out = diff(&req);
         for (i, record) in records(&out).iter().enumerate() {
-            assert_eq!(record["id"], format!("chg-{:06}", offset + i + 1), "{record}");
+            assert_eq!(
+                record["id"],
+                format!("chg-{:06}", offset + i + 1),
+                "{record}"
+            );
             let digest = record["key_digest"].as_str().expect("key_digest");
             assert_eq!(digest.len(), 16, "{digest}");
             assert!(
@@ -493,7 +503,12 @@ X0Y5000000D01*\nX0Y4000000D01*\nG37*\n%TD*%\n"
             Some("region") => ("A", "B"),
             other => panic!("unexpected shape {other:?}"),
         };
-        seen.push(record["old_ref"]["shape"].as_str().expect("shape").to_owned());
+        seen.push(
+            record["old_ref"]["shape"]
+                .as_str()
+                .expect("shape")
+                .to_owned(),
+        );
         let expected = format!(
             r#"{{"geometry":null,"aperture":null,"transform":null,"polarity":null,"attributes":[{{"name":".N","old":["{old}"],"new":["{new}"],"uncertain":false}}],"inner_attributes":[],"plating":null,"diameter_nm":null,"function":null}}"#
         );
