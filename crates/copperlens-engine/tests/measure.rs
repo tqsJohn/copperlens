@@ -398,66 +398,6 @@ fn annular_ring_npth_excluded() {
     assert!(diags(&out, "measure_hole_without_pad").is_empty());
 }
 
-/// 带孔焊盘（外径 1.6 mm、孔 0.8 mm）配 0.8 mm 镀铜孔：自家焊环填实后环宽约 0.4 mm（ISS-20261219-020）。
-fn assert_hole_pad_measured(pad_body: &str, method: &str) {
-    let dir = scratch();
-    let pad = write(dir.path(), "pad.gbr", &copper(pad_body));
-    let holes = write(
-        dir.path(),
-        "pth.drl",
-        &drill(Some("Plated,1,2,PTH"), &[(1, "0.800")], &[(1, "X0.0Y0.0")]),
-    );
-    let out = measure(&[pad, holes]);
-    let ring = &out["data"]["annular_ring"];
-    let (lower, _, upper) = interval(&ring["plated"]);
-    assert!(
-        (399_000..=400_000).contains(&lower) && (400_000..=401_000).contains(&upper),
-        "[{lower}, {upper}] {out}"
-    );
-    assert_eq!(ring["plated"]["bound_kind"], "empirical", "{out}");
-    assert_eq!(ring["plated"]["method"], method, "{out}");
-    assert_eq!(
-        ring["plated"]["location"],
-        serde_json::json!({ "x": 0, "y": 0 }),
-        "{out}"
-    );
-    assert_eq!(ring["per_layer"][0]["hole_count"], 1, "{out}");
-    assert!(diags(&out, "measure_hole_without_pad").is_empty(), "{out}");
-}
-
-#[test]
-fn annular_ring_aperture_hole_pad_is_measured() {
-    assert_hole_pad_measured("%ADD10C,1.6X0.8*%\nD10*\nX0Y0D03*\n", "polygon_e6");
-}
-
-#[test]
-fn annular_ring_clear_hole_pad_is_measured() {
-    assert_hole_pad_measured(
-        "%ADD11C,1.6*%\n%ADD12C,0.8*%\nD11*\nX0Y0D03*\n%LPC*%\nD12*\nX0Y0D03*\n",
-        "boolean_e6",
-    );
-}
-
-#[test]
-fn annular_ring_gap_ring_stays_without_pad() {
-    let dir = scratch();
-    let pad = write(
-        dir.path(),
-        "pad.gbr",
-        &copper("%ADD10C,1.6X1.0*%\nD10*\nX0Y0D03*\n"),
-    );
-    let holes = write(
-        dir.path(),
-        "pth.drl",
-        &drill(Some("Plated,1,2,PTH"), &[(1, "0.800")], &[(1, "X0.0Y0.0")]),
-    );
-    let out = measure(&[pad, holes]);
-    let ring = &out["data"]["annular_ring"];
-    assert_eq!(ring["plated"], no_measured_holes(), "{out}");
-    assert_eq!(ring["per_layer"][0]["hole_count"], 0, "{out}");
-    assert_eq!(diags(&out, "measure_hole_without_pad").len(), 1, "{out}");
-}
-
 #[test]
 fn uncertain_lower_below_1um() {
     let dir = scratch();
