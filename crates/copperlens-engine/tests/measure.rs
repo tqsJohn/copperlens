@@ -405,11 +405,7 @@ fn assert_hole_pad_measured(pad_body: &str, method: &str) {
     let holes = write(
         dir.path(),
         "pth.drl",
-        &drill(
-            Some("Plated,1,2,PTH"),
-            &[(1, "0.800")],
-            &[(1, "X0.0Y0.0")],
-        ),
+        &drill(Some("Plated,1,2,PTH"), &[(1, "0.800")], &[(1, "X0.0Y0.0")]),
     );
     let out = measure(&[pad, holes]);
     let ring = &out["data"]["annular_ring"];
@@ -453,11 +449,7 @@ fn annular_ring_gap_ring_stays_without_pad() {
     let holes = write(
         dir.path(),
         "pth.drl",
-        &drill(
-            Some("Plated,1,2,PTH"),
-            &[(1, "0.800")],
-            &[(1, "X0.0Y0.0")],
-        ),
+        &drill(Some("Plated,1,2,PTH"), &[(1, "0.800")], &[(1, "X0.0Y0.0")]),
     );
     let out = measure(&[pad, holes]);
     let ring = &out["data"]["annular_ring"];
