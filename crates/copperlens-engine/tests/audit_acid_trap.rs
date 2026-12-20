@@ -3,36 +3,46 @@
 //! 语料全部在测试内用整数生成（坐标为整数 nm，FSLAX46Y46 / MOMM，不用三角函数或开方），写入 tempdir；
 //! profile 只写 `{"check":"acid_trap","when":{},"threshold":"<θ>deg"}`（不写 severity，验证缺省 warning）。
 //!
+//! 被测量为 S-B（L 尺度弦）：顶点 v* 到两侧沿边界第一个与 v* 距离恰为 L（= ACID_L_MIN_NM）的真实点所成
+//! 两弦的夹角。每侧误差 max(DIR, ⌈asin((2δ_w + h)/L)⌉)，h 为环带 [L − 2δ_w, L + 2δ_w] 内界点到参考弦的
+//! 最大距离；前提不成立的一侧为 window_unresolved（区间 [0°, 180°]，pass / fail 改判 uncertain）。测试内
+//! 的 S-B 真值只用整数二分与 angle_bracket_udeg 求区间，断言 lower ≤ 真值下界且 upper ≥ 真值上界。
+//!
 //! 判定规则（写死）：
 //!
 //! - C1 短边：G36 region 整体为 L 形，恰含 1 个空气侧 90° 的凹角，各边每 7 µm 一个顶点、交替 0 / 30 nm
-//!   的外法向偏移。θ = 170deg 时只有凹角处 1 条 fail，长边上 0 条 fail；θ = 60deg 时 0 fail、0 uncertain；
+//!   的外法向偏移。θ = 170deg 时只有凹角处 1 条 fail，长边上 0 条 fail，凹角区间宽 ≤ 4·912_502 + 4
+//!   （两侧环带内锯齿 h ≤ 4 nm）；θ = 60deg 时 0 fail、0 uncertain；
 //! - C1b 锯齿 / C1c 台阶（MNT-008）：C1b 为 L 形 region，凹角两侧各 28 µm 沿用 C1 的稀疏顶点，其余
 //!   边段每 56 nm 一个顶点、交替 0 / 100 nm 外偏；θ = 170deg 时只有凹角处 1 条 fail，θ = 60deg 时
-//!   0 fail、0 uncertain。C1c 为直角三角形 region，斜边由 56 nm × 56 nm 台阶构成；θ = 170deg 时 0 fail、
-//!   0 uncertain。两者都另以逐边方向的反向对照证明语料能区分走窗与逐边估计（逐边误报 > 100）；
+//!   0 fail、0 uncertain。C1c 为直角三角形 region，斜边由 56 nm × 56 nm 台阶构成；θ = 170deg 时 0 fail，
+//!   uncertain 只出现在距两个 45° 角尖约 L 的环带内且都是 window_unresolved（S-B 真值在此不连续）。两者
+//!   都另以逐边方向的反向对照证明语料能区分走窗与逐边估计（逐边误报 > 100）；
 //! - C2 圆弧弦：0.25 mm 走线以 90° 接入直径 0.6 / 1.0 / 2.0 mm 的圆焊盘，另有 G75 凹圆弧缺口（半径
 //!   0.5 mm）的 region。θ = 60deg 时 0 fail、0 uncertain；
 //! - C3 45° 拐角：线宽 0.15 / 0.25 / 0.5 mm、段长 ≥ 1 mm 的折线，内角空气侧 135°。θ = 90deg 时 0 fail、
 //!   0 uncertain；θ = 179.9deg 时每个拐角恰 1 条 fail 且 |measured.value − α_true| ≤ 1_800_000；
 //! - C4 真酸角：两条 0.2 mm、长约 2 mm 的走线自同一起点沿 (1,0) 与 (12,5) / (4,3) / (1,1) / (3,4) 发散。
 //!   θ = 60deg 时四个楔角全部 fail，且 |measured.value − α_true| ≤ 1_800_000；
-//! - C5 / C6 小半径曲线（COR-006）：C5 为 0.1 mm 走线接 Ø0.3 mm 焊盘（真值 109.4712°，θ = 110deg），
-//!   C6 为 R = 0.15 mm 圆弧接直边（真值 45°，θ = 46deg）。交点处恰 1 条 finding，区间含真值、在
-//!   (0°, 180°) 内、不是 window_on_curve，宽度 ≤ 4 + 4·DIR + 4·(DIR + 2_583_015)（两侧 R_prefix =
-//!   150 µm）；
-//! - 小曲线：region 上边接 12 µm 走线，两个交点的前缀都含 R = 6 µm 端帽（L + 2δ ≥ 2R），θ = 60deg 时
-//!   都是 uncertain(window_on_curve)、区间 [0°, 180°]，0 fail。
+//! - C5 / C6 小半径曲线（COR-006）：C5 为 0.1 mm 走线接 Ø0.3 mm 焊盘（S-B 真值 = 109.4712° + asin(L/300 µm)
+//!   ≈ 112.0145°），C6 为 R = 0.15 mm 圆弧接直边（S-B 真值 = 45° + asin(L/300 µm) ≈ 47.5432°）。C5 在
+//!   θ = 110deg 时 pass、θ = 117deg 时两个交点各 1 条 fail；C6 在 θ = 52deg 时 1 条 fail、θ = 44deg 时无
+//!   finding；区间都含 S-B 真值，宽度 ≤ 4 + 4·1_800_000；
+//! - 小曲线：region 上边接 12 µm 走线，两个交点的 L 弦都落在直边上（S-B 真值 90°），θ = 60deg 时 pass、
+//!   无 finding；
 //! - 弧形走线不放宽远处凹顶点（RV2-COR-005）：notch40 region（空气侧 40° 凹口在 (−1 mm, 0)）加 0.2 mm
 //!   线宽、R = 5.5 mm 的 G75 + G03 圆弧走线（圆心 (−2.8, −2.8) mm），凹口在圆弧包围盒内但远离侧边与
 //!   端帽。θ = 38deg 时 258 个实体全部 pass、无 finding；θ = 42deg 时凹口恰 1 条 fail，区间
 //!   [38_209_421, 41_790_622]，与不加圆弧时相同；
 //! - 细弧只在端点附近 uncertain（RV2-COR-005）：同一圆弧改为 0.01 mm 线宽，θ = 38deg 时 0 fail、凹口
 //!   无 finding、uncertain 全部列出（listed = counts.uncertain），每条 finding 都在圆弧两端点 50 µm 内；
-//! - ArcStroke 侧边区间含真值（RV2-COR-005）：region 左边 x = 150 µm 与 R = 175 µm、w = 150 µm 右半
-//!   圆弧走线的外侧圆交于 (150 µm, ±200 µm)，空气侧真值 acos(0.6) ≈ 53.130102°。θ = 60deg 时每个交点
-//!   恰 1 条 uncertain，区间含真值、在 (0°, 180°) 内、不是 window_on_curve，宽度 w 满足 w > 2·DIR、
-//!   w > 8·DIR + 4 且 w ≤ 4 + 8·DIR + 4·3_876_161（两侧 R_prefix = r − ⌈w/2⌉ = 100 µm）。
+//! - ArcStroke 侧边（RV2-COR-005）：region 左边 x = 150 µm 与 R = 175 µm、w = 150 µm 右半圆弧走线的外侧
+//!   圆交于 (150 µm, ±200 µm)，S-B 真值 = acos(0.6) + asin(L/500 µm) ≈ 54.6557°。θ = 60deg 时恰 2 条
+//!   finding，各在一个交点处、fail、区间含 S-B 真值；
+//! - 近顶点拐角（047）：距凹口 a ≈ 2 µm、转角 ≈ 7° 的真实拐角，θ = 48deg 时 fail 且区间含 S-B 真值；
+//!   a ≈ 1 µm、转角 ≈ 12° 的守护在 θ = 50 / 54deg 下区间含真值；
+//! - 折线 1/4 圆（049）：N = 200 / 50 段有理参数化折线，θ = 46deg 时 (0, 0) 处 uncertain 且区间含真值；
+//! - 退化圆弧（060）：NOTCH40 上边改为 I0J0 圆弧，θ = 42deg 时凹口区间与 NOTCH40 逐字相同。
 //!
 //! α_true = angle_bracket_udeg 作用于构造方向向量所得区间的中点。L_min = 128 通过 ⇔ 以上断言全部成立。
 //! 复测命令：`cargo test -p copperlens-engine --test audit_acid_trap --locked -- --nocapture`。
@@ -41,7 +51,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use copperlens_engine::audit::checks::acid_trap::{
-    angle_bracket_udeg, ACID_DIR_ERR_UDEG, ACID_L_MIN_NM, ACID_WINDOW_FACTOR,
+    angle_bracket_udeg, ACID_DELTA_NM, ACID_DIR_ERR_UDEG, ACID_L_MIN_NM, ACID_WINDOW_FACTOR,
 };
 use copperlens_engine::audit::run;
 use copperlens_spec::envelope::success_json;
@@ -730,11 +740,12 @@ fn acid_corpus_short_edges() {
     c1_check(&at170, &at60).unwrap_or_else(|e| panic!("{e}\n{at170}\n{at60}"));
     let f = with_verdict(&at170, "fail")[0];
     assert_eq!(f["decided_on"], "upper");
-    // 凹角 90° 的区间按 2 × ACID_DIR_ERR_UDEG 放宽
+    // 凹角 90° 的区间：两侧环带内锯齿使 h ≤ 4 nm，每侧 e ≤ ⌈asin((2δ + 4)/L)⌉ ≤ 912_502 µdeg（lib 单测
+    // sb_err_table 钉住 asin_ceil_udeg(212) ∈ [912_490, 912_510]；D-A1）
     let lower = f["measured"]["lower"].as_i64().unwrap();
     let upper = f["measured"]["upper"].as_i64().unwrap();
     assert!(lower <= 90_000_000 && 90_000_000 <= upper, "{f}");
-    assert!(upper - lower <= 4 * ACID_DIR_ERR_UDEG + 4, "{f}");
+    assert!(upper - lower <= 4 * 912_502 + 4, "{f}");
     assert_eq!(at60["data"]["checks"][0]["verdict"], "pass", "{at60}");
 }
 
@@ -815,7 +826,11 @@ fn acid_sb_curve_width_bounds() {
         assert_eq!(found.len(), 1, "{at:?}\n{out}");
         let (lower, upper) = bounds(found[0]);
         let w = upper - lower;
-        assert!(w <= CURVE_SB_WIDTH_MAX, "{w} > {CURVE_SB_WIDTH_MAX}\n{}", found[0]);
+        assert!(
+            w <= CURVE_SB_WIDTH_MAX,
+            "{w} > {CURVE_SB_WIDTH_MAX}\n{}",
+            found[0]
+        );
         assert!(w > 2 * ACID_DIR_ERR_UDEG, "{w}\n{}", found[0]);
     }
 }
@@ -961,7 +976,10 @@ fn c5_sb() -> (i64, i64) {
 
 /// C6 的 S-B 真值区间：45° + asin(L / 300 µm) ≈ 47.5432398°。
 fn c6_sb() -> (i64, i64) {
-    add_bracket((45_000_000, 45_000_000), asin_bracket(ACID_L_MIN_NM, 300_000))
+    add_bracket(
+        (45_000_000, 45_000_000),
+        asin_bracket(ACID_L_MIN_NM, 300_000),
+    )
 }
 
 /// arc_side 的 S-B 真值区间：∠((0, 5), (−4, 3)) + asin(L / 500 µm) ≈ 54.6557255°（(0, 1) 为矩形边向上，
@@ -1015,7 +1033,6 @@ fn poly150(n: i64) -> Vec<(i64, i64)> {
 
 /// 060：NOTCH40 的上边改为 I0J0 的 G03 退化圆弧（逐字取自 analyze Run 的 evidence/inputs/degen/top.gbr）。
 const DEGEN: &str = "G36*\nX-2500000Y-1500000D02*\nX-200000Y-1500000D01*\nX-200000Y-205212D01*\nX-436185Y-205212D01*\nX-1000000Y0D01*\nX-436185Y205212D01*\nX-200000Y205212D01*\nX-200000Y1500000D01*\nG75*\nG03*\nX-2500000Y1500000I0J0D01*\nG01*\nX-2500000Y-1500000D01*\nG37*\n";
-
 
 #[test]
 fn acid_arc_trace_keeps_notch_precision() {
@@ -1077,11 +1094,24 @@ fn acid_corpus_nm_staircase() {
     let naive = naive_false_fails(&pts);
     assert!(naive > 100, "per-edge false fails = {naive}");
     let out = audit_layer(&region_body(&pts), "170deg");
-    let (fails, uncertain) = (
-        with_verdict(&out, "fail").len(),
-        with_verdict(&out, "uncertain").len(),
+    assert!(with_verdict(&out, "fail").is_empty(), "{out}");
+    // 距 45° 角尖约 L 的台阶顶点，L 弦端可落在角尖两侧，S-B 真值不连续：只允许 window_unresolved 的
+    // uncertain，且位于距两个角尖 ∈ [L − 2δ − 1 µm, L + 2δ + 1 µm] 的环带内（D-A2）
+    let tips = [(112 * UM, 0), (0, 112 * UM)];
+    let (r_in, r_out) = (
+        i128::from(ACID_L_MIN_NM - 2 * ACID_DELTA_NM - UM),
+        i128::from(ACID_L_MIN_NM + 2 * ACID_DELTA_NM + UM),
     );
-    assert_eq!((fails, uncertain), (0, 0), "{out}");
+    for f in with_verdict(&out, "uncertain") {
+        let reasons = f["measured"]["uncertain_reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "window_unresolved"), "{f}");
+        let at = location(f);
+        assert!(
+            tips.iter()
+                .any(|&tip| (r_in * r_in..=r_out * r_out).contains(&dist2(at, tip))),
+            "{f}"
+        );
+    }
 }
 
 #[test]
