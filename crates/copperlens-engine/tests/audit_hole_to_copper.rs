@@ -871,3 +871,237 @@ fn unknown_plating_pad_hole_is_possible() {
     xs.sort_unstable();
     assert!(xs[0] < 2_500_000 && xs[1] > 2_500_000, "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// 槽孔 / 路由的孔中心线 owner（ISS-20261219-051）：RV_SLOT_* 逐字复制自 rv2-s2 复现用例 corr-b/slot，L 形
+// 路由用例在测试内整数生成
+
+/// corr-b/slot：%ADD11O,2.0X1.2*% 焊盘 + %LPC% %ADD12O,1.4X0.6*%（钻孔位 clear），均在 (0, 0) flash。
+const RV_SLOT_TOP: &str = "%TF.FileFunction,Copper,L1,Top*%
+%FSLAX46Y46*%
+%MOMM*%
+%LPD*%
+%ADD11O,2.0X1.2*%
+%ADD12O,1.4X0.6*%
+D11*
+X0Y0D03*
+%LPC*%
+D12*
+X0Y0D03*
+M02*
+";
+
+/// corr-b/slot 的 PTH 钻孔：ComponentDrill T1C0.6，G85 槽孔 (-0.4, 0) → (0.4, 0)。
+const RV_SLOT_DRILL: &str = "M48
+; #@! TF.FileFunction,Plated,1,2,PTH
+METRIC
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+T1C0.6
+%
+G05
+T1
+X-0.4Y0G85X0.4Y0
+M30
+";
+
+/// RV_SLOT_DRILL 的 G85 槽孔换成路由 (-0.8, 0) → (0, 0) → (0, 0.8) mm。
+const RV_LROUTE_DRILL: &str = "M48
+; #@! TF.FileFunction,Plated,1,2,PTH
+METRIC
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+T1C0.6
+%
+G05
+T1
+G00X-0.8Y0
+M15
+G01X0Y0
+X0Y0.8
+M16
+G05
+M30
+";
+
+/// 贴着 L 形路由的 clear 六边形（nm）：每条边的两端点都落在同一段钻孔胶囊内。
+const L_HUG: [(i64, i64); 6] = [
+    (-1_000_000, -200_000),
+    (200_000, -200_000),
+    (200_000, 1_000_000),
+    (-200_000, 1_000_000),
+    (-200_000, 200_000),
+    (-1_000_000, 200_000),
+];
+
+/// L_HUG 去掉 (-200_000, 200_000)：边 (-200_000, 1_000_000) → (-1_000_000, 200_000) 横穿内拐角缺口。
+const L_GAP: [(i64, i64); 5] = [
+    (-1_000_000, -200_000),
+    (200_000, -200_000),
+    (200_000, 1_000_000),
+    (-200_000, 1_000_000),
+    (-1_000_000, 200_000),
+];
+
+/// PTH 钻孔文件改为 NPTH（与 npth_pad_hole_uses_pad_hole_method 相同的两处替换）。
+fn slot_npth_drill(drill: &str) -> String {
+    drill
+        .replace(
+            "; #@! TF.FileFunction,Plated,1,2,PTH",
+            "; #@! TF.FileFunction,NonPlated,1,2,NPTH",
+        )
+        .replace(
+            "TA.AperFunction,Plated,PTH,ComponentDrill",
+            "TA.AperFunction,NonPlated,NPTH,ComponentDrill",
+        )
+}
+
+/// 4 mm 见方的 Dark region，再以 hole 顶点（nm）的 region clear 出孔轮廓。
+fn clear_polygon_top(hole: &[(i64, i64)]) -> String {
+    let mut s = String::from(
+        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n\
+         G36*\nX-2000000Y-2000000D02*\nX2000000Y-2000000D01*\nX2000000Y2000000D01*\n\
+         X-2000000Y2000000D01*\nX-2000000Y-2000000D01*\nG37*\n%LPC*%\nG36*\n",
+    );
+    let (x0, y0) = hole[0];
+    s.push_str(&format!("X{x0}Y{y0}D02*\n"));
+    for &(x, y) in hole[1..].iter().chain(std::iter::once(&hole[0])) {
+        s.push_str(&format!("X{x}Y{y}D01*\n"));
+    }
+    s.push_str("G37*\nM02*\n");
+    s
+}
+
+#[test]
+fn slot_clear_obround_pad_is_owner() {
+    // 孔轮廓（O1.4X0.6）与 PTH 槽孔（宽 0.6 mm，(-0.4, 0) → (0.4, 0)）同形：自家焊环，不当作外来铜
+    let out = audit_case(RV_SLOT_TOP, ("board-PTH.drl", RV_SLOT_DRILL), None);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 0, "uncertain": 1}),
+        "{out}"
+    );
+    assert!(findings(&out).is_empty(), "{out}");
+    assert_eq!(
+        e["coverage_loss"],
+        serde_json::json!(["boolean_hidden_merge_possible"]),
+        "{out}"
+    );
+    assert_eq!(e["reasons"], serde_json::json!(["coverage_loss"]), "{out}");
+}
+
+#[test]
+fn slot_clear_larger_than_slot_is_foreign() {
+    // 孔轮廓 O1.6X0.8 比槽孔大一圈（0.1 mm 间隙）：外来铜，照常比较
+    let top = RV_SLOT_TOP.replace("%ADD12O,1.4X0.6*%", "%ADD12O,1.6X0.8*%");
+    let out = audit_case(&top, ("board-PTH.drl", RV_SLOT_DRILL), None);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    assert_eq!(e["severity"], "error", "{out}");
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert_eq!(f["measured"]["lower"], 99_920, "{f}");
+    assert_eq!(f["measured"]["upper"], 100_017, "{f}");
+    assert_eq!(f["basis"]["hole_class"], "pth", "{f}");
+}
+
+#[test]
+fn slot_pad_hole_between_bounds_is_possible() {
+    // 孔轮廓 O1.6X0.8（中心线距离 0.4 mm）介于槽孔半径区间 [0.3, 0.4] mm（放量 [0, 0.2] mm）之间：
+    // possible owner，只给下界
+    let top = RV_SLOT_TOP.replace("%ADD12O,1.4X0.6*%", "%ADD12O,1.6X0.8*%");
+    let profile = r#"{"profile_schema":1,"id":"t","name":"t","sources":[],"params":{"pth_drill_allowance":{"min":"0mm","max":"0.2mm"}},"rules":[{"check":"hole_to_copper","when":{},"threshold":"0.1mm"}]}"#;
+    let out = audit_case(&top, ("board-PTH.drl", RV_SLOT_DRILL), Some(profile));
+    let e = entry(&out);
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 0, "uncertain": 1}),
+        "{out}"
+    );
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    assert_eq!(f["measured"]["lower"], 0, "{f}");
+    assert!(f["measured"]["upper"].is_null(), "{f}");
+    assert_eq!(
+        f["measured"]["uncertain_reasons"],
+        serde_json::json!(["island_contact_undecided"]),
+        "{f}"
+    );
+}
+
+#[test]
+fn npth_slot_pad_hole_fails_with_ring() {
+    // NPTH 没有自家焊环：同形孔轮廓的铜按外来铜比较（fail），另附 npth_copper_ring 的 pad_hole 实体
+    let drill = slot_npth_drill(RV_SLOT_DRILL);
+    let out = audit_case(RV_SLOT_TOP, ("board-NPTH.drl", &drill), None);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    assert_eq!(e["severity"], "error", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 0, "fail": 1, "uncertain": 1}),
+        "{out}"
+    );
+    let is_ring = |f: &&Value| f["threshold"]["candidates"][0]["rule"] == "npth_copper_ring";
+    let other: Vec<&Value> = findings(&out).iter().filter(|f| !is_ring(f)).collect();
+    assert_eq!(other.len(), 1, "{out}");
+    let f = other[0];
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert_eq!(f["measured"]["method"], "boolean_e6", "{f}");
+    assert_eq!(f["measured"]["lower"], 0, "{f}");
+    assert_eq!(f["measured"]["upper"], 93, "{f}");
+    assert_eq!(f["basis"]["hole_class"], "npth", "{f}");
+    let ring: Vec<&Value> = findings(&out).iter().filter(is_ring).collect();
+    assert_eq!(ring.len(), 1, "{out}");
+    let r = ring[0];
+    assert_eq!(r["verdict"], "uncertain", "{r}");
+    assert_eq!(r["measured"]["method"], "pad_hole", "{r}");
+    assert_eq!(r["measured"]["lower"], 0, "{r}");
+    assert!(r["measured"]["upper"].as_i64().unwrap() >= 1, "{r}");
+    assert_eq!(r["measured"]["bound_kind"], "empirical", "{r}");
+    assert_eq!(
+        r["location"],
+        serde_json::json!({"x": -400_000, "y": 0}),
+        "{r}"
+    );
+}
+
+#[test]
+fn l_route_hugging_clear_is_owner() {
+    // 孔轮廓每条边的两端点都落在同一段胶囊内：自家焊环
+    let out = audit_case(
+        &clear_polygon_top(&L_HUG),
+        ("board-PTH.drl", RV_LROUTE_DRILL),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(
+        e["counts"],
+        serde_json::json!({"pass": 1, "fail": 0, "uncertain": 0}),
+        "{out}"
+    );
+    assert!(findings(&out).is_empty(), "{out}");
+    assert_eq!(e["coverage_loss"], serde_json::json!([]), "{out}");
+}
+
+#[test]
+fn l_route_across_corner_gap_is_foreign() {
+    // 孔轮廓的一条边横穿内拐角缺口（两端点不在同一段胶囊内）：外来铜，照常比较
+    let out = audit_case(
+        &clear_polygon_top(&L_GAP),
+        ("board-PTH.drl", RV_LROUTE_DRILL),
+        None,
+    );
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    let f = finding(&out);
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert_eq!(f["measured"]["lower"], 0, "{f}");
+    assert_eq!(f["measured"]["upper"], 1, "{f}");
+    assert_eq!(
+        f["location"],
+        serde_json::json!({"x": -1_000_000, "y": 0}),
+        "{f}"
+    );
+}

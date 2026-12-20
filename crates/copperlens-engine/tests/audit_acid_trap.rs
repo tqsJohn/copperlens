@@ -3,36 +3,52 @@
 //! 语料全部在测试内用整数生成（坐标为整数 nm，FSLAX46Y46 / MOMM，不用三角函数或开方），写入 tempdir；
 //! profile 只写 `{"check":"acid_trap","when":{},"threshold":"<θ>deg"}`（不写 severity，验证缺省 warning）。
 //!
+//! 被测量为 S-B（L 尺度弦）：顶点 v* 到两侧沿边界第一个与 v* 距离恰为 L（= ACID_L_MIN_NM）的真实点所成
+//! 两弦的夹角。每侧误差 max(DIR, ⌈asin((2δ_w + h)/L)⌉)，h 为环带 [L − 2δ_w, L + 2δ_w] 内界点到参考弦的
+//! 最大距离；前提不成立的一侧为 window_unresolved（区间 [0°, 180°]，pass / fail 改判 uncertain）。测试内
+//! 的 S-B 真值只用整数二分与 angle_bracket_udeg 求区间，断言 lower ≤ 真值下界且 upper ≥ 真值上界。
+//!
 //! 判定规则（写死）：
 //!
 //! - C1 短边：G36 region 整体为 L 形，恰含 1 个空气侧 90° 的凹角，各边每 7 µm 一个顶点、交替 0 / 30 nm
-//!   的外法向偏移。θ = 170deg 时只有凹角处 1 条 fail，长边上 0 条 fail；θ = 60deg 时 0 fail、0 uncertain；
+//!   的外法向偏移。θ = 170deg 时只有凹角处 1 条 fail，长边上 0 条 fail，凹角区间宽 ≤ 4·912_502 + 4
+//!   （两侧环带内锯齿 h ≤ 4 nm）；θ = 60deg 时 0 fail、0 uncertain；
 //! - C1b 锯齿 / C1c 台阶（MNT-008）：C1b 为 L 形 region，凹角两侧各 28 µm 沿用 C1 的稀疏顶点，其余
 //!   边段每 56 nm 一个顶点、交替 0 / 100 nm 外偏；θ = 170deg 时只有凹角处 1 条 fail，θ = 60deg 时
-//!   0 fail、0 uncertain。C1c 为直角三角形 region，斜边由 56 nm × 56 nm 台阶构成；θ = 170deg 时 0 fail、
-//!   0 uncertain。两者都另以逐边方向的反向对照证明语料能区分走窗与逐边估计（逐边误报 > 100）；
+//!   0 fail、0 uncertain。C1c 为直角三角形 region，斜边由 56 nm × 56 nm 台阶构成；θ = 170deg 时 0 fail，
+//!   uncertain 只出现在距两个 45° 角尖约 L 的环带内且都是 window_unresolved（S-B 真值在此不连续）。两者
+//!   都另以逐边方向的反向对照证明语料能区分走窗与逐边估计（逐边误报 > 100）；
 //! - C2 圆弧弦：0.25 mm 走线以 90° 接入直径 0.6 / 1.0 / 2.0 mm 的圆焊盘，另有 G75 凹圆弧缺口（半径
 //!   0.5 mm）的 region。θ = 60deg 时 0 fail、0 uncertain；
 //! - C3 45° 拐角：线宽 0.15 / 0.25 / 0.5 mm、段长 ≥ 1 mm 的折线，内角空气侧 135°。θ = 90deg 时 0 fail、
 //!   0 uncertain；θ = 179.9deg 时每个拐角恰 1 条 fail 且 |measured.value − α_true| ≤ 1_800_000；
 //! - C4 真酸角：两条 0.2 mm、长约 2 mm 的走线自同一起点沿 (1,0) 与 (12,5) / (4,3) / (1,1) / (3,4) 发散。
 //!   θ = 60deg 时四个楔角全部 fail，且 |measured.value − α_true| ≤ 1_800_000；
-//! - C5 / C6 小半径曲线（COR-006）：C5 为 0.1 mm 走线接 Ø0.3 mm 焊盘（真值 109.4712°，θ = 110deg），
-//!   C6 为 R = 0.15 mm 圆弧接直边（真值 45°，θ = 46deg）。交点处恰 1 条 finding，区间含真值、在
-//!   (0°, 180°) 内、不是 window_on_curve，宽度 ≤ 4 + 4·DIR + 4·(DIR + 2_583_015)（两侧 R_prefix =
-//!   150 µm）；
-//! - 小曲线：region 上边接 12 µm 走线，两个交点的前缀都含 R = 6 µm 端帽（L + 2δ ≥ 2R），θ = 60deg 时
-//!   都是 uncertain(window_on_curve)、区间 [0°, 180°]，0 fail。
+//! - C5 / C6 小半径曲线（COR-006）：C5 为 0.1 mm 走线接 Ø0.3 mm 焊盘（S-B 真值 = 109.4712° + asin(L/300 µm)
+//!   ≈ 112.0145°），C6 为 R = 0.15 mm 圆弧接直边（S-B 真值 = 45° + asin(L/300 µm) ≈ 47.5432°）。C5 在
+//!   θ = 110deg 时 pass、θ = 117deg 时两个交点各 1 条 fail；C6 在 θ = 52deg 时 1 条 fail、θ = 44deg 时无
+//!   finding；区间都含 S-B 真值，宽度 ≤ 4 + 4·1_800_000；
+//! - 小曲线：region 上边接 12 µm 走线，两个交点的 L 弦都落在直边上（S-B 真值 90°），θ = 60deg 时 pass、
+//!   无 finding；
 //! - 弧形走线不放宽远处凹顶点（RV2-COR-005）：notch40 region（空气侧 40° 凹口在 (−1 mm, 0)）加 0.2 mm
 //!   线宽、R = 5.5 mm 的 G75 + G03 圆弧走线（圆心 (−2.8, −2.8) mm），凹口在圆弧包围盒内但远离侧边与
 //!   端帽。θ = 38deg 时 258 个实体全部 pass、无 finding；θ = 42deg 时凹口恰 1 条 fail，区间
 //!   [38_209_421, 41_790_622]，与不加圆弧时相同；
 //! - 细弧只在端点附近 uncertain（RV2-COR-005）：同一圆弧改为 0.01 mm 线宽，θ = 38deg 时 0 fail、凹口
 //!   无 finding、uncertain 全部列出（listed = counts.uncertain），每条 finding 都在圆弧两端点 50 µm 内；
-//! - ArcStroke 侧边区间含真值（RV2-COR-005）：region 左边 x = 150 µm 与 R = 175 µm、w = 150 µm 右半
-//!   圆弧走线的外侧圆交于 (150 µm, ±200 µm)，空气侧真值 acos(0.6) ≈ 53.130102°。θ = 60deg 时每个交点
-//!   恰 1 条 uncertain，区间含真值、在 (0°, 180°) 内、不是 window_on_curve，宽度 w 满足 w > 2·DIR、
-//!   w > 8·DIR + 4 且 w ≤ 4 + 8·DIR + 4·3_876_161（两侧 R_prefix = r − ⌈w/2⌉ = 100 µm）。
+//! - ArcStroke 侧边（RV2-COR-005）：region 左边 x = 150 µm 与 R = 175 µm、w = 150 µm 右半圆弧走线的外侧
+//!   圆交于 (150 µm, ±200 µm)，S-B 真值 = acos(0.6) + asin(L/500 µm) ≈ 54.6557°。θ = 60deg 时恰 2 条
+//!   finding，各在一个交点处、fail、区间含 S-B 真值；
+//! - 近顶点拐角（047）：距凹口 a ≈ 2 µm、转角 ≈ 7° 的真实拐角，θ = 48deg 时 fail 且区间含 S-B 真值；
+//!   a ≈ 1 µm、转角 ≈ 12° 的守护在 θ = 50 / 54deg 下区间含真值；
+//! - 折线 1/4 圆（049）：N = 200 / 50 段有理参数化折线，θ = 46deg 时 (0, 0) 处 uncertain 且区间含真值；
+//! - 退化圆弧（060）：NOTCH40 上边改为 I0J0 圆弧，θ = 42deg 时凹口区间与 NOTCH40 逐字相同；
+//! - 估凸候选（050）：NEAR180 的 (0, 0) 分类弦估凸而 L 弦仍凹（S-B 真值 ≈ 179.4827°），θ = 180deg 时
+//!   不 pass，(0, 0) 处恰 1 条 uncertain，lower ≤ 真值、upper = 180°；
+//! - 组内成员（001）：GRP001 的 B（S-B 真值 ≈ 173.0269°）与浅凹 A 同组、Q1（≈ 173.8586°）分类弦估凸，
+//!   θ = 176deg 时 B、Q1 处各恰 1 条 fail 且区间含真值，检查 fail；
+//! - 半径失配（048）：MISM1500 的 region 圆弧起止半径差 ≈ 1_500 nm，δ_w 随 region 偏差增大。θ = 32deg 时
+//!   不 pass，起点 S 处恰 1 条 uncertain，区间同时含圆 |S| 与圆 |E| 两种解释的 S-B 真值（测试内整数求）。
 //!
 //! α_true = angle_bracket_udeg 作用于构造方向向量所得区间的中点。L_min = 128 通过 ⇔ 以上断言全部成立。
 //! 复测命令：`cargo test -p copperlens-engine --test audit_acid_trap --locked -- --nocapture`。
@@ -41,7 +57,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use copperlens_engine::audit::checks::acid_trap::{
-    angle_bracket_udeg, ACID_DIR_ERR_UDEG, ACID_L_MIN_NM, ACID_WINDOW_FACTOR,
+    angle_bracket_udeg, ACID_DELTA_NM, ACID_DIR_ERR_UDEG, ACID_L_MIN_NM, ACID_WINDOW_FACTOR,
 };
 use copperlens_engine::audit::run;
 use copperlens_spec::envelope::success_json;
@@ -350,9 +366,6 @@ fn c6_a150() -> String {
     )
 }
 
-/// C5 / C6 的区间宽度上界：4 + 4·DIR + 4·(DIR + 2_583_015)，即两侧都按 R_prefix = 150 µm 计。
-const C56_WIDTH_MAX: i64 = 4 + 4 * ACID_DIR_ERR_UDEG + 4 * (ACID_DIR_ERR_UDEG + 2_583_015);
-
 /// 距 at ≤ 2 µm 的 findings。
 fn near(out: &Value, at: (i64, i64)) -> Vec<&Value> {
     findings(out)
@@ -361,55 +374,127 @@ fn near(out: &Value, at: (i64, i64)) -> Vec<&Value> {
         .collect()
 }
 
-/// 曲线边界上一个交点的断言：恰 1 条 finding，区间含真值 [t_lo, t_hi]、在 (0, 180°) 内、不是
-/// window_on_curve，宽度 ≤ C56_WIDTH_MAX。
-fn curve_joint_check(
-    name: &str,
-    out: &Value,
-    at: (i64, i64),
-    truth: (i64, i64),
-) -> Result<(), String> {
-    let found = near(out, at);
-    if found.len() != 1 {
-        return Err(format!(
-            "{name}: expected exactly 1 finding within 2 µm of {at:?}, got {}",
-            found.len()
-        ));
-    }
-    let f = found[0];
+/// finding 的 (measured.lower, measured.upper)。
+fn bounds(f: &Value) -> (i64, i64) {
     let m = &f["measured"];
-    let (lower, upper) = (m["lower"].as_i64().unwrap(), m["upper"].as_i64().unwrap());
-    if !(lower <= truth.0 && upper >= truth.1) {
-        return Err(format!(
-            "{name}: [{lower}, {upper}] does not contain the true angle {truth:?}"
-        ));
-    }
-    if !(0 < lower && upper < 180_000_000) {
-        return Err(format!(
-            "{name}: [{lower}, {upper}] is not inside (0, 180°)"
-        ));
-    }
-    if upper - lower > C56_WIDTH_MAX {
-        return Err(format!("{name}: width {} > {C56_WIDTH_MAX}", upper - lower));
-    }
-    let reasons = m["uncertain_reasons"].as_array().unwrap();
-    if reasons.iter().any(|r| r == "window_on_curve") {
-        return Err(format!("{name}: unexpected window_on_curve"));
-    }
-    Ok(())
+    (m["lower"].as_i64().unwrap(), m["upper"].as_i64().unwrap())
 }
 
+/// ⌊√n⌋（整数二分；不变式 lo² ≤ n < hi²，hi = 2^64 时 hi² 超出 u128，对任意 n 成立）。
+fn isqrt_floor(n: u128) -> u128 {
+    let (mut lo, mut hi) = (0u128, 1u128 << 64);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if mid.checked_mul(mid).is_some_and(|m| m <= n) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// asin(num / den) 的 µdeg 区间（0 ≤ num < den）：x = √(den² − num²)，asin = 向量 (x, num) 与 (1, 0)
+/// 的夹角；x 取上整得下界、取下整得上界，各自再取 angle_bracket_udeg 的外侧端点。
+fn asin_bracket(num: i64, den: i64) -> (i64, i64) {
+    let x2 = u128::try_from(i128::from(den) * i128::from(den) - i128::from(num) * i128::from(num))
+        .expect("num < den");
+    let x_floor = isqrt_floor(x2);
+    let x_ceil = x_floor + u128::from(x_floor * x_floor != x2);
+    let n = i128::from(num);
+    let lo = angle_bracket_udeg((i128::try_from(x_ceil).unwrap(), n), (1, 0))
+        .expect("non-zero")
+        .0;
+    let hi = angle_bracket_udeg((i128::try_from(x_floor).unwrap(), n), (1, 0))
+        .expect("non-zero")
+        .1;
+    (lo, hi)
+}
+
+/// 两个区间端点逐项相加。
+fn add_bracket(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+/// 折线 v = path[0] → path[1] → … 上沿边界第一个距 v 恰为 L 的点 q 的两个网格夹点（相对 v、放大 N 倍）：
+/// 找到第一个 |path[k] − v| ≥ L 的顶点，在边 a = path[k−1] → b = path[k] 上按网格
+/// W(s) = N·(a − v) + s·(b − a)（N = max(|d.x|, |d.y|)）二分最小的 s 使 |W(s)|² ≥ N²L²；q 在 W(s − 1)/N 与
+/// W(s)/N 之间，从 v 看去方向单调。返回 ([W(s − 1), W(s)], N)。
+fn chord_ends(path: &[(i64, i64)]) -> ([(i128, i128); 2], i128) {
+    let v = path[0];
+    let l2 = i128::from(ACID_L_MIN_NM) * i128::from(ACID_L_MIN_NM);
+    let k = (1..path.len())
+        .find(|&k| dist2(path[k], v) >= l2)
+        .expect("path reaches L");
+    let (a, b) = (path[k - 1], path[k]);
+    let d = (i128::from(b.0 - a.0), i128::from(b.1 - a.1));
+    let n = d.0.abs().max(d.1.abs());
+    let e = (i128::from(a.0 - v.0), i128::from(a.1 - v.1));
+    let w = |s: i128| (n * e.0 + s * d.0, n * e.1 + s * d.1);
+    let reached = |s: i128| {
+        let (x, y) = w(s);
+        x * x + y * y >= n * n * l2
+    };
+    // 不变式：reached(bad) 为假（|a − v| < L），reached(ok) 为真（|b − v| ≥ L）
+    let (mut bad, mut ok) = (0i128, n);
+    while ok - bad > 1 {
+        let mid = bad + (ok - bad) / 2;
+        if reached(mid) {
+            ok = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    ([w(ok - 1), w(ok)], n)
+}
+
+/// 折线 path 上的 S-B 弦端 q（[`chord_ends`]）与方向 other 的夹角（S-B 真值）的 µdeg 区间：取两个夹点
+/// angle_bracket_udeg 的并。
+fn chord_truth(path: &[(i64, i64)], other: (i64, i64)) -> (i64, i64) {
+    let o = (i128::from(other.0), i128::from(other.1));
+    let [x, y] = chord_ends(path)
+        .0
+        .map(|q| angle_bracket_udeg(q, o).expect("non-zero"));
+    (x.0.min(y.0), x.1.max(y.1))
+}
+
+/// 弦端 q − v 所在的整数盒的 4 个角点：两个夹点 W/N 每轴取 floor / ceil 后的包围盒（未放大，避免两侧都
+/// 放大 N 倍后 angle_bracket_udeg 溢出）。q 在两夹点连线上，所以在盒内；盒远离 v（|q − v| = L）。
+fn chord_box(path: &[(i64, i64)]) -> [(i128, i128); 4] {
+    let (ends, n) = chord_ends(path);
+    let (mut x, mut y) = ((i128::MAX, i128::MIN), (i128::MAX, i128::MIN));
+    for (wx, wy) in ends {
+        x = (x.0.min(wx.div_euclid(n)), x.1.max(-(-wx).div_euclid(n)));
+        y = (y.0.min(wy.div_euclid(n)), y.1.max(-(-wy).div_euclid(n)));
+    }
+    [(x.0, y.0), (x.0, y.1), (x.1, y.0), (x.1, y.1)]
+}
+
+/// 两侧弦端都落在折线上（fwd、bwd 都自 v 起沿边界向该侧）时的 S-B 真值区间：每侧弦端在 [`chord_box`]
+/// 的盒内，盒内方向的范围由角点张成，取 16 个角点组合 angle_bracket_udeg 的并。
+fn chords_truth(fwd: &[(i64, i64)], bwd: &[(i64, i64)]) -> (i64, i64) {
+    let mut out = (i64::MAX, i64::MIN);
+    for f in chord_box(fwd) {
+        for b in chord_box(bwd) {
+            let (lo, hi) = angle_bracket_udeg(f, b).expect("non-zero");
+            out = (out.0.min(lo), out.1.max(hi));
+        }
+    }
+    out
+}
+
+/// S-B 下曲线类 finding 的区间宽度上界：每侧 ≤ ⌈asin((2·187 + 30)/L)⌉ = 1_739_112 < 1_800_000（δ_w 取到
+/// TASK-002 的 187 nm、h ≤ 30 nm 仍成立），两侧合计放宽 2·(e_f + e_b) ≤ 4·1_800_000，再加端点取整 4。
+const CURVE_SB_WIDTH_MAX: i64 = 4 + 4 * 1_800_000;
+
 /// 小曲线语料：1 mm × 1 mm 逆时针 region（上边 y = 1 mm）加 12 µm 走线自 region 内 3 µm 处
-/// (0.5 mm, 0.997 mm) 沿 +y 画到 (0.5 mm, 2 mm)。走线边与 region 上边的两个交点都是 90° 凹角，
-/// 两侧前缀都与 R = 6 µm 的起点端帽相交，L + 2δ = 13_520 nm ≥ 2R：window_on_curve。
+/// (0.5 mm, 0.997 mm) 沿 +y 画到 (0.5 mm, 2 mm)。走线边与 region 上边的两个交点都是 90° 凹角；
+/// S-B 下两侧 L 弦都落在直边上（region 上边与走线侧边），真值 90°。
 fn small_curve() -> String {
     let mut s = region_body(&[(0, 0), (MM, 0), (MM, MM), (0, MM)]);
     s.push_str("%ADD40C,0.012*%\nD40*\nX500000Y997000D02*\nX500000Y2000000D01*\n");
     s
 }
-
-/// 小曲线语料的两个交点（nm）。
-const SMALL_CURVE_JOINTS: [(i64, i64); 2] = [(494_000, MM), (506_000, MM)];
 
 /// 逆时针顶点序列的 G36 region（nm 坐标，首点 D02，回到首点闭合）。
 fn region_body(pts: &[(i64, i64)]) -> String {
@@ -693,11 +778,12 @@ fn acid_corpus_short_edges() {
     c1_check(&at170, &at60).unwrap_or_else(|e| panic!("{e}\n{at170}\n{at60}"));
     let f = with_verdict(&at170, "fail")[0];
     assert_eq!(f["decided_on"], "upper");
-    // 凹角 90° 的区间按 2 × ACID_DIR_ERR_UDEG 放宽
+    // 凹角 90° 的区间：两侧环带内锯齿使 h ≤ 4 nm，每侧 e ≤ ⌈asin((2δ + 4)/L)⌉ ≤ 912_502 µdeg（lib 单测
+    // sb_err_table 钉住 asin_ceil_udeg(212) ∈ [912_490, 912_510]；D-A1）
     let lower = f["measured"]["lower"].as_i64().unwrap();
     let upper = f["measured"]["upper"].as_i64().unwrap();
     assert!(lower <= 90_000_000 && 90_000_000 <= upper, "{f}");
-    assert!(upper - lower <= 4 * ACID_DIR_ERR_UDEG + 4, "{f}");
+    assert!(upper - lower <= 4 * 912_502 + 4, "{f}");
     assert_eq!(at60["data"]["checks"][0]["verdict"], "pass", "{at60}");
 }
 
@@ -728,36 +814,161 @@ fn acid_corpus_true_acid_traps() {
 }
 
 #[test]
-fn acid_corpus_small_radius_curves() {
+fn acid_sb_small_radius_curves() {
+    // θ = 110deg < C5 的 S-B 真值 ≈ 112.01°：判定 pass
     let c5 = audit_layer(&c5_via(), "110deg");
-    for (i, &at) in C5_JOINTS.iter().enumerate() {
-        curve_joint_check(&format!("C5 joint {i}"), &c5, at, C5_TRUE_UDEG)
-            .unwrap_or_else(|e| panic!("{e}\n{c5}"));
+    assert_eq!(c5["data"]["checks"][0]["verdict"], "pass", "{c5}");
+    assert!(findings(&c5).is_empty(), "{c5}");
+    // θ = 117deg：每个交点恰 1 条 fail，区间含 S-B 真值
+    let truth = c5_sb();
+    let c5 = audit_layer(&c5_via(), "117deg");
+    for at in C5_JOINTS {
+        let found = near(&c5, at);
+        assert_eq!(found.len(), 1, "{at:?}\n{c5}");
+        let f = found[0];
+        assert_eq!(f["verdict"], "fail", "{f}");
+        assert!(contains(f, truth), "{truth:?}\n{f}");
+        assert_eq!(
+            f["measured"]["uncertain_reasons"],
+            serde_json::json!([]),
+            "{f}"
+        );
     }
-    let c6 = audit_layer(&c6_a150(), "46deg");
-    curve_joint_check("C6", &c6, (0, 0), (45_000_000, 45_000_000))
-        .unwrap_or_else(|e| panic!("{e}\n{c6}"));
 }
 
 #[test]
-fn acid_window_on_small_curve_is_uncertain() {
+fn acid_sb_c6_decided_thresholds() {
+    let truth = c6_sb();
+    let at52 = audit_layer(&c6_a150(), "52deg");
+    let found = near(&at52, (0, 0));
+    assert_eq!(found.len(), 1, "{at52}");
+    assert_eq!(found[0]["verdict"], "fail", "{}", found[0]);
+    assert!(contains(found[0], truth), "{truth:?}\n{}", found[0]);
+    let at44 = audit_layer(&c6_a150(), "44deg");
+    assert!(near(&at44, (0, 0)).is_empty(), "{at44}");
+}
+
+#[test]
+fn acid_sb_curve_width_bounds() {
+    let c5 = audit_layer(&c5_via(), "117deg");
+    let c6 = audit_layer(&c6_a150(), "52deg");
+    let arc = audit_layer(&arc_side_joint(), "60deg");
+    let cases: Vec<(&Value, (i64, i64))> = C5_JOINTS
+        .iter()
+        .map(|&at| (&c5, at))
+        .chain([(&c6, (0, 0))])
+        .chain(ARC_SIDE_JOINTS.iter().map(|&at| (&arc, at)))
+        .collect();
+    for (out, at) in cases {
+        let found = near(out, at);
+        assert_eq!(found.len(), 1, "{at:?}\n{out}");
+        let (lower, upper) = bounds(found[0]);
+        let w = upper - lower;
+        assert!(
+            w <= CURVE_SB_WIDTH_MAX,
+            "{w} > {CURVE_SB_WIDTH_MAX}\n{}",
+            found[0]
+        );
+        assert!(w > 2 * ACID_DIR_ERR_UDEG, "{w}\n{}", found[0]);
+    }
+}
+
+#[test]
+fn acid_sb_small_curve_joints_pass() {
     let out = audit_layer(&small_curve(), "60deg");
-    for at in SMALL_CURVE_JOINTS {
-        let found: Vec<&Value> = findings(&out)
-            .iter()
-            .filter(|f| dist2(location(f), at) <= i128::from(UM) * i128::from(UM))
-            .collect();
+    let check = &out["data"]["checks"][0];
+    assert_eq!(check["verdict"], "pass", "{out}");
+    assert_eq!(check["counts"]["uncertain"], 0, "{out}");
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
+fn acid_sb_arcstroke_side_contains_truth() {
+    let out = audit_layer(&arc_side_joint(), "60deg");
+    let truth = arc_side_sb();
+    assert_eq!(findings(&out).len(), 2, "{out}");
+    for at in ARC_SIDE_JOINTS {
+        let found = near(&out, at);
         assert_eq!(found.len(), 1, "{at:?}\n{out}");
         let f = found[0];
-        let m = &f["measured"];
-        assert_eq!(f["verdict"], "uncertain", "{f}");
-        assert_eq!(m["uncertain"], true, "{f}");
-        let reasons = m["uncertain_reasons"].as_array().unwrap();
-        assert!(reasons.iter().any(|r| r == "window_on_curve"), "{f}");
-        assert_eq!(m["lower"], 0, "{f}");
-        assert_eq!(m["upper"], 180_000_000, "{f}");
+        assert_eq!(f["verdict"], "fail", "{f}");
+        assert!(contains(f, truth), "{truth:?}\n{f}");
+        assert_eq!(
+            f["measured"]["uncertain_reasons"],
+            serde_json::json!([]),
+            "{f}"
+        );
     }
-    assert!(with_verdict(&out, "fail").is_empty(), "{out}");
+}
+
+#[test]
+fn acid_sb_near_vertex_corner_decided() {
+    // a ≈ 2 µm、转角 α ≈ 7°：a·sin α ≈ 244 nm > 2δ
+    let pts = near_vertex_region((-1_532, -1_286), (-137_931, -147_557));
+    let truth = chord_truth(&pts[1..], (-1, 0));
+    let out = audit_layer(&region_body(&pts), "48deg");
+    let found = near(&out, (0, 0));
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert!(contains(f, truth), "{truth:?}\n{f}");
+    assert_eq!(
+        f["measured"]["uncertain_reasons"],
+        serde_json::json!([]),
+        "{f}"
+    );
+}
+
+#[test]
+fn acid_sb_near_vertex_corner_guard() {
+    // a ≈ 1 µm、α ≈ 12°（a·sin α ≤ 2δ）：区间含 S-B 真值 ≈ 51.1058479°，pass 只在真值 ≥ θ 时出现
+    let pts = near_vertex_region((-766, -643), (-123_898, -158_245));
+    let truth = chord_truth(&pts[1..], (-1, 0));
+    let body = region_body(&pts);
+    let at50 = audit_layer(&body, "50deg");
+    let found = near(&at50, (0, 0));
+    assert!(found.len() <= 1, "{at50}");
+    match found.first() {
+        Some(f) => assert!(contains(f, truth), "{truth:?}\n{f}"),
+        None => assert!(truth.0 >= 50_000_000, "{truth:?}\n{at50}"),
+    }
+    let at54 = audit_layer(&body, "54deg");
+    let found = near(&at54, (0, 0));
+    assert_eq!(found.len(), 1, "{at54}");
+    assert!(contains(found[0], truth), "{truth:?}\n{}", found[0]);
+}
+
+#[test]
+fn acid_sb_polyline_quarter_circle_contains_truth() {
+    for n in [200, 50] {
+        let pts = poly150(n);
+        let path: Vec<(i64, i64)> = pts[..=n as usize].to_vec();
+        let truth = chord_truth(&path, (-1, 1));
+        let out = audit_layer(&region_body(&pts), "46deg");
+        let found = near(&out, (0, 0));
+        assert_eq!(found.len(), 1, "N = {n}\n{out}");
+        let f = found[0];
+        assert_eq!(f["verdict"], "uncertain", "N = {n}\n{f}");
+        assert!(contains(f, truth), "N = {n} {truth:?}\n{f}");
+        assert!(with_verdict(&out, "fail").is_empty(), "N = {n}\n{out}");
+    }
+}
+
+#[test]
+fn acid_sb_degenerate_arc_matches_notch() {
+    let out = audit_layer(DEGEN, "42deg");
+    let plain = audit_layer(NOTCH40, "42deg");
+    let base = near(&plain, NOTCH);
+    assert_eq!(base.len(), 1, "{plain}");
+    let found = near(&out, NOTCH);
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert_eq!(bounds(f), bounds(base[0]), "{f}\n{plain}");
+    for f in findings(&out) {
+        let reasons = f["measured"]["uncertain_reasons"].as_array().unwrap();
+        assert!(!reasons.iter().any(|r| r == "window_unresolved"), "{f}");
+    }
 }
 
 /// notch40 的 G36 region（逐字取自 rv2-s2 的 acid-x/notch40/top.gbr）：空气侧 40° 凹口在 NOTCH。
@@ -790,9 +1001,76 @@ fn arc_side_joint() -> String {
 /// ArcStroke 侧边语料的两个交点（nm）。
 const ARC_SIDE_JOINTS: [(i64, i64); 2] = [(150_000, 200_000), (150_000, -200_000)];
 
-/// ArcStroke 侧边语料的区间宽度上界：两侧 R_prefix = r_lo − ⌈w/2⌉ = 100 µm，曲率项 ≤ 3_876_161 µdeg
-/// （lib 单测 arc_side_ring_filters_queries 守护）。
-const ARC_SIDE_WIDTH_MAX: i64 = 4 + 8 * ACID_DIR_ERR_UDEG + 4 * 3_876_161;
+// S-B 真值（L 尺度弦）。恒等式：圆上长 c 的弦与弦端点处切线的夹角 = asin(c / 2R)，弦向圆心一侧偏转。
+// 前提是弦的另一端仍在同一段圆弧上（剩余弧长 ≥ L）：C5 的焊盘圆（R = 150 µm）、C6 的圆弧（R = 150 µm、
+// 90° 弧长 ≈ 235 µm）与 arc_side 的外侧圆（R = 250 µm）在交点后都远长于 L = 13.312 µm，三例均满足。
+// 另一侧沿直边，L 弦与切线重合。弦向圆心（铜内）偏转使空气侧角增大，所以 S-B 真值 = 切线真值 +
+// asin(L / 2R)。
+
+/// C5 的 S-B 真值区间：C5_TRUE_UDEG + asin(L / 300 µm) ≈ 112.0144604°。
+fn c5_sb() -> (i64, i64) {
+    add_bracket(C5_TRUE_UDEG, asin_bracket(ACID_L_MIN_NM, 300_000))
+}
+
+/// C6 的 S-B 真值区间：45° + asin(L / 300 µm) ≈ 47.5432398°。
+fn c6_sb() -> (i64, i64) {
+    add_bracket(
+        (45_000_000, 45_000_000),
+        asin_bracket(ACID_L_MIN_NM, 300_000),
+    )
+}
+
+/// arc_side 的 S-B 真值区间：∠((0, 5), (−4, 3)) + asin(L / 500 µm) ≈ 54.6557255°（(0, 1) 为矩形边向上，
+/// (−4, 3)/5 为外侧圆在 (150, 200) µm 处的逆时针切线）。
+fn arc_side_sb() -> (i64, i64) {
+    let tangent = angle_bracket_udeg((0, 5), (-4, 3)).expect("non-zero directions");
+    add_bracket(tangent, asin_bracket(ACID_L_MIN_NM, 500_000))
+}
+
+/// 区间 [lower, upper] 含真值区间 truth。
+fn contains(f: &Value, truth: (i64, i64)) -> bool {
+    let (lower, upper) = bounds(f);
+    lower <= truth.0 && upper >= truth.1
+}
+
+/// 047：v = (0, 0) 的凹口，后向沿 (−1, 0) 的直边，前向在距 v 约 a 处有真实拐角 C，再沿另一方向远去。
+fn near_vertex_region(c: (i64, i64), far: (i64, i64)) -> Vec<(i64, i64)> {
+    vec![
+        (-2 * MM, 0),
+        (0, 0),
+        c,
+        far,
+        (2 * MM, MM),
+        (2 * MM, 2 * MM),
+        (-2 * MM, 2 * MM),
+    ]
+}
+
+/// 049：圆心 (150 µm, 0)、R = 150 µm 的 1/4 圆按有理参数化 t = k/N 取 N + 1 个整数点（无开方 / 三角），
+/// 自 (0, 0) 到 (150 µm, 150 µm)，再接远处的直边闭合；(0, 0) 处后向沿 (−1, 1)。
+fn poly150(n: i64) -> Vec<(i64, i64)> {
+    let r = 150_000;
+    let mut pts: Vec<(i64, i64)> = (0..=n)
+        .map(|k| {
+            let d = n * n + k * k;
+            (
+                r - (r * (n * n - k * k) + d / 2) / d,
+                (r * 2 * k * n + d / 2) / d,
+            )
+        })
+        .collect();
+    pts.extend([
+        (2 * MM, 150_000),
+        (2 * MM, -2 * MM),
+        (-2 * MM, -2 * MM),
+        (-2 * MM, MM),
+        (-MM, MM),
+    ]);
+    pts
+}
+
+/// 060：NOTCH40 的上边改为 I0J0 的 G03 退化圆弧（逐字取自 analyze Run 的 evidence/inputs/degen/top.gbr）。
+const DEGEN: &str = "G36*\nX-2500000Y-1500000D02*\nX-200000Y-1500000D01*\nX-200000Y-205212D01*\nX-436185Y-205212D01*\nX-1000000Y0D01*\nX-436185Y205212D01*\nX-200000Y205212D01*\nX-200000Y1500000D01*\nG75*\nG03*\nX-2500000Y1500000I0J0D01*\nG01*\nX-2500000Y-1500000D01*\nG37*\n";
 
 #[test]
 fn acid_arc_trace_keeps_notch_precision() {
@@ -837,27 +1115,163 @@ fn acid_thin_arc_trace_only_near_endpoints() {
     }
 }
 
-#[test]
-fn acid_arcstroke_side_interval_contains_truth() {
-    let out = audit_layer(&arc_side_joint(), "60deg");
-    // (0, 1) 为矩形边向上，(−4, 3)/5 为外侧圆在 (150, 200) µm 处的逆时针切线
-    let truth = angle_bracket_udeg((0, 5), (-4, 3)).expect("non-zero directions");
-    for at in ARC_SIDE_JOINTS {
-        let found = near(&out, at);
-        assert_eq!(found.len(), 1, "{at:?}\n{out}");
-        let f = found[0];
-        let m = &f["measured"];
-        assert_eq!(f["verdict"], "uncertain", "{f}");
-        let (lower, upper) = (m["lower"].as_i64().unwrap(), m["upper"].as_i64().unwrap());
-        assert!(lower <= truth.0 && upper >= truth.1, "{truth:?}\n{f}");
-        assert!(0 < lower && upper < 180_000_000, "{f}");
-        let reasons = m["uncertain_reasons"].as_array().unwrap();
-        assert!(!reasons.iter().any(|r| r == "window_on_curve"), "{f}");
-        let w = upper - lower;
-        assert!(w > 2 * ACID_DIR_ERR_UDEG, "{w}\n{f}");
-        assert!(w > 8 * ACID_DIR_ERR_UDEG + 4, "{w}\n{f}");
-        assert!(w <= ARC_SIDE_WIDTH_MAX, "{w} > {ARC_SIDE_WIDTH_MAX}\n{f}");
+/// 048 半径失配：G75 + G03 自 MISM_S 逆时针到 (−1 mm, 0)、圆心原点的 region 圆弧，起点半径
+/// |S| ≈ 1_001_500 nm 比终点半径 1 mm 大约 1_500 nm（analyze Run 的 mism46 起点外移）；S 处后侧沿直边到
+/// MISM_B0，前侧沿圆弧。
+const MISM1500: &str = "G75*\nG36*\nX-11054Y1001439D02*\nG03*\nX-1000000Y0I11054J-1001439D01*\nG01*\nX-1000000Y-1500000D01*\nX1500000Y-1500000D01*\nX1500000Y1883660D01*\nX-1579743Y1883660D01*\nX-11054Y1001439D01*\nG37*\n";
+
+/// MISM1500 的圆弧起点 S（nm）。
+const MISM_S: (i64, i64) = (-11_054, 1_001_439);
+
+/// MISM1500 中 S 后侧直边的另一端（nm）。
+const MISM_B0: (i64, i64) = (-1_579_743, 1_883_660);
+
+/// MISM1500 的终点半径²（|E|² = (1 mm)²）。
+const MISM_E2: i128 = 1_000_000_000_000;
+
+/// 圆心原点、|q|² = rho2 的圆上自 s 逆时针第一个满足 |q − s| = L 的点 q 与后侧直边方向 back − s 的夹角
+/// （S-B 真值）的 µdeg 区间。n = |s|²，c2 = n + rho2 − L²（= 2·q·s），q = (c2·s + k·s⊥) / 2n，
+/// s⊥ = (−s.y, s.x)，k = √(4·rho2·n − c2²) > 0（逆时针侧）。真实 k ∈ [⌊√⌋, ⌊√⌋ + 1]，q 对 k 线性，
+/// 两端点每轴取 floor / ceil 得到含真点 q 的整数盒；盒不含 s（|q − s| = L），盒内方向的夹角范围由
+/// 4 个角点张成，取各角点 angle_bracket_udeg 的外侧端点。rho2 = |s|² 为圆 |S| 解释；rho2 = |E|² 为
+/// 圆 |E| 解释（起点径向跳变 ≈ 1.5 µm < L 后沿 |E| 圆）。
+fn circle_chord_bracket(s: (i64, i64), rho2: i128, back: (i64, i64)) -> (i64, i64) {
+    let sv = (i128::from(s.0), i128::from(s.1));
+    let n = sv.0 * sv.0 + sv.1 * sv.1;
+    let l2 = i128::from(ACID_L_MIN_NM) * i128::from(ACID_L_MIN_NM);
+    let c2 = n + rho2 - l2;
+    let k2 = u128::try_from(4 * rho2 * n - c2 * c2).expect("circles intersect");
+    let k_lo = i128::try_from(isqrt_floor(k2)).unwrap();
+    let den = 2 * n;
+    // q(k) 每轴的 (floor, ceil)
+    let axis = |c: i128, perp: i128, k: i128| {
+        let num = c2 * c + k * perp;
+        let floor = num.div_euclid(den);
+        (floor, floor + i128::from(num.rem_euclid(den) != 0))
+    };
+    let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (i128::MAX, i128::MIN, i128::MAX, i128::MIN);
+    for k in [k_lo, k_lo + 1] {
+        let (fx, cx) = axis(sv.0, -sv.1, k);
+        let (fy, cy) = axis(sv.1, sv.0, k);
+        x_lo = x_lo.min(fx);
+        x_hi = x_hi.max(cx);
+        y_lo = y_lo.min(fy);
+        y_hi = y_hi.max(cy);
     }
+    let b = (i128::from(back.0) - sv.0, i128::from(back.1) - sv.1);
+    let mut out = (i64::MAX, i64::MIN);
+    for (x, y) in [(x_lo, y_lo), (x_lo, y_hi), (x_hi, y_lo), (x_hi, y_hi)] {
+        let (lo, hi) = angle_bracket_udeg((x - sv.0, y - sv.1), b).expect("non-zero");
+        out = (out.0.min(lo), out.1.max(hi));
+    }
+    out
+}
+
+/// MISM1500 在 θ = 32deg 下 S 处的唯一 finding 与两种解释的真值区间 (t_S, t_E)。
+fn mism_run() -> (Value, (i64, i64), (i64, i64)) {
+    let out = audit_layer(MISM1500, "32deg");
+    let s = (i128::from(MISM_S.0), i128::from(MISM_S.1));
+    let t_s = circle_chord_bracket(MISM_S, s.0 * s.0 + s.1 * s.1, MISM_B0);
+    let t_e = circle_chord_bracket(MISM_S, MISM_E2, MISM_B0);
+    (out, t_s, t_e)
+}
+
+#[test]
+fn acid_sb_radius_mismatch_not_pass() {
+    let (out, t_s, _) = mism_run();
+    assert_ne!(out["data"]["checks"][0]["verdict"], "pass", "{out}");
+    let found = near(&out, MISM_S);
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    assert!(bounds(f).0 <= t_s.0, "t_S = {t_s:?}: {f}");
+}
+
+#[test]
+fn acid_sb_radius_mismatch_contains_interpretations() {
+    let (out, t_s, t_e) = mism_run();
+    let found = near(&out, MISM_S);
+    assert_eq!(found.len(), 1, "{out}");
+    let (lower, upper) = bounds(found[0]);
+    eprintln!("mism1500 S: [{lower}, {upper}]; t_S = {t_s:?}, t_E = {t_e:?}");
+    assert!(lower <= t_s.0, "t_S = {t_s:?}: {}", found[0]);
+    assert!(upper >= t_e.1, "t_E = {t_e:?}: {}", found[0]);
+}
+
+/// 050 near180：(0, 0) 处 13 µm 内微凹、13 µm 处急转凸向远端（铜在上方）。分类弦走到 (56_301, 24_700)
+/// 而估凸，L 弦端落在 (13_000, −300) → (56_301, 24_700) 上仍为凹，S-B 真值 ≈ 179.4827350°。
+const NEAR180: [(i64, i64); 6] = [
+    (-2 * MM, 0),
+    (0, 0),
+    (13_000, -300),
+    (56_301, 24_700),
+    (56_301, 2 * MM),
+    (-2 * MM, 2 * MM),
+];
+
+/// 001 / 050 grp001：A = (0, 0)、B = (2_000, −17) 两个浅凹顶点同组，B 的分类弦被远端顶点拉平；
+/// Q1 = (13_611, −116) 分类弦估凸。S-B 真值：A ≈ 179.5117125°、B ≈ 173.0268622°、Q1 ≈ 173.8585754°。
+const GRP001: [(i64, i64); 9] = [
+    (-2 * MM, 0),
+    (0, 0),
+    (2_000, -17),
+    (13_611, -116),
+    (15_200, -1_650),
+    (215_200, -1_700),
+    (2 * MM, -1_700),
+    (2 * MM, 2 * MM),
+    (-2 * MM, 2 * MM),
+];
+
+/// GRP001 中 B 与 Q1 的下标。
+const GRP001_B: usize = 2;
+const GRP001_Q1: usize = 3;
+
+/// GRP001 第 i 个顶点的 S-B 真值区间：两侧都沿 region 折线（首尾相接）求弦端。
+fn grp001_truth(i: usize) -> (i64, i64) {
+    let n = GRP001.len();
+    let fwd: Vec<(i64, i64)> = (0..n).map(|k| GRP001[(i + k) % n]).collect();
+    let bwd: Vec<(i64, i64)> = (0..n).map(|k| GRP001[(i + n - k) % n]).collect();
+    chords_truth(&fwd, &bwd)
+}
+
+/// GRP001 在 θ = 176deg 下第 i 个顶点处的唯一 finding：fail 且区间含 S-B 真值。
+fn grp001_fails_at(out: &Value, i: usize) {
+    let truth = grp001_truth(i);
+    let found = near(out, GRP001[i]);
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    eprintln!("grp001 {:?}: {:?}; truth = {truth:?}", GRP001[i], bounds(f));
+    assert_eq!(f["verdict"], "fail", "{f}");
+    assert!(contains(f, truth), "{truth:?}\n{f}");
+}
+
+#[test]
+fn acid_sb_near_180_concave_not_pass() {
+    let truth = chord_truth(&NEAR180[1..], (-1, 0));
+    let out = audit_layer(&region_body(&NEAR180), "180deg");
+    assert_ne!(out["data"]["checks"][0]["verdict"], "pass", "{out}");
+    let found = near(&out, (0, 0));
+    assert_eq!(found.len(), 1, "{out}");
+    let f = found[0];
+    assert_eq!(f["verdict"], "uncertain", "{f}");
+    let (lower, upper) = bounds(f);
+    eprintln!("near180 (0, 0): [{lower}, {upper}]; truth = {truth:?}");
+    assert!(lower <= truth.0, "{truth:?}\n{f}");
+    assert_eq!(upper, 180_000_000, "{f}");
+}
+
+#[test]
+fn acid_sb_group_member_fails() {
+    let out = audit_layer(&region_body(&GRP001), "176deg");
+    grp001_fails_at(&out, GRP001_B);
+    assert_eq!(out["data"]["checks"][0]["verdict"], "fail", "{out}");
+}
+
+#[test]
+fn acid_sb_hidden_concave_candidate_fails() {
+    let out = audit_layer(&region_body(&GRP001), "176deg");
+    grp001_fails_at(&out, GRP001_Q1);
 }
 
 #[test]
@@ -877,11 +1291,24 @@ fn acid_corpus_nm_staircase() {
     let naive = naive_false_fails(&pts);
     assert!(naive > 100, "per-edge false fails = {naive}");
     let out = audit_layer(&region_body(&pts), "170deg");
-    let (fails, uncertain) = (
-        with_verdict(&out, "fail").len(),
-        with_verdict(&out, "uncertain").len(),
+    assert!(with_verdict(&out, "fail").is_empty(), "{out}");
+    // 距 45° 角尖约 L 的台阶顶点，L 弦端可落在角尖两侧，S-B 真值不连续：只允许 window_unresolved 的
+    // uncertain，且位于距两个角尖 ∈ [L − 2δ − 1 µm, L + 2δ + 1 µm] 的环带内（D-A2）
+    let tips = [(112 * UM, 0), (0, 112 * UM)];
+    let (r_in, r_out) = (
+        i128::from(ACID_L_MIN_NM - 2 * ACID_DELTA_NM - UM),
+        i128::from(ACID_L_MIN_NM + 2 * ACID_DELTA_NM + UM),
     );
-    assert_eq!((fails, uncertain), (0, 0), "{out}");
+    for f in with_verdict(&out, "uncertain") {
+        let reasons = f["measured"]["uncertain_reasons"].as_array().unwrap();
+        assert!(reasons.iter().any(|r| r == "window_unresolved"), "{f}");
+        let at = location(f);
+        assert!(
+            tips.iter()
+                .any(|&tip| (r_in * r_in..=r_out * r_out).contains(&dist2(at, tip))),
+            "{f}"
+        );
+    }
 }
 
 #[test]
