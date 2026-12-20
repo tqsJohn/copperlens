@@ -960,6 +960,16 @@ impl Interp<'_> {
                 pos,
             });
         }
+        if self.attr_state.domain_conflict(&cmd) {
+            self.report(
+                GerberCode::AttributeDomainConflict,
+                pos,
+                format!(
+                    "attribute {} is set both as an aperture attribute (TA) and an object attribute (TO); attribute names must be unique across domains, the TO value takes precedence for regions and effective attributes",
+                    cmd.name
+                ),
+            );
+        }
         self.attr_state.apply(&cmd);
     }
 

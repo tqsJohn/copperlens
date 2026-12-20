@@ -140,6 +140,9 @@ pub enum FileFunction {
         from: u32,
         to: u32,
     },
+    /// 元件层 `Component,L<n>,Top|Bot`，n ≥ 1；角色为 [`LayerRole::Other`]。
+    #[rustfmt::skip]
+    Component { index: u32, side: LayerSide },
     /// 规范中的其他函数（Glue、AssemblyDrawing 等），name 为函数名。
     Other {
         name: String,
@@ -169,7 +172,7 @@ impl FileFunction {
             },
             FileFunction::Profile { .. } => LayerRole::Profile,
             FileFunction::Plated { .. } | FileFunction::NonPlated { .. } => LayerRole::Drill,
-            FileFunction::Other { .. } => LayerRole::Other,
+            FileFunction::Component { .. } | FileFunction::Other { .. } => LayerRole::Other,
         }
     }
 
@@ -230,6 +233,8 @@ const OTHER_FUNCTIONS: [&str; 18] = [
 /// - `Soldermask|Legend|Paste,Top|Bot[,<序号>]`；
 /// - `Profile,P|NP`；
 /// - `Plated|NonPlated,<from>,<to>,PTH|NPTH|Blind|Buried[,Drill|Rout|Mixed]`，1 ≤ from ≤ to；
+/// - `Component,L<n>,Top|Bot`，n ≥ 1 → [`FileFunction::Component`]；不满足该文法的 Component
+///   值按其余规范函数名处理（[`FileFunction::Other`]）；
 /// - 其余规范函数名（Glue、AssemblyDrawing 等）→ [`FileFunction::Other`]，后续字段不检查。
 ///
 /// 未知函数名、字段缺失或多余、序号为 0 或非数字、from > to 都返回错误。
@@ -266,6 +271,9 @@ fn parse_fields(fields: &[&str]) -> Result<FileFunction, &'static str> {
         },
         "Plated" => parse_span(rest).map(|(from, to)| FileFunction::Plated { from, to }),
         "NonPlated" => parse_span(rest).map(|(from, to)| FileFunction::NonPlated { from, to }),
+        "Component" => Ok(parse_component(rest).unwrap_or(FileFunction::Other {
+            name: "Component".to_owned(),
+        })),
         _ if OTHER_FUNCTIONS.contains(&name) => Ok(FileFunction::Other {
             name: name.to_owned(),
         }),
@@ -296,6 +304,20 @@ fn parse_copper(rest: &[&str]) -> Result<FileFunction, &'static str> {
         }
     }
     Ok(FileFunction::Copper { index, position })
+}
+
+/// `L<n>,Top|Bot`；不满足时为 None。
+fn parse_component(rest: &[&str]) -> Option<FileFunction> {
+    let [layer, side] = rest else {
+        return None;
+    };
+    let index = layer.strip_prefix('L').and_then(positive_int)?;
+    let side = match *side {
+        "Top" => LayerSide::Top,
+        "Bot" => LayerSide::Bottom,
+        _ => return None,
+    };
+    Some(FileFunction::Component { index, side })
 }
 
 /// `Top|Bot[,序号]`。
@@ -375,4 +397,20 @@ pub struct LayerIdentity {
     pub confidence: Confidence,
     pub conflicted: bool,
     pub claims: Vec<RoleClaim>,
+}
+
+impl LayerIdentity {
+    /// 由决定角色的来源原文重新解析出的 `.FileFunction`：X2 属性 / 注释、XNC 属性与 gbrjob 的
+    /// detail 为逗号分隔原文，user_override 为冒号分隔原文；其他来源、没有 detail 或原文不合法时
+    /// 为 None。
+    pub fn file_function(&self) -> Option<FileFunction> {
+        let detail = self.detail.as_deref()?;
+        match self.source? {
+            Source::X2Attribute | Source::X2Comment | Source::XncAttribute | Source::Gbrjob => {
+                parse_file_function(&detail.split(',').collect::<Vec<_>>()).ok()
+            }
+            Source::UserOverride => parse_layer_role_override(detail).ok(),
+            _ => None,
+        }
+    }
 }

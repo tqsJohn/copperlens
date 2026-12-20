@@ -185,6 +185,16 @@ impl AttrState {
         }
     }
 
+    /// 执行 cmd 后同一属性名是否同时在 TA 与 TO 字典中（GS §5.1 要求属性名跨域唯一）：
+    /// TA 命令的名称已在 TO 字典中，或 TO 命令的名称已在 TA 字典中。
+    pub(crate) fn domain_conflict(&self, cmd: &AttrCmd) -> bool {
+        match cmd.kind {
+            AttrKind::Aperture => self.object.contains_key(&cmd.name),
+            AttrKind::Object => self.aperture.contains_key(&cmd.name),
+            AttrKind::File | AttrKind::Delete => false,
+        }
+    }
+
     /// AD / AB 创建 aperture 时的属性集（TA 字典）。
     pub(crate) fn aperture_set(&self, table: &mut AttrTable) -> AttrSetId {
         table.intern_marked(&self.aperture, &self.aperture_undecodable)
@@ -308,6 +318,31 @@ mod tests {
         assert!(table.get(aperture)[0].undecodable);
         state.apply(&cmd(b"TD"));
         assert_eq!(state.region_set(&mut table), AttrSetId::EMPTY);
+    }
+
+    #[test]
+    fn domain_conflict_needs_the_same_name_in_both_dictionaries() {
+        let mut state = AttrState::default();
+        state.apply(&cmd(b"TA.X,a"));
+        assert!(state.domain_conflict(&cmd(b"TO.X,b")));
+        assert!(!state.domain_conflict(&cmd(b"TO.Y,b")));
+        assert!(!state.domain_conflict(&cmd(b"TA.X,c")));
+        assert!(!state.domain_conflict(&cmd(b"TF.X,c")));
+
+        // TD.X 删除后不再冲突
+        let mut state = AttrState::default();
+        state.apply(&cmd(b"TO.X,a"));
+        assert!(state.domain_conflict(&cmd(b"TA.X,b")));
+        state.apply(&cmd(b"TD.X"));
+        assert!(!state.domain_conflict(&cmd(b"TA.X,b")));
+
+        // 判定不改变字典：region 仍取 TO
+        let mut table = AttrTable::new();
+        let mut state = AttrState::default();
+        state.apply(&cmd(b"TA.X,ta"));
+        state.apply(&cmd(b"TO.X,to"));
+        let region = state.region_set(&mut table);
+        assert_eq!(table.get(region)[0].fields, ["to"]);
     }
 
     #[test]
