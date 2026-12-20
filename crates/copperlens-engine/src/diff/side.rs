@@ -1,7 +1,7 @@
 //! diff 两侧加载与侧前缀。所有者：TASK-006
 //!
 //! - [`load_side`]：一侧的 `load_board`（只传该侧去掉前缀的覆盖参数），board 与诊断保持原样（path
-//!   不带前缀），并为该侧建一个包级 `WorkMeter::new(PACKAGE_WEIGHT_MAX)`（UD-12：diff 两侧各一个，
+//!   不带前缀），并为该侧建一个容量为 `PACKAGE_WEIGHT_MAX` 的包级 `WorkMeter`（UD-12：diff 两侧各一个，
 //!   见 `crate::diff` 模块文档；本文件是 diff 中唯一创建包级计数器的地方）；加载错误保留
 //!   error_code，message 前加 `"old revision: "` / `"new revision: "`；
 //! - [`relabel`]：把一条诊断的结构化 path 加侧前缀：spans 与候选证据的 span、候选 interpretation
