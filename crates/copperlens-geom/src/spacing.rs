@@ -4,6 +4,7 @@
 //! 多边形的偏差上界 [`Deviations`]、图元对路径的基元 [`Prim`] 与核心距离、分岛扫描
 //! [`prim_islands`]、最近点 [`closest_pair`] 与间隙中点 [`gap_point_from`]，以及布尔路径的 possible
 //! 分岛 [`boolean_possible_islands`] 与外扩偏差 [`outward_deviation`]。溢出统一为 [`Overflow`]。
+//! 另有钻孔 owner 判定（hole_to_copper 与 annular 共用）：[`hole_ownership`]。
 
 use std::collections::HashMap;
 
@@ -278,6 +279,92 @@ fn crossing(a: P, b: P, p: P) -> Option<i64> {
         return Some(-1);
     }
     Some(0)
+}
+
+// ---------------------------------------------------------------------------
+// 钻孔 owner（hole_to_copper 与 annular 共用）
+
+/// 钻孔对一个铜形状的 owner 关系（与孔类别无关）；rmax2 为包住锚点的孔轮廓到孔中心线距离上界的 2 倍（缩放单位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoleOwnership {
+    /// 锚点在形状内或边上。
+    Contains,
+    /// 孔轮廓整个在放量下端的钻孔内：自家焊环。
+    PadHole {
+        rmax2: i128,
+    },
+    /// 孔轮廓介于放量上下端之间：可能是自家焊环。
+    Possible {
+        rmax2: i128,
+    },
+    Foreign,
+}
+
+/// anchor 在外轮廓内（含边上）且被某个孔轮廓包住时，该孔轮廓的下标（同一形状的孔轮廓互不嵌套，至多一个）。
+pub fn enclosing_hole(shape: &ScaledShape, anchor: P) -> Result<Option<usize>, Overflow> {
+    let encloses = |contour: &[P]| ovf(Poly::new(vec![contour.to_vec()], false).contains(anchor));
+    if !encloses(&shape.outer)? {
+        return Ok(None);
+    }
+    for (k, hole) in shape.holes.iter().enumerate() {
+        if encloses(hole)? {
+            return Ok(Some(k));
+        }
+    }
+    Ok(None)
+}
+
+/// 孔轮廓到孔中心线的距离上界的 2 倍：每条轮廓边（k → k + 1，含闭合边）取 min_段 max(⌈d(u, 段)⌉, ⌈d(v, 段)⌉)（两端点须落在同一段的胶囊内），再对全部边取最大。centerline 非空（空时 Err(Overflow)）。
+pub fn contour_rmax2(contour: &[P], centerline: &[Seg]) -> Result<i128, Overflow> {
+    if centerline.is_empty() {
+        return Err(Overflow);
+    }
+    let n = contour.len();
+    let mut rmax = 0u128;
+    for k in 0..n {
+        let (u, v) = (contour[k], contour[(k + 1) % n]);
+        // 胶囊凸：两端点都在某一段的胶囊内，整条边就在该胶囊内（胶囊并集不凸，不能分段取）
+        let mut edge = u128::MAX;
+        for &(a, b) in centerline {
+            let du = ovf(point_seg_dist(u, a, b, 1))?.ceil;
+            let dv = ovf(point_seg_dist(v, a, b, 1))?.ceil;
+            edge = edge.min(du.max(dv));
+        }
+        rmax = rmax.max(edge);
+    }
+    ovf(i128::try_from(rmax).ok().and_then(|r| r.checked_mul(2)))
+}
+
+/// 三分 owner：core 为形状的填充核心（Core::Poly；Core::Segs 视为不含 anchor）；centerline 为 None（含圆弧段的路由）时孔轮廓规则不适用。r_lo2 / r_hi2 为放量下端 / 上端孔径（2 倍半径），slack2 = 2·slack，均为 2 倍缩放单位。
+pub fn hole_ownership(
+    shape: &ScaledShape,
+    core: &Core,
+    anchor: P,
+    centerline: Option<&[Seg]>,
+    r_lo2: i128,
+    r_hi2: i128,
+    slack2: i128,
+) -> Result<HoleOwnership, Overflow> {
+    if let Core::Poly(poly) = core {
+        if ovf(poly.contains(anchor))? {
+            return Ok(HoleOwnership::Contains);
+        }
+    }
+    let Some(centerline) = centerline else {
+        return Ok(HoleOwnership::Foreign);
+    };
+    let Some(k) = enclosing_hole(shape, anchor)? else {
+        return Ok(HoleOwnership::Foreign);
+    };
+    let rmax2 = contour_rmax2(&shape.holes[k], centerline)?;
+    let within = |r2: i128| ovf(r2.checked_add(slack2)).map(|limit| rmax2 <= limit);
+    Ok(if within(r_lo2)? {
+        HoleOwnership::PadHole { rmax2 }
+    } else if within(r_hi2)? {
+        HoleOwnership::Possible { rmax2 }
+    } else {
+        HoleOwnership::Foreign
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1595,5 +1682,186 @@ mod tests {
         assert_eq!(poly.exact, [true, false, true, false]);
         let plain = Poly::new(vec![contour], false);
         assert_eq!(plain.exact, [false; 4]);
+    }
+
+    /// 半径 r 的 64 边形（顺时针）：顶点到原点的距离 ≤ r，(±r, 0) 与 (0, ±r) 恰为 r。
+    fn polygon64(r: i64) -> Vec<P> {
+        use crate::distance::isqrt_floor_ceil;
+        let q: Vec<P> = (0..16)
+            .map(|i| {
+                let x = r * (16 - i) / 16;
+                let y2 = u128::try_from(r * r - x * x).unwrap();
+                let y = i64::try_from(isqrt_floor_ceil(y2).0).unwrap();
+                P { x, y }
+            })
+            .collect();
+        let mut hole: Vec<P> = Vec::new();
+        for turn in 0..4 {
+            hole.extend(q.iter().map(|&P { x, y }| match turn {
+                0 => P { x, y },
+                1 => P { x: -y, y: x },
+                2 => P { x: -x, y: -y },
+                _ => P { x: y, y: -x },
+            }));
+        }
+        hole.reverse();
+        hole
+    }
+
+    #[test]
+    fn hole_ownership_three_way() {
+        use super::{hole_ownership, shape_polys, HoleOwnership};
+        use crate::polygon::ScaledShape;
+
+        // 外轮廓：边长 2 mm 的正方形（逆时针）；孔轮廓：半径 r = 0.4 mm 的 64 边形（顺时针），顶点到圆心
+        // 的距离 ≤ r，(±r, 0) 与 (0, ±r) 恰为 r，所以 rmax2 = 2r
+        let r: i64 = 400_000;
+        let hole = polygon64(r);
+        let side = 1_000_000;
+        let shape = ScaledShape {
+            outer: vec![
+                P { x: -side, y: -side },
+                P { x: side, y: -side },
+                P { x: side, y: side },
+                P { x: -side, y: side },
+            ],
+            holes: vec![hole],
+        };
+        let core = Core::Poly(shape_polys(std::slice::from_ref(&shape)).remove(0));
+        let own =
+            |center: P, centerline: Option<&[Seg]>, r_lo2: i128, r_hi2: i128, slack2: i128| {
+                hole_ownership(&shape, &core, center, centerline, r_lo2, r_hi2, slack2).unwrap()
+            };
+        let o = P { x: 0, y: 0 };
+        let round = Some(&[(o, o)][..]);
+        let rmax2 = 2 * i128::from(r);
+        // rmax2 ≤ r_lo2 + slack2（含等号）→ PadHole
+        assert_eq!(
+            own(o, round, rmax2, rmax2, 0),
+            HoleOwnership::PadHole { rmax2 }
+        );
+        assert_eq!(
+            own(o, round, rmax2 - 2, rmax2 + 100_000, 2),
+            HoleOwnership::PadHole { rmax2 }
+        );
+        // r_lo2 + slack2 < rmax2 ≤ r_hi2 + slack2 → Possible
+        assert_eq!(
+            own(o, round, rmax2 - 100_000, rmax2 + 100_000, 2),
+            HoleOwnership::Possible { rmax2 }
+        );
+        assert_eq!(
+            own(o, round, rmax2 - 3, rmax2 - 2, 2),
+            HoleOwnership::Possible { rmax2 }
+        );
+        // rmax2 > r_hi2 + slack2 → Foreign（孔外留有间隙的铜环）
+        assert_eq!(
+            own(o, round, rmax2 - 200_000, rmax2 - 100_000, 2),
+            HoleOwnership::Foreign
+        );
+        assert_eq!(
+            own(o, round, rmax2 - 4, rmax2 - 3, 2),
+            HoleOwnership::Foreign
+        );
+        // 孔心在外轮廓外 → Foreign
+        let outside = P { x: 2_000_000, y: 0 };
+        let outside_round = Some(&[(outside, outside)][..]);
+        assert_eq!(
+            own(outside, outside_round, rmax2, rmax2, 0),
+            HoleOwnership::Foreign
+        );
+        // centerline None（含圆弧段的路由）不适用孔轮廓规则 → Foreign
+        assert_eq!(own(o, None, rmax2, rmax2, 0), HoleOwnership::Foreign);
+        // 直线槽中心线 (-0.1, 0) → (0.1, 0) mm：rmax 由 (0, ±r) 顶点取到，仍为 r
+        let slot = [(P { x: -100_000, y: 0 }, P { x: 100_000, y: 0 })];
+        assert_eq!(
+            own(o, Some(&slot[..]), rmax2, rmax2, 0),
+            HoleOwnership::PadHole { rmax2 }
+        );
+        // 孔心在铜内 → Contains（与 centerline 无关）
+        let copper = P { x: 700_000, y: 0 };
+        assert_eq!(
+            own(copper, Some(&[(copper, copper)][..]), 0, 0, 0),
+            HoleOwnership::Contains
+        );
+        assert_eq!(own(copper, None, 0, 0, 0), HoleOwnership::Contains);
+    }
+
+    #[test]
+    fn contour_rmax2_round_matches_vertex_formula() {
+        use super::contour_rmax2;
+        use crate::distance::isqrt_floor_ceil;
+
+        // HEAD 圆孔原式：2·max_v ⌈|v − c|⌉
+        fn legacy(contour: &[P], c: P) -> i128 {
+            let mut rmax_s = 0u128;
+            for v in contour {
+                let dx = i128::from(v.x) - i128::from(c.x);
+                let dy = i128::from(v.y) - i128::from(c.y);
+                let n2 = u128::try_from(dx * dx + dy * dy).unwrap();
+                rmax_s = rmax_s.max(isqrt_floor_ceil(n2).1);
+            }
+            i128::try_from(rmax_s).unwrap() * 2
+        }
+        let o = P { x: 0, y: 0 };
+        let round = polygon64(400_000);
+        assert_eq!(contour_rmax2(&round, &[(o, o)]), Ok(legacy(&round, o)));
+        for k in 0i64..200 {
+            let n = 3 + k % 7;
+            let contour: Vec<P> = (0..n)
+                .map(|i| P {
+                    x: (i * 7_919 + k * 104_729) % 2_000_001 - 1_000_000,
+                    y: (i * 6_007 + k * 15_485_863) % 2_000_001 - 1_000_000,
+                })
+                .collect();
+            let c = P {
+                x: k * 37 - 3_700,
+                y: -k * 53,
+            };
+            assert_eq!(
+                contour_rmax2(&contour, &[(c, c)]),
+                Ok(legacy(&contour, c)),
+                "k = {k}: {contour:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contour_rmax2_capsule_and_route() {
+        use super::contour_rmax2;
+
+        // 直线槽：每个顶点到中心线的距离都是 300_000
+        let slot = [(p(-400_000, 0), p(400_000, 0))];
+        let capsule = [
+            p(-700_000, 0),
+            p(-400_000, -300_000),
+            p(400_000, -300_000),
+            p(700_000, 0),
+            p(400_000, 300_000),
+            p(-400_000, 300_000),
+        ];
+        assert_eq!(contour_rmax2(&capsule, &slot), Ok(600_000));
+        // L 形路由 (-0.8, 0) → (0, 0) → (0, 0.8) mm
+        let route = [(p(-800_000, 0), p(0, 0)), (p(0, 0), p(0, 800_000))];
+        let hug = [
+            p(-1_000_000, -200_000),
+            p(200_000, -200_000),
+            p(200_000, 1_000_000),
+            p(-200_000, 1_000_000),
+            p(-200_000, 200_000),
+            p(-1_000_000, 200_000),
+        ];
+        // 每条边的两端点都在同一段胶囊内：2·⌈√(2·200_000²)⌉
+        assert_eq!(contour_rmax2(&hug, &route), Ok(565_686));
+        // 去掉内拐角顶点：边 (-0.2, 1) → (-1, 0.2) 对两段的 max 都是 1_000_000
+        let gap = [
+            p(-1_000_000, -200_000),
+            p(200_000, -200_000),
+            p(200_000, 1_000_000),
+            p(-200_000, 1_000_000),
+            p(-1_000_000, 200_000),
+        ];
+        assert_eq!(contour_rmax2(&gap, &route), Ok(2_000_000));
+        // 空中心线
+        assert_eq!(contour_rmax2(&hug, &[]), Err(Overflow));
     }
 }
