@@ -7,8 +7,9 @@
 //! 1. 拒绝：任一侧（先 old 后 new）image_polarity Blocked 或 Negative、TF.FilePolarity 为 Negative、
 //!    geometry Blocked、图元未展开 → diff_xor_layer_blocked（span 为该侧文件开头，message 引用该侧
 //!    已映射的 Blocked id）；
-//! 2. 相同图元：两侧 region_fill 相同、条数相同，且逐项极性相等、旧图元形状 == 新图元形状按 −align
-//!    平移（平移溢出视为不同）→ 两侧真实图像相同，XOR 精确为 0：[0, 0, 0]、bound_kind proven、
+//! 2. 相同图元：两侧 region_fill 相同、条数相同，且逐项极性相等、新图元形状按 −align 平移后与旧
+//!    图元形状几何相同（平移溢出视为不同；只比较几何字段，不比较 region 轮廓的源位置与 Group 的
+//!    GroupKey，见 [`same_shape`]）→ 两侧真实图像相同，XOR 精确为 0：[0, 0, 0]、bound_kind proven、
 //!    method "identical_items"、bbox_nm null；
 //! 3. 准入（分配前）：两侧各按 measure 的合成成本模型（`budget::layer_cost`，不含证书）做单层准入
 //!    （`budget::admit` 的线距口径：只看合成项，计数器耗尽时按包级拒绝）；新侧图元按 −align 平移
@@ -52,14 +53,14 @@
 use copperlens_geom::area::{area2_checked, perimeter_ceil};
 use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions, Composed, RegionFill};
 use copperlens_geom::boolean::{overlay_checked, shape_contours, BoolOp, Fill};
-use copperlens_geom::expand::{Item, WorkMeter};
+use copperlens_geom::expand::{Item, Shape, WorkMeter};
 use copperlens_geom::polygon::{ScaledPoint, ScaledShape, SCALE_S};
 use copperlens_geom::precheck::CheckedEngineInput;
 use copperlens_model::board::{BoardLayer, LayerContent};
 use copperlens_model::diag::{
     CommonCode, DiagCode, DiagId, Diagnostic, DiffCode, GeomCode, MeasureCode,
 };
-use copperlens_model::graphics::{FilePolarity, ImagePolarity};
+use copperlens_model::graphics::{Arc, Contour, FilePolarity, ImagePolarity, Segment};
 use copperlens_model::interval::{BoundKind, Interval};
 use copperlens_model::json::AreaMm2;
 use copperlens_model::nm::{Nm, Point};
@@ -404,15 +405,90 @@ fn negate(align: Point) -> Option<Point> {
     })
 }
 
-/// 条数相同，且逐项极性相等、旧形状 == 新形状平移 shift（平移溢出视为不同）。
+/// 条数相同，且逐项极性相等、新形状平移 shift 后与旧形状几何相同（[`same_shape`]；平移溢出视为
+/// 不同）。
 fn identical(old: &[Item], new: &[Item], shift: Option<Point>) -> bool {
     let Some(shift) = shift else {
         return false;
     };
     old.len() == new.len()
         && old.iter().zip(new).all(|(o, n)| {
-            o.polarity == n.polarity && n.shape.translated(shift).is_some_and(|s| s == o.shape)
+            o.polarity == n.polarity
+                && n.shape
+                    .translated(shift)
+                    .is_some_and(|s| same_shape(&s, &o.shape))
         })
+}
+
+/// 两个形状的几何相同：只比较 compose 消费的几何字段，逐字段显式比较，不用 Shape / Contour /
+/// Arc 的派生 PartialEq。Region 不比较 Contour.pos（源位置）；Group 不比较 GroupKey（D 码与
+/// 变换只是 compose 内同一层的缓存键，变换已作用在 parts 上），只比较 at 与逐个部件。
+fn same_shape(a: &Shape, b: &Shape) -> bool {
+    match (a, b) {
+        (
+            Shape::Circle { center, diameter },
+            Shape::Circle {
+                center: c,
+                diameter: d,
+            },
+        ) => center == c && diameter == d,
+        (
+            Shape::Stroke { from, to, width },
+            Shape::Stroke {
+                from: f,
+                to: t,
+                width: w,
+            },
+        ) => from == f && to == t && width == w,
+        (Shape::ArcStroke { arc, width }, Shape::ArcStroke { arc: r, width: w }) => {
+            same_arc(arc, r) && width == w
+        }
+        (Shape::Polygon { vertices }, Shape::Polygon { vertices: v }) => vertices == v,
+        (
+            Shape::Region { contours, validity },
+            Shape::Region {
+                contours: c,
+                validity: v,
+            },
+        ) => {
+            validity == v
+                && contours.len() == c.len()
+                && contours.iter().zip(c).all(|(x, y)| same_contour(x, y))
+        }
+        (
+            Shape::Group { at, parts, .. },
+            Shape::Group {
+                at: t, parts: p, ..
+            },
+        ) => {
+            at == t
+                && parts.len() == p.len()
+                && parts
+                    .iter()
+                    .zip(p.iter())
+                    .all(|((ea, sa), (eb, sb))| ea == eb && same_shape(sa, sb))
+        }
+        _ => false,
+    }
+}
+
+/// 轮廓几何相同：起点与逐段相同，不比较 pos。
+fn same_contour(a: &Contour, b: &Contour) -> bool {
+    a.start == b.start
+        && a.segments.len() == b.segments.len()
+        && a.segments.iter().zip(&b.segments).all(|pair| match pair {
+            (Segment::Line { to }, Segment::Line { to: t }) => to == t,
+            (Segment::Arc(x), Segment::Arc(y)) => same_arc(x, y),
+            _ => false,
+        })
+}
+
+fn same_arc(a: &Arc, b: &Arc) -> bool {
+    a.start == b.start
+        && a.end == b.end
+        && a.center == b.center
+        && a.dir == b.dir
+        && a.full_circle == b.full_circle
 }
 
 /// 图元整体平移 d；任一坐标溢出时为 None。
