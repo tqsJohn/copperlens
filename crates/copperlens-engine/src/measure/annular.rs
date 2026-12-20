@@ -22,8 +22,9 @@
 //! - 带孔焊盘：没有焊盘覆盖孔心、或合成结果不含孔心时，按 copperlens_geom::spacing::hole_ownership
 //!   （与 audit hole_to_copper 共用；孔中心线为退化段，r_lo = r_hi = D/2）判带孔焊盘：包围盒含孔心的
 //!   焊盘与其后相交的 Clear 合成，孔心所在孔轮廓整个在钻孔内（PadHole）时把它视为填实后求环宽
-//!   （empirical，放宽与 method 规则同上）；铜环与孔之间有间隙（Foreign）时仍按没有焊盘处理
-//!   （measure_hole_without_pad）。
+//!   （empirical，放宽与 method 规则同上）；多个形状都是 PadHole 时取最外层，整个落在被填实的孔轮廓内的
+//!   其他合成形状在填实区域内部，不作为边界。最外层 PadHole 形状计入放宽后仍可证整个在钻孔内（会被钻掉）、
+//!   或铜环与孔之间有间隙（Foreign）时按没有焊盘处理（measure_hole_without_pad）。
 //!
 //! per_layer 为每个铜层上全部镀铜孔的最小值与已测孔数；plated / unknown_plating 为全部铜层的最小值；
 //! 没有候选时为 `{"not_applicable": "no_measured_holes"}`。每层没有焊盘包含孔心的镀铜孔汇总为一条
@@ -38,8 +39,10 @@ use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions};
 use copperlens_geom::distance::{point_point_dist2, point_seg_dist, DistBound};
 use copperlens_geom::expand::{Exposure, Item, Shape};
 use copperlens_geom::index::ItemIndex;
+use copperlens_geom::polygon::ScaledShape;
 use copperlens_geom::spacing::{
-    enclosing_hole, hole_ownership, scale, scaled, shift, Core, Deviations, HoleOwnership, Poly, P,
+    contour_rmax2, enclosing_hole, hole_ownership, scale, scaled, shift, Core, Deviations,
+    HoleOwnership, Poly, P,
 };
 use copperlens_model::board::{BoardModel, LayerContent};
 use copperlens_model::diag::{CommonCode, DiagId, Diagnostic, MeasureCode, ResolveArg};
@@ -555,7 +558,8 @@ impl<'a> Pads<'a> {
     /// 没有焊盘覆盖孔心、或合成结果不含孔心时的带孔焊盘判定：包围盒含孔心的焊盘与其后相交的 Clear 合成，
     /// 按 copperlens_geom::spacing::hole_ownership（孔中心线为退化段 (h, h)，r_lo = r_hi = D/2，slack 为合成图元的
     /// 偏差 + D_EMP_NM）判 owner：PadHole 时把包住孔心的孔轮廓视为填实，Q = 2·dist(h, ∂其余轮廓) − D_hole（empirical，
-    /// 放宽同 composed）；Contains / Foreign 或合成被阻断时为 Some(None)（按没有焊盘处理）；溢出为 None。
+    /// 放宽同 composed）；owner 取最外层 PadHole，整个落在被填实孔轮廓内的形状丢弃；owner 可证整个在钻孔内
+    /// （会被钻掉）、Contains / Foreign 或合成被阻断时为 Some(None)（按没有焊盘处理）；溢出为 None。
     fn pad_hole(&self, h: P, d_h: i128, around: &[usize]) -> Option<Option<Measured>> {
         let Some(&first) = around.first() else {
             return Some(None);
@@ -590,37 +594,14 @@ impl<'a> Pads<'a> {
             s = s.max(deviations.of(&item.shape)?);
         }
         let widen = 2 * (i128::from(s) + i128::from(scale(D_EMP_NM)?));
-        let centerline = [(h, h)];
-        let mut owner = None;
-        for (si, shape) in shapes.iter().enumerate() {
-            let contours = std::iter::once(shape.outer.clone())
-                .chain(shape.holes.iter().cloned())
-                .collect();
-            let core = Core::Poly(Poly::new(contours, false));
-            let own = hole_ownership(shape, &core, h, Some(&centerline), d_h, d_h, widen).ok()?;
-            if matches!(own, HoleOwnership::PadHole { .. }) {
-                owner = Some(si);
-                break;
-            }
-        }
-        // r_lo = r_hi，Possible 不会出现
-        let Some(si) = owner else {
+        let Some((si, k)) = outer_pad_hole(shapes, h, d_h, widen)? else {
             return Some(None);
         };
-        let k = enclosing_hole(&shapes[si], h).ok()??;
-        let contours = shapes
-            .iter()
-            .enumerate()
-            .flat_map(|(j, shape)| {
-                let holes = shape
-                    .holes
-                    .iter()
-                    .enumerate()
-                    .filter(move |&(m, _)| (j, m) != (si, k))
-                    .map(|(_, hole)| hole.clone());
-                std::iter::once(shape.outer.clone()).chain(holes)
-            })
-            .collect();
+        // 最外层 PadHole 整个被钻掉时其内的铜也都在钻孔内，外面的形状不是 PadHole（UD-1）
+        if drilled_out(&shapes[si], h, d_h, widen)? {
+            return Some(None);
+        }
+        let contours = filled_contours(shapes, si, k)?;
         let poly = Poly::new(contours, false);
         if !poly.contains(h)? {
             return Some(None);
@@ -641,6 +622,76 @@ impl<'a> Pads<'a> {
             pads: around.to_vec(),
         }))
     }
+}
+
+/// shapes 中最外层的 PadHole 形状与其包住孔心的孔轮廓下标 (si, k)：包住孔心的孔轮廓沿孔心嵌套成链，
+/// 已选形状整个落在新 PadHole 形状的该孔轮廓内时改选后者，结果与 shapes 的顺序无关；没有 PadHole 时
+/// Some(None)，溢出为 None。孔中心线为退化段 (h, h)，r_lo2 = r_hi2 = d_h，slack2 = widen，Possible 不会出现。
+fn outer_pad_hole(
+    shapes: &[ScaledShape],
+    h: P,
+    d_h: i128,
+    widen: i128,
+) -> Option<Option<(usize, usize)>> {
+    let centerline = [(h, h)];
+    let mut owner: Option<(usize, usize)> = None;
+    for (si, shape) in shapes.iter().enumerate() {
+        let contours = std::iter::once(shape.outer.clone())
+            .chain(shape.holes.iter().cloned())
+            .collect();
+        let core = Core::Poly(Poly::new(contours, false));
+        let own = hole_ownership(shape, &core, h, Some(&centerline), d_h, d_h, widen).ok()?;
+        if !matches!(own, HoleOwnership::PadHole { .. }) {
+            continue;
+        }
+        let k = enclosing_hole(shape, h).ok()??;
+        let outer = match owner {
+            Some((o, _)) => within(&shapes[o], &shape.holes[k])?,
+            None => true,
+        };
+        if outer {
+            owner = Some((si, k));
+        }
+    }
+    Some(owner)
+}
+
+/// 形状可证整个落在钻孔内（会被钻掉）：外轮廓到孔心距离上界的 2 倍加 slack2 仍不超过钻孔直径 d_h（2 倍缩放
+/// 单位）。真实铜可能比多边形外扩至多 slack，只有外扩后仍在孔内才算钻掉（保守：不能证明时照常求环宽）。
+/// 溢出为 None。
+fn drilled_out(shape: &ScaledShape, h: P, d_h: i128, slack2: i128) -> Option<bool> {
+    let rmax2 = contour_rmax2(&shape.outer, &[(h, h)]).ok()?;
+    Some(rmax2.checked_add(slack2)? <= d_h)
+}
+
+/// 填实 shapes[si].holes[k] 后的全部轮廓：去掉该孔轮廓，并丢弃整个落在其内的其他形状（它们在填实区域内部，
+/// 对边界没有贡献；精确几何，不放宽）。溢出为 None。
+fn filled_contours(shapes: &[ScaledShape], si: usize, k: usize) -> Option<Vec<Vec<P>>> {
+    let filled = shapes.get(si)?.holes.get(k)?;
+    let mut contours = Vec::new();
+    for (j, shape) in shapes.iter().enumerate() {
+        if j != si && within(shape, filled)? {
+            continue;
+        }
+        contours.push(shape.outer.clone());
+        for (m, hole) in shape.holes.iter().enumerate() {
+            if (j, m) != (si, k) {
+                contours.push(hole.clone());
+            }
+        }
+    }
+    Some(contours)
+}
+
+/// 形状整个落在 contour 内：合成形状两两内部不交，外轮廓的全部顶点都在 contour 内（含边上）即可。
+fn within(shape: &ScaledShape, contour: &[P]) -> Option<bool> {
+    let poly = Poly::new(vec![contour.to_vec()], false);
+    for &p in &shape.outer {
+        if !poly.contains(p)? {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Q 的解析形式：Q = k − D_hole − X（圆 / 长圆，k 为直径 / 线宽，X 为孔心到圆心 / 中线的 2 倍距离）
@@ -755,4 +806,60 @@ fn covers(shape: &Shape, at: P, h: P) -> Option<bool> {
         }
         Shape::ArcStroke { .. } | Shape::Region { .. } => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 以原点为中心、半边长 a 的轴对齐正方形轮廓；ccw 为逆时针（外轮廓），否则顺时针（孔）。
+    fn square(a: i64, ccw: bool) -> Vec<P> {
+        let mut c = vec![
+            P { x: -a, y: -a },
+            P { x: a, y: -a },
+            P { x: a, y: a },
+            P { x: -a, y: a },
+        ];
+        if !ccw {
+            c.reverse();
+        }
+        c
+    }
+
+    fn ring(outer: i64, hole: i64) -> ScaledShape {
+        ScaledShape {
+            outer: square(outer, true),
+            holes: vec![square(hole, false)],
+        }
+    }
+
+    /// 两个同心方环都判 PadHole：不论 shapes 顺序都选外层并丢弃内层，孔心到边界的 2 倍距离为外层外轮廓的 2·800。
+    #[test]
+    fn outer_pad_hole_is_order_independent() {
+        let (big, small) = (ring(800, 400), ring(300, 200));
+        let h = P { x: 0, y: 0 };
+        for (shapes, outer) in [(vec![big.clone(), small.clone()], 0), (vec![small, big], 1)] {
+            let (si, k) = outer_pad_hole(&shapes, h, 1200, 0)
+                .expect("no overflow")
+                .expect("owner");
+            assert_eq!((si, k), (outer, 0));
+            let contours = filled_contours(&shapes, si, k).expect("no overflow");
+            assert_eq!(contours, vec![square(800, true)]);
+            let x = Poly::new(contours, false)
+                .boundary_distance(h)
+                .expect("edges");
+            assert_eq!((x.floor, x.ceil), (1600, 1600));
+        }
+    }
+
+    /// 方环外轮廓顶点到孔心 3√2 ≈ 4.24，上界取整为 5（2 倍为 10）：rmax2 + slack2 ≤ d_h 时才算钻掉，边界含等号。
+    #[test]
+    fn drilled_out_needs_slack_inside_drill() {
+        let shape = ring(3, 1);
+        let h = P { x: 0, y: 0 };
+        assert_eq!(drilled_out(&shape, h, 10, 0), Some(true));
+        assert_eq!(drilled_out(&shape, h, 9, 0), Some(false));
+        assert_eq!(drilled_out(&shape, h, 12, 2), Some(true));
+        assert_eq!(drilled_out(&shape, h, 12, 3), Some(false));
+    }
 }
