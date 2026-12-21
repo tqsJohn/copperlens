@@ -18,6 +18,12 @@
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
 //! 两条声明相容 = role 相同，且 copper_index、plating 相同或至少一方未给出（None）：
 //! 文件名规则不知道底层铜的序号，"B_Cu" 不应与 X2 的 `Copper,L2,Bot` 冲突。
+//!
+//! 板框回退（[`identify_layers_with_job`]，job_has_size = false）：全板没有 Profile 层、恰好
+//! 一个 Gerber 层命中 `copperlens_naming::outline_fallback`（Altium GM1）且该层只有文件名
+//! 声明时，把该层提升为 Profile（weak，confidence low），并报 layer_role_conflict（chosen 为
+//! null）。此时 source / detail / confidence 取自追加在 claims 末尾的回退声明，是“来自最高
+//! 优先级来源”的例外。
 
 use std::collections::BTreeMap;
 
@@ -33,7 +39,7 @@ use copperlens_model::layer::{
 };
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
-use copperlens_naming::{classify, Strength};
+use copperlens_naming::{classify, outline_fallback, NamingMatch, Strength};
 
 /// 消歧参数名。
 const LAYER_ROLE: &str = "layer_role";
@@ -129,15 +135,37 @@ pub fn claim_from_job(file_function: &str, span: Span) -> Result<RoleClaim, Box<
 /// 格式过滤（Drill 规则只用于 Excellon，其余只用于 Gerber）后作为 tier 3 / 4；与传入的声明
 /// 一起按 tier 排序后判定。全部层判定后检查功能重复（PITFALLS Z3）：同一层位置有两个及以上
 /// 文件时每组报一条 layer_role_duplicate，各层 role 不变。
+///
+/// 等价于 `identify_layers_with_job(inputs, overrides, true)`：不做板框回退（保持原有语义）。
 pub fn identify_layers(
     inputs: &[IdentifyInput],
     overrides: &[FileOverride],
+) -> (Vec<LayerIdentity>, Vec<Diagnostic>) {
+    identify_layers_with_job(inputs, overrides, true)
+}
+
+/// 同 [`identify_layers`]，另按 job_has_size 决定是否做板框回退。
+///
+/// job_has_size：gbrjob 同时声明了 SizeX 与 SizeY，且经 JSON 整数界检查后仍为 Some（此时
+/// 板框可由作业文件给出）。为 false 时，若同时满足：① 全板没有 role 为 Profile 的层；
+/// ② 恰好一个 Gerber 输入命中 `copperlens_naming::outline_fallback`；③ 该层 role 为
+/// Other；④ 该层的声明全部来自文件名规则——则把回退声明追加到该层 claims 末尾（保持按
+/// 优先级排列），并把该层提升为 Profile（confidence low、conflicted），另出一条
+/// layer_role_conflict（chosen 为 null）。提升后 source / detail / confidence 取自这条
+/// 回退声明，而不是 claims 中优先级最高者。
+pub fn identify_layers_with_job(
+    inputs: &[IdentifyInput],
+    overrides: &[FileOverride],
+    job_has_size: bool,
 ) -> (Vec<LayerIdentity>, Vec<Diagnostic>) {
     let mut diags = Vec::new();
     let mut identities: Vec<LayerIdentity> = inputs
         .iter()
         .map(|input| identify_one(input, overrides, &mut diags))
         .collect();
+    if !job_has_size {
+        promote_outline_fallback(inputs, &mut identities, &mut diags);
+    }
     diags.extend(duplicate_diags(inputs, &identities));
     finish(&mut diags);
     for (input, identity) in inputs.iter().zip(&mut identities) {
@@ -423,16 +451,75 @@ fn naming_claims(path: &str, format: FormatKind) -> Vec<RoleClaim> {
             FormatKind::Gerber => found.role != LayerRole::Drill,
             FormatKind::GbrJob => false,
         })
-        .map(|found| RoleClaim {
-            source: Source::NamingRule,
-            role: found.role,
-            copper_index: found.copper_index,
-            plating: found.plating,
-            detail: format!("{}:{}", found.vendor.as_str(), found.rule),
-            span: None,
-            weak: found.strength == Strength::Weak,
-        })
+        .map(naming_claim)
         .collect()
+}
+
+fn naming_claim(found: NamingMatch) -> RoleClaim {
+    RoleClaim {
+        source: Source::NamingRule,
+        role: found.role,
+        copper_index: found.copper_index,
+        plating: found.plating,
+        detail: format!("{}:{}", found.vendor.as_str(), found.rule),
+        span: None,
+        weak: found.strength == Strength::Weak,
+    }
+}
+
+/// 板框回退：条件见 [`identify_layers_with_job`]。
+fn promote_outline_fallback(
+    inputs: &[IdentifyInput],
+    identities: &mut [LayerIdentity],
+    diags: &mut Vec<Diagnostic>,
+) {
+    if identities
+        .iter()
+        .any(|i| i.role == ResultValue::Known(LayerRole::Profile))
+    {
+        return;
+    }
+    let mut hits = inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, input)| input.format == FormatKind::Gerber)
+        .filter_map(|(i, input)| outline_fallback(&input.path).map(|found| (i, found)));
+    let (Some((index, found)), None) = (hits.next(), hits.next()) else {
+        return;
+    };
+    let identity = &mut identities[index];
+    if identity.role != ResultValue::Known(LayerRole::Other)
+        || !identity
+            .claims
+            .iter()
+            .all(|c| c.source == Source::NamingRule)
+    {
+        return;
+    }
+    // 追加到末尾：tier 4 的回退声明排在 tier 3 的 altium:GM<n> 之后，claims 仍按优先级排列
+    let claim = naming_claim(found);
+    let detail = claim.detail.clone();
+    identity.claims.push(claim);
+    identity.role = ResultValue::Known(LayerRole::Profile);
+    identity.copper_index = None;
+    identity.plating = None;
+    identity.source = Some(Source::NamingRule);
+    identity.detail = Some(detail);
+    identity.confidence = Confidence::Low;
+    identity.conflicted = true;
+    diags.push(fallback_diag(&inputs[index].path, &identity.claims));
+}
+
+/// 板框回退的 layer_role_conflict：采用值为末尾的回退声明；它来自文件名规则，chosen 为 null。
+fn fallback_diag(path: &str, claims: &[RoleClaim]) -> Diagnostic {
+    let fallback = claims.last().expect("the fallback claim is pushed last");
+    let mut diag = conflict_diag(path, claims, RoleValue::of(fallback));
+    diag.message = format!(
+        "no layer is identified as Profile and no gbrjob declares the board size: adopted {} ({}) as an inferred board outline",
+        fallback.role.as_str(),
+        fallback.detail
+    );
+    diag
 }
 
 /// 层级诊断的位置：文件开头。

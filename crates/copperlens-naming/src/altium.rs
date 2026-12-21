@@ -34,6 +34,20 @@ pub(crate) fn classify(name: &str) -> Option<NamingMatch> {
     Some(with_plating(found, name))
 }
 
+/// 板框回退线索：扩展名 GM1（机械层 1，ASCII 大小写不敏感）。classify 仍把它当作 GM<n>
+/// Other，只有层识别在全板没有 Profile 层时才使用。
+pub(crate) fn outline_fallback(name: &str) -> Option<NamingMatch> {
+    let (_, ext) = name.rsplit_once('.')?;
+    ext.eq_ignore_ascii_case("GM1").then_some(NamingMatch {
+        vendor: Vendor::Altium,
+        rule: "GM1",
+        role: LayerRole::Profile,
+        copper_index: None,
+        plating: None,
+        strength: Strength::Weak,
+    })
+}
+
 /// G<n>（n = 1..=30，X2 序号 n + 1）、GP<n>（平面层，无序号，Weak）与 [`NUMBERED_OTHER`]。
 fn numbered_extension(ext: &str) -> Option<NamingMatch> {
     let matched = |rule, role, copper_index, strength| NamingMatch {

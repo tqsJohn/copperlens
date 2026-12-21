@@ -1,9 +1,9 @@
 //! 厂商文件名规则（TASK-009 独占）
 //!
 //! 按文件名推断层角色：KiCad（`<stem>-<层名>.<ext>`）、Altium（Protel 扩展名）与 Eagle
-//! （CAM 扩展名）。只看 path 中最后一个 "/" 之后的 basename，扩展名与层名按 ASCII 大小写
-//! 不敏感比较。文件名只是线索，层识别把结果当作最低优先级的来源，并标注
-//! `"<vendor>:<rule>"`。
+//! （CAM 扩展名与 Eagle 9 文件名）。只看 path 中最后一个 "/" 之后的 basename，扩展名与层名按
+//! ASCII 大小写不敏感比较。文件名只是线索，层识别把结果当作最低优先级的来源，并标注
+//! `"<vendor>:<rule>"`。另提供 [`outline_fallback`]，给出仅在全板缺少板框时才采用的回退线索。
 
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::LayerRole;
@@ -55,7 +55,7 @@ pub struct NamingMatch {
 
 /// 按文件名推断层角色，结果按 KiCad、Altium、Eagle 的顺序排列（每个厂商至多一条）。
 pub fn classify(path: &str) -> Vec<NamingMatch> {
-    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    let name = basename(path);
     [
         kicad::classify(name),
         altium::classify(name),
@@ -64,6 +64,17 @@ pub fn classify(path: &str) -> Vec<NamingMatch> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// 板框回退线索（目前只有 Altium GM1）：classify 不返回它，只有层识别在全板没有 Profile
+/// 层时才使用。
+pub fn outline_fallback(path: &str) -> Option<NamingMatch> {
+    altium::outline_fallback(basename(path))
+}
+
+/// path 中最后一个 "/" 之后的部分。
+fn basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 /// 规则表的一行：规范名称（按 ASCII 大小写不敏感匹配）与命中后的结果。

@@ -3,7 +3,7 @@
 
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::LayerRole;
-use copperlens_naming::{classify, NamingMatch, Strength, Vendor};
+use copperlens_naming::{classify, outline_fallback, NamingMatch, Strength, Vendor};
 
 fn found(
     vendor: Vendor,
@@ -501,4 +501,36 @@ fn eagle9_rules_need_exact_segment_and_extension() {
     ] {
         assert_eq!(classify(name), [], "{name}");
     }
+}
+
+#[test]
+fn altium_gm1_outline_fallback() {
+    let gm1 = Some(found(
+        Vendor::Altium,
+        "GM1",
+        LayerRole::Profile,
+        None,
+        None,
+        Strength::Weak,
+    ));
+    assert_eq!(outline_fallback("board.GM1"), gm1);
+    assert_eq!(outline_fallback("board.gm1"), gm1);
+    assert_eq!(outline_fallback("pkg.zip!/SimpleFOCDriver.GM1"), gm1);
+    for name in [
+        "board.GM2",
+        "board.GM10",
+        "board.GM01",
+        "board.GM",
+        "board.GKO",
+        "GM1",
+        "board.GM1.bak",
+        "board-GM1.gbr",
+    ] {
+        assert_eq!(outline_fallback(name), None, "{name}");
+    }
+    // classify 不变：GM1 仍是机械层 Other
+    assert_eq!(
+        classify("board.GM1"),
+        [altium("GM<n>", LayerRole::Other, None)]
+    );
 }

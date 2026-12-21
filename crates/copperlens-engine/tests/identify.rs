@@ -2,7 +2,8 @@
 //! 叠层顺序。RoleClaim 手工构造，不依赖解析器。
 
 use copperlens_engine::identify::{
-    claim_from_job, claims_from_file_attrs, identify_layers, stack_order, IdentifyInput,
+    claim_from_job, claims_from_file_attrs, identify_layers, identify_layers_with_job, stack_order,
+    IdentifyInput,
 };
 use copperlens_model::attrs::FileAttribute;
 use copperlens_model::diag::{Candidate, Chosen, Confidence, DiagId, Diagnostic, Severity};
@@ -1277,4 +1278,208 @@ fn component_layer_file_function_from_declaration() {
     assert_eq!(layers[0].source, Some(Source::NamingRule));
     assert_eq!(layers[0].role, ResultValue::Known(LayerRole::CopperTop));
     assert_eq!(layers[0].file_function(), None);
+}
+
+/// 无 X2 的 Altium 包：只有 GM1，没有 GKO。
+fn gm1_board() -> Vec<IdentifyInput> {
+    vec![
+        gerber("board.GTL", vec![]),
+        gerber("board.GBL", vec![]),
+        gerber("board.GM1", vec![]),
+    ]
+}
+
+#[test]
+fn gm1_outline_fallback_promotes_without_profile() {
+    let (layers, diags) = identify_layers_with_job(&gm1_board(), &[], false);
+
+    let gm1 = &layers[2];
+    assert_eq!(gm1.role, ResultValue::Known(LayerRole::Profile));
+    assert_eq!(gm1.copper_index, None);
+    assert_eq!(gm1.source, Some(Source::NamingRule));
+    assert_eq!(gm1.detail.as_deref(), Some("altium:GM1"));
+    assert_eq!(gm1.confidence, Confidence::Low);
+    assert!(gm1.conflicted);
+    // 按优先级排列：tier 3 的 GM<n> 在前，tier 4 的回退声明在后
+    assert_eq!(
+        gm1.claims,
+        [
+            naming(LayerRole::Other, None, None, "altium:GM<n>", false),
+            naming(LayerRole::Profile, None, None, "altium:GM1", true),
+        ]
+    );
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::CopperTop));
+    assert_eq!(layers[1].role, ResultValue::Known(LayerRole::CopperBottom));
+
+    assert_eq!(codes(&diags), ["layer_role_conflict"]);
+    let diag = &diags[0];
+    assert_eq!(diag.id, id("layer_role_conflict@board.GM1:0"));
+    assert_eq!(diag.severity, Severity::Warning);
+    assert!(diag.affected_outputs.is_empty());
+    assert_eq!(diag.chosen, None);
+    assert_eq!(
+        diag.message,
+        "no layer is identified as Profile and no gbrjob declares the board size: adopted profile (altium:GM1) as an inferred board outline"
+    );
+    assert_eq!(diag.candidates.len(), 2);
+    assert!(diag.candidates[0].recommended);
+    assert!(!diag.candidates[1].recommended);
+    assert_eq!(
+        interp(&diag.candidates[0]),
+        [("layer_role", "Profile:NP"), ("role", "profile")]
+    );
+    assert_eq!(diag.candidates[0].confidence, Confidence::Low);
+    assert_eq!(interp(&diag.candidates[1]), [("role", "other")]);
+    assert_eq!(diag.candidates[1].confidence, Confidence::Medium);
+    assert_eq!(resolve_values(diag), ["board.GM1=Profile:NP"]);
+}
+
+#[test]
+fn gm1_outline_fallback_skipped_when_job_has_size() {
+    let (layers, diags) = identify_layers_with_job(&gm1_board(), &[], true);
+    assert_eq!(layers[2].role, ResultValue::Known(LayerRole::Other));
+    assert_eq!(layers[2].detail.as_deref(), Some("altium:GM<n>"));
+    assert_eq!(layers[2].confidence, Confidence::Medium);
+    assert!(!layers[2].conflicted);
+    assert!(diags.is_empty());
+    // 旧入口 = job_has_size true，不回退
+    assert_eq!(
+        identify_layers(&gm1_board(), &[]),
+        identify_layers_with_job(&gm1_board(), &[], true)
+    );
+}
+
+#[test]
+fn gm1_outline_fallback_skipped_with_gko_profile() {
+    let inputs = [
+        gerber("board.GTL", vec![]),
+        gerber("board.GBL", vec![]),
+        gerber("board.GKO", vec![]),
+        gerber("board.GM1", vec![]),
+    ];
+    let (layers, diags) = identify_layers_with_job(&inputs, &[], false);
+    assert_eq!(layers[2].role, ResultValue::Known(LayerRole::Profile));
+    assert_eq!(layers[2].detail.as_deref(), Some("altium:GKO"));
+    assert_eq!(layers[3].role, ResultValue::Known(LayerRole::Other));
+    assert!(!layers[3].conflicted);
+    assert!(diags.is_empty());
+}
+
+#[test]
+fn gm1_outline_fallback_skipped_with_two_gm1() {
+    let inputs = [
+        gerber("board.GTL", vec![]),
+        gerber("a/board.GM1", vec![]),
+        gerber("b/board.GM1", vec![]),
+    ];
+    let (layers, diags) = identify_layers_with_job(&inputs, &[], false);
+    assert_eq!(layers[1].role, ResultValue::Known(LayerRole::Other));
+    assert_eq!(layers[2].role, ResultValue::Known(LayerRole::Other));
+    assert!(diags.is_empty());
+}
+
+#[test]
+fn gm1_outline_fallback_skipped_with_declared_claims() {
+    let declared = |source: Source, at: &str| {
+        vec![
+            gerber("board.GTL", vec![]),
+            gerber("board.GBL", vec![]),
+            gerber(
+                "board.GM1",
+                vec![claim(
+                    source,
+                    LayerRole::Other,
+                    None,
+                    None,
+                    "Other,Mechanical1",
+                    Some(span(at, 0)),
+                )],
+            ),
+        ]
+    };
+    let x2 = declared(Source::X2Attribute, "board.GM1");
+    let job = declared(Source::Gbrjob, "board.gbrjob");
+    let plain = gm1_board();
+    let overrides = [layer_role("board.GM1", "Other")];
+    let cases: [(&str, &[IdentifyInput], &[FileOverride]); 3] = [
+        ("x2", &x2, &[]),
+        ("gbrjob", &job, &[]),
+        ("override", &plain, &overrides),
+    ];
+    for (name, inputs, overrides) in cases {
+        let (layers, diags) = identify_layers_with_job(inputs, overrides, false);
+        let gm1 = &layers[2];
+        assert_eq!(gm1.role, ResultValue::Known(LayerRole::Other), "{name}");
+        assert!(
+            gm1.claims.iter().all(|c| c.detail != "altium:GM1"),
+            "{name}"
+        );
+        assert!(
+            !codes(&diags).contains(&"layer_role_conflict"),
+            "{name}: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn eagle9_names_agree_with_x2_without_conflict() {
+    let inputs = [
+        gerber(
+            "copper_top.gbr",
+            vec![claim(
+                Source::X2Comment,
+                LayerRole::CopperTop,
+                Some(1),
+                None,
+                "Copper,L1,Top,Mixed",
+                Some(span("copper_top.gbr", 0)),
+            )],
+        ),
+        gerber(
+            "copper_bottom.gbr",
+            vec![claim(
+                Source::X2Comment,
+                LayerRole::CopperBottom,
+                Some(2),
+                None,
+                "Copper,L2,Bot,Mixed",
+                Some(span("copper_bottom.gbr", 0)),
+            )],
+        ),
+        gerber(
+            "profile.gbr",
+            vec![claim(
+                Source::X2Comment,
+                LayerRole::Profile,
+                None,
+                None,
+                "Profile,NP",
+                Some(span("profile.gbr", 0)),
+            )],
+        ),
+        excellon("drills.xln", vec![]),
+    ];
+    let (layers, diags) = identify_layers(&inputs, &[]);
+    assert!(diags.is_empty(), "{diags:?}");
+
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::CopperTop));
+    assert_eq!(layers[0].copper_index, Some(1));
+    assert_eq!(layers[0].source, Some(Source::X2Comment));
+    assert!(!layers[0].conflicted);
+    assert!(layers[0]
+        .claims
+        .iter()
+        .any(|c| c.detail == "eagle:copper_top"));
+
+    assert_eq!(layers[1].role, ResultValue::Known(LayerRole::CopperBottom));
+    assert_eq!(layers[1].copper_index, Some(2));
+    assert!(!layers[1].conflicted);
+
+    assert_eq!(layers[2].role, ResultValue::Known(LayerRole::Profile));
+    assert!(!layers[2].conflicted);
+    assert!(layers[2].claims.iter().any(|c| c.detail == "eagle:profile"));
+
+    assert_eq!(layers[3].role, ResultValue::Known(LayerRole::Drill));
+    assert_eq!(layers[3].detail.as_deref(), Some("eagle:drills"));
+    assert_eq!(layers[3].confidence, Confidence::Low);
 }
