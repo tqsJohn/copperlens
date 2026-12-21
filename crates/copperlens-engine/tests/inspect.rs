@@ -544,3 +544,159 @@ fn inspect_layer_x2_null_when_geometry_blocked() {
     assert!(l["object_counts"].is_object(), "{l}");
     assert!(l["x2"].is_null(), "{l}");
 }
+
+fn layer_recognition(sub: &str) -> PathBuf {
+    fixture(&format!("handwritten/layer-recognition/{sub}"))
+}
+
+#[test]
+fn inspect_layer_recognition_altium_gm1_outline_fallback() {
+    let out = inspect(&[layer_recognition("altium-gm1")]);
+    assert_eq!(out["status"], "ok", "{out}");
+    let board = &out["data"]["board"];
+    assert_eq!(board["copper_layer_count"], 2);
+    assert_eq!(board["outline"]["source"], "profile_layer");
+    assert_eq!(board["outline"]["source_path"], "altium-gm1/board.GM1");
+    assert_eq!(board["outline"]["width_nm"], 40_000_000);
+    assert_eq!(board["outline"]["height_nm"], 30_000_000);
+
+    let gm1 = layer(&out, "altium-gm1/board.GM1");
+    assert_eq!(gm1["role"], "profile");
+    assert_eq!(gm1["role_source"], "naming_rule");
+    assert_eq!(gm1["role_detail"], "altium:GM1");
+    assert_eq!(gm1["confidence"], "low");
+    assert_eq!(gm1["conflicted"], true);
+
+    let conflict = diags(&out, "layer_role_conflict");
+    assert_eq!(conflict.len(), 1, "{out}");
+    assert!(conflict[0]["chosen"].is_null());
+    assert_eq!(conflict[0]["severity"], "warning");
+    assert_eq!(conflict[0]["candidates"][0]["recommended"], true);
+    assert_eq!(
+        conflict[0]["resolve_with"][0]["value"],
+        "altium-gm1/board.GM1=Profile:NP"
+    );
+    assert!(diags(&out, "layer_outline_missing").is_empty());
+}
+
+#[test]
+fn inspect_layer_recognition_altium_gko_keeps_gm1_other() {
+    let out = inspect(&[layer_recognition("altium-gko-gm1")]);
+    assert_eq!(out["status"], "ok", "{out}");
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["source_path"], "altium-gko-gm1/board.GKO");
+    assert_eq!(outline["width_nm"], 30_000_000);
+    assert_eq!(outline["height_nm"], 20_000_000);
+
+    assert_eq!(layer(&out, "altium-gko-gm1/board.GKO")["role"], "profile");
+    let gm1 = layer(&out, "altium-gko-gm1/board.GM1");
+    assert_eq!(gm1["role"], "other");
+    assert_eq!(gm1["role_detail"], "altium:GM<n>");
+    assert!(diags(&out, "layer_outline_multiple").is_empty());
+    assert!(diags(&out, "layer_role_conflict").is_empty());
+}
+
+#[test]
+fn inspect_layer_recognition_eagle9_default_cam() {
+    let out = inspect(&[layer_recognition("eagle9-default")]);
+    assert_eq!(out["status"], "ok", "{out}");
+    let board = &out["data"]["board"];
+    assert_eq!(board["copper_layer_count"], 2);
+    assert_eq!(
+        board["outline"]["source_path"],
+        "eagle9-default/profile.gbr"
+    );
+    assert_eq!(board["outline"]["width_nm"], 40_000_000);
+    assert_eq!(board["outline"]["height_nm"], 30_000_000);
+    assert_eq!(board["holes"]["total_hits"], 2);
+
+    for (path, role, detail) in [
+        (
+            "eagle9-default/copper_top.gbr",
+            "copper_top",
+            "eagle:copper_top",
+        ),
+        (
+            "eagle9-default/copper_bottom.gbr",
+            "copper_bottom",
+            "eagle:copper_bottom",
+        ),
+        ("eagle9-default/profile.gbr", "profile", "eagle:profile"),
+        (
+            "eagle9-default/drill_1_16.xln",
+            "drill",
+            "eagle:drill_<a>_<b>",
+        ),
+    ] {
+        let l = layer(&out, path);
+        assert_eq!(l["role"], role, "{path}");
+        assert_eq!(l["role_source"], "naming_rule", "{path}");
+        assert_eq!(l["role_detail"], detail, "{path}");
+    }
+    assert!(diags(&out, "layer_role_unknown").is_empty(), "{out}");
+    assert!(diags(&out, "layer_outline_missing").is_empty());
+}
+
+#[test]
+fn inspect_layer_recognition_eagle9_dotted_names() {
+    let out = inspect(&[layer_recognition("eagle9-dotted")]);
+    assert_eq!(out["status"], "ok", "{out}");
+    let board = &out["data"]["board"];
+    assert_eq!(board["copper_layer_count"], 2);
+    assert_eq!(
+        board["outline"]["source_path"],
+        "eagle9-dotted/tdr.boardoutline.ger"
+    );
+    assert_eq!(board["outline"]["width_nm"], 30_000_000);
+    assert_eq!(board["outline"]["height_nm"], 25_000_000);
+    assert_eq!(board["holes"]["total_hits"], 2);
+
+    for (path, role, detail) in [
+        (
+            "eagle9-dotted/tdr.toplayer.ger",
+            "copper_top",
+            "eagle:toplayer",
+        ),
+        (
+            "eagle9-dotted/tdr.bottomlayer.ger",
+            "copper_bottom",
+            "eagle:bottomlayer",
+        ),
+        (
+            "eagle9-dotted/tdr.boardoutline.ger",
+            "profile",
+            "eagle:boardoutline",
+        ),
+        ("eagle9-dotted/tdr.drills.xln", "drill", "eagle:drills"),
+    ] {
+        let l = layer(&out, path);
+        assert_eq!(l["role"], role, "{path}");
+        assert_eq!(l["role_source"], "naming_rule", "{path}");
+        assert_eq!(l["role_detail"], detail, "{path}");
+    }
+    assert!(diags(&out, "layer_role_unknown").is_empty(), "{out}");
+}
+
+#[test]
+fn inspect_layer_recognition_gm1_job_size_keeps_gbrjob_outline() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pkg = dir.path().join("pkg");
+    fs::create_dir(&pkg).expect("mkdir");
+    for name in ["board.GTL", "board.GBL", "board.GM1"] {
+        fs::copy(layer_recognition("altium-gm1").join(name), pkg.join(name)).expect("copy fixture");
+    }
+    write(
+        &pkg,
+        "board.gbrjob",
+        "{\n  \"Header\": {\n    \"GenerationSoftware\": {\"Vendor\": \"Test\", \"Application\": \"Test\", \"Version\": \"1\"}\n  },\n  \"GeneralSpecs\": {\n    \"Size\": {\"X\": 50.0, \"Y\": 40.0}\n  }\n}\n",
+    );
+
+    let out = inspect(&[pkg]);
+    assert_eq!(out["status"], "ok", "{out}");
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["source"], "gbrjob");
+    assert_eq!(outline["width_nm"], 50_000_000);
+    assert_eq!(outline["height_nm"], 40_000_000);
+    assert_eq!(layer(&out, "pkg/board.GM1")["role"], "other");
+    assert!(diags(&out, "layer_role_conflict").is_empty(), "{out}");
+}
