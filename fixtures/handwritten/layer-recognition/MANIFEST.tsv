@@ -1,0 +1,16 @@
+path	origin	license	sha256	generator	notes
+altium-gm1/board.GTL	handwritten	MIT	836231d623c103f567e5cd362858ac7a4ae5b3caee79dca90f496a33315280aa	-	Altium-style top copper without X2: two D10 C0.8 flashes
+altium-gm1/board.GBL	handwritten	MIT	8141cc89978caa1305c3908c3cabf17389f2824d4810fe8d59d0f129989350cf	-	Altium-style bottom copper without X2: two D10 C0.8 flashes (content differs from GTL)
+altium-gm1/board.GM1	handwritten	MIT	8e94498add3c551dba9ceed10d33b1e411456e8ef87d373d24c653fa0c27dca0	-	Altium mechanical 1 without X2: closed 40 x 30 mm outline, no GKO in this package (GM1 outline fallback)
+altium-gko-gm1/board.GTL	handwritten	MIT	836231d623c103f567e5cd362858ac7a4ae5b3caee79dca90f496a33315280aa	-	Altium-style top copper without X2
+altium-gko-gm1/board.GBL	handwritten	MIT	8141cc89978caa1305c3908c3cabf17389f2824d4810fe8d59d0f129989350cf	-	Altium-style bottom copper without X2
+altium-gko-gm1/board.GKO	handwritten	MIT	4011a89fbeaec3be746e29ef18f7208bbd34429be5b8c69e93e498c59fee9808	-	Altium keep-out/outline without X2: closed 30 x 20 mm outline, the only Profile layer
+altium-gko-gm1/board.GM1	handwritten	MIT	8e94498add3c551dba9ceed10d33b1e411456e8ef87d373d24c653fa0c27dca0	-	Altium mechanical 1 without X2: closed 40 x 30 mm rectangle that must stay other when GKO exists
+eagle9-default/copper_top.gbr	handwritten	MIT	836231d623c103f567e5cd362858ac7a4ae5b3caee79dca90f496a33315280aa	-	EAGLE 9 default CAM top copper name without X2
+eagle9-default/copper_bottom.gbr	handwritten	MIT	8141cc89978caa1305c3908c3cabf17389f2824d4810fe8d59d0f129989350cf	-	EAGLE 9 default CAM bottom copper name without X2
+eagle9-default/profile.gbr	handwritten	MIT	b21eb75306a8fc59f44cb0a1f489b72581709da5d0b7d65f3ca73836fadac1f7	-	EAGLE 9 default CAM profile without X2, empty %IN*%: closed 40 x 30 mm outline
+eagle9-default/drill_1_16.xln	handwritten	MIT	d927bc0ec00f47c3f7f5522a8482bcc8c436e7f704b65b2e7ab8d50e0b8fd3fe	-	EAGLE 9 default CAM Excellon drill_<a>_<b>.xln: METRIC TZ, one T1 C0.8 tool, two hits, no creation timestamp
+eagle9-dotted/tdr.toplayer.ger	handwritten	MIT	836231d623c103f567e5cd362858ac7a4ae5b3caee79dca90f496a33315280aa	-	EAGLE 9 third-party CAM <stem>.toplayer.ger top copper without X2
+eagle9-dotted/tdr.bottomlayer.ger	handwritten	MIT	8141cc89978caa1305c3908c3cabf17389f2824d4810fe8d59d0f129989350cf	-	EAGLE 9 third-party CAM <stem>.bottomlayer.ger bottom copper without X2
+eagle9-dotted/tdr.boardoutline.ger	handwritten	MIT	3244633ff1bebc88ad5c8df283b595521518f17d7bb689489dbc213edaeb902b	-	EAGLE 9 third-party CAM <stem>.boardoutline.ger: closed 30 x 25 mm outline
+eagle9-dotted/tdr.drills.xln	handwritten	MIT	d927bc0ec00f47c3f7f5522a8482bcc8c436e7f704b65b2e7ab8d50e0b8fd3fe	-	EAGLE 9 third-party CAM <stem>.drills.xln Excellon: two hits

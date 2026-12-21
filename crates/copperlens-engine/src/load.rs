@@ -10,7 +10,8 @@
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
-//! 5. X2 / XNC 属性 + job 声明 + 文件名规则交给 `identify_layers`，再求叠层顺序；
+//! 5. X2 / XNC 属性 + job 声明 + 文件名规则交给 `identify_layers_with_job`（附 gbrjob 是否声明了
+//!    Size，决定是否允许板框回退），再求叠层顺序；
 //! 6. 钻孔镀铜合并：仍为 Unknown 的 tool 采用层识别给出的 plating，此后仍为 Unknown 的 tool
 //!    每个文件出一条 excellon_plating_unknown；
 //! 7. 同目录 nc_param.txt 的提示与几何印证（唯一 Profile 层的中心线 bbox、铜层 flash 点）只给
@@ -163,7 +164,11 @@ pub fn load_board(
             claims,
         });
     }
-    let (identities, identify_diags) = identify::identify_layers(&identify_inputs, overrides);
+    let job_has_size = job
+        .as_ref()
+        .is_some_and(|j: &JobFacts| j.size_x.is_some() && j.size_y.is_some());
+    let (identities, identify_diags) =
+        identify::identify_layers_with_job(&identify_inputs, overrides, job_has_size);
     diagnostics.extend(identify_diags);
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (stack_order, stack_diags) =

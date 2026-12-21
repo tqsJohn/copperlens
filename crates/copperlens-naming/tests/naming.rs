@@ -3,7 +3,7 @@
 
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::LayerRole;
-use copperlens_naming::{classify, NamingMatch, Strength, Vendor};
+use copperlens_naming::{classify, outline_fallback, NamingMatch, Strength, Vendor};
 
 fn found(
     vendor: Vendor,
@@ -356,4 +356,181 @@ fn altium_inner_layer_index() {
     for name in ["board.G0", "board.G31", "board.GP0"] {
         assert_eq!(classify(name), [], "{name}");
     }
+}
+
+#[test]
+fn eagle9_style_names() {
+    let drills = found(
+        Vendor::Eagle,
+        "drills",
+        LayerRole::Drill,
+        None,
+        None,
+        Strength::Weak,
+    );
+    let layer_pair = found(
+        Vendor::Eagle,
+        "drill_<a>_<b>",
+        LayerRole::Drill,
+        None,
+        None,
+        Strength::Weak,
+    );
+    let cases = [
+        (
+            "copper_top.gbr",
+            eagle("copper_top", LayerRole::CopperTop, Some(1)),
+        ),
+        (
+            "copper_bottom.gbr",
+            eagle("copper_bottom", LayerRole::CopperBottom, None),
+        ),
+        (
+            "soldermask_top.gbr",
+            eagle("soldermask_top", LayerRole::SoldermaskTop, None),
+        ),
+        (
+            "soldermask_bottom.gbr",
+            eagle("soldermask_bottom", LayerRole::SoldermaskBottom, None),
+        ),
+        (
+            "silkscreen_top.gbr",
+            eagle("silkscreen_top", LayerRole::LegendTop, None),
+        ),
+        (
+            "silkscreen_bottom.gbr",
+            eagle("silkscreen_bottom", LayerRole::LegendBottom, None),
+        ),
+        (
+            "solderpaste_top.gbr",
+            eagle("solderpaste_top", LayerRole::PasteTop, None),
+        ),
+        (
+            "solderpaste_bottom.gbr",
+            eagle("solderpaste_bottom", LayerRole::PasteBottom, None),
+        ),
+        ("profile.gbr", eagle("profile", LayerRole::Profile, None)),
+        (
+            "TDR1.toplayer.ger",
+            eagle("toplayer", LayerRole::CopperTop, Some(1)),
+        ),
+        (
+            "TDR1.bottomlayer.ger",
+            eagle("bottomlayer", LayerRole::CopperBottom, None),
+        ),
+        (
+            "TDR1.topsoldermask.ger",
+            eagle("topsoldermask", LayerRole::SoldermaskTop, None),
+        ),
+        (
+            "TDR1.bottomsoldermask.ger",
+            eagle("bottomsoldermask", LayerRole::SoldermaskBottom, None),
+        ),
+        (
+            "TDR1.topsilkscreen.ger",
+            eagle("topsilkscreen", LayerRole::LegendTop, None),
+        ),
+        (
+            "TDR1.bottomsilkscreen.ger",
+            eagle("bottomsilkscreen", LayerRole::LegendBottom, None),
+        ),
+        (
+            "TDR1.tcream.ger",
+            eagle("tcream", LayerRole::PasteTop, None),
+        ),
+        (
+            "TDR1.bcream.ger",
+            eagle("bcream", LayerRole::PasteBottom, None),
+        ),
+        (
+            "TDR1.boardoutline.ger",
+            eagle("boardoutline", LayerRole::Profile, None),
+        ),
+        (
+            "board.copper_top.gbr",
+            eagle("copper_top", LayerRole::CopperTop, Some(1)),
+        ),
+        (
+            "pkg.zip!/copper_top.gbr",
+            eagle("copper_top", LayerRole::CopperTop, Some(1)),
+        ),
+        ("drills.xln", drills),
+        ("TDR1.drills.xln", drills),
+        ("drill_1_16.xln", layer_pair),
+    ];
+    for (name, want) in cases {
+        assert_eq!(classify(name), [want], "{name}");
+    }
+
+    assert_eq!(classify("COPPER_TOP.GBR"), classify("copper_top.gbr"));
+    assert_eq!(classify("TDR1.TopLayer.GER"), classify("TDR1.toplayer.ger"));
+    assert_eq!(classify("DRILL_1_2.XLN"), [layer_pair]);
+}
+
+#[test]
+fn eagle9_rules_need_exact_segment_and_extension() {
+    let no_eagle_hit = [
+        (
+            "profile.GTL",
+            [altium("GTL", LayerRole::CopperTop, Some(1))],
+        ),
+        (
+            "board.toplayer.GTL",
+            [altium("GTL", LayerRole::CopperTop, Some(1))],
+        ),
+        ("copper_top.drl", [altium_drl(None)]),
+    ];
+    for (name, want) in no_eagle_hit {
+        let got = classify(name);
+        assert!(got.iter().all(|m| m.vendor != Vendor::Eagle), "{name}");
+        assert_eq!(got, want, "{name}");
+    }
+
+    for name in [
+        "x-copper_top.gbr",
+        "TINYMODULE-V3_Profile.gbr",
+        "mystery.xln",
+        "copper_l2.gbr",
+        "drill_a_16.xln",
+        "drill_1_.xln",
+        "drill__16.xln",
+        "drill_1_16.gbr",
+        "profile.xln",
+        "copper_top_x.gbr",
+        "copper_top",
+    ] {
+        assert_eq!(classify(name), [], "{name}");
+    }
+}
+
+#[test]
+fn altium_gm1_outline_fallback() {
+    let gm1 = Some(found(
+        Vendor::Altium,
+        "GM1",
+        LayerRole::Profile,
+        None,
+        None,
+        Strength::Weak,
+    ));
+    assert_eq!(outline_fallback("board.GM1"), gm1);
+    assert_eq!(outline_fallback("board.gm1"), gm1);
+    assert_eq!(outline_fallback("pkg.zip!/SimpleFOCDriver.GM1"), gm1);
+    for name in [
+        "board.GM2",
+        "board.GM10",
+        "board.GM01",
+        "board.GM",
+        "board.GKO",
+        "GM1",
+        "board.GM1.bak",
+        "board-GM1.gbr",
+    ] {
+        assert_eq!(outline_fallback(name), None, "{name}");
+    }
+    // classify 不变：GM1 仍是机械层 Other
+    assert_eq!(
+        classify("board.GM1"),
+        [altium("GM<n>", LayerRole::Other, None)]
+    );
 }
