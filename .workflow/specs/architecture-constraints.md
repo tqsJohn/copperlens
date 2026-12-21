@@ -556,7 +556,7 @@ release profile 中 rstar、copperlens-engine、copperlens-geom 用 package 级 
 
 </spec-entry>
 
-<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261217-fd86ac7e7e171d92" title="GAP-1 的延迟守护以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scripts/ci/gen-c4-scale.sh 按字节重建语料（sha256 af1b2928…0380314），预热 1 次后计时 3" sourceRef="session:20261216-core-parse-measure:KDC-fd86ac7e7e171d92">
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-20" sid="S-20261217-fd86ac7e7e171d92" title="GAP-1 的延迟守护以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scripts/ci/gen-c4-scale.sh 按字节重建语料（sha256 af1b2928…0380314），预热 1 次后计时 3" sourceRef="session:20261216-core-parse-measure:KDC-fd86ac7e7e171d92" status="deprecated" superseded-by="S-20261221-ce654614724806c3">
 
 ### GAP-1 的延迟守护以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scripts/ci/gen-c4-scale.sh 按字节重建语料（sha256 af1b2928…0380314），预热 1 次后计时 3
 
@@ -752,5 +752,247 @@ acid_trap 的整数夹角计算只能接收已约分的整数格点向量：距�
 ### acid_trap 的真值采用 S-B（L 尺度弦）：顶点 v* 与两侧边界上第一个距 v* 恰为 L = ACID_L_MIN_NM 的真实点所成两弦的夹角；每侧误差为 asin((2δ_w + h)/L)；删除曲率特征机制。取代 spe
 
 acid_trap 的真值采用 S-B（L 尺度弦）：顶点 v* 与两侧边界上第一个距 v* 恰为 L = ACID_L_MIN_NM 的真实点所成两弦的夹角；每侧误差为 asin((2δ_w + h)/L)；删除曲率特征机制。取代 spec architecture-constraints-045 与 -030；ArcStroke 圆环只保留用于 δ_w 偏差图元的相交筛选
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-0665abda7338c8de" title="diff 跨版本匹配键不得使用 files[].path、AttrSetId、D 码、Excellon tool 号；一对多 / 多对一一律输出 ambiguous_group 加诊断，不用贪心、最近距离或最优分配消解" sourceRef="session:20261216-diff-x2-query:KDC-0665abda7338c8de">
+
+### diff 跨版本匹配键不得使用 files[].path、AttrSetId、D 码、Excellon tool 号；一对多 / 多对一一律输出 ambiguous_group 加诊断，不用贪心、最近距离或最优分配消解
+
+diff 跨版本匹配键不得使用 files[].path、AttrSetId、D 码、Excellon tool 号；一对多 / 多对一一律输出 ambiguous_group 加诊断，不用贪心、最近距离或最优分配消解
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-1418f93c163195c4" title="读取 X2 对象属性一律经 copperlens_engine::x2::effective_attrs（ItemOrigin 自带属性集），不得用 ItemOrigin.object 回查 GraphicsObject.attrs；que" sourceRef="session:20261216-diff-x2-query:KDC-1418f93c163195c4">
+
+### 读取 X2 对象属性一律经 copperlens_engine::x2::effective_attrs（ItemOrigin 自带属性集），不得用 ItemOrigin.object 回查 GraphicsObject.attrs；que
+
+读取 X2 对象属性一律经 copperlens_engine::x2::effective_attrs（ItemOrigin 自带属性集），不得用 ItemOrigin.object 回查 GraphicsObject.attrs；query 与 diff 共用这一纯函数
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-1d53ed0752e54088" title="判断某侧是否仍被阻断要看诊断的 affected_outputs，而不是诊断是否存在（覆盖参数只会填 chosen 并清空 affected_outputs，不删除诊断）" sourceRef="session:20261216-diff-x2-query:KDC-1d53ed0752e54088">
+
+### 判断某侧是否仍被阻断要看诊断的 affected_outputs，而不是诊断是否存在（覆盖参数只会填 chosen 并清空 affected_outputs，不删除诊断）
+
+判断某侧是否仍被阻断要看诊断的 affected_outputs，而不是诊断是否存在（覆盖参数只会填 chosen 并清空 affected_outputs，不删除诊断）
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-3a06d0dfb784d039" title="query 与 diff 对拍不变式：某层 query 全部行数 = 该层 diff 记录引用的行 + unchanged 计数 + blocked 计数 + skipped_layers；只含属性面的 modified 记录，其 attr" sourceRef="session:20261216-diff-x2-query:KDC-3a06d0dfb784d039">
+
+### query 与 diff 对拍不变式：某层 query 全部行数 = 该层 diff 记录引用的行 + unchanged 计数 + blocked 计数 + skipped_layers；只含属性面的 modified 记录，其 attr
+
+query 与 diff 对拍不变式：某层 query 全部行数 = 该层 diff 记录引用的行 + unchanged 计数 + blocked 计数 + skipped_layers；只含属性面的 modified 记录，其 attributes / inner_attributes 须与两侧 query 行的 attrs / inner_attrs 一致
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-3fd598794ff729b5" title="ingest 按 SHA-256 内容去重：手写测试包中，同一侧要构造歧义或多层时，各文件内容必须不同，否则会被 ingest_duplicate_content 丢掉" sourceRef="session:20261216-diff-x2-query:KDC-3fd598794ff729b5">
+
+### ingest 按 SHA-256 内容去重：手写测试包中，同一侧要构造歧义或多层时，各文件内容必须不同，否则会被 ingest_duplicate_content 丢掉
+
+ingest 按 SHA-256 内容去重：手写测试包中，同一侧要构造歧义或多层时，各文件内容必须不同，否则会被 ingest_duplicate_content 丢掉
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-4860b8356156b29d" title="diff 记录的 delta_nm 统一取 new_at − old_at，不减 align" sourceRef="session:20261216-diff-x2-query:KDC-4860b8356156b29d">
+
+### diff 记录的 delta_nm 统一取 new_at − old_at，不减 align
+
+diff 记录的 delta_nm 统一取 new_at − old_at，不减 align
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-5773d23fcdd93347" title="clippy::result_large_err / large_enum_variant 一律通过装箱解决（Box&lt;Diagnostic&gt;、Box&lt;FieldChanges&gt;），不得加 allow 抑制" sourceRef="session:20261216-diff-x2-query:KDC-5773d23fcdd93347">
+
+### clippy::result_large_err / large_enum_variant 一律通过装箱解决（Box<Diagnostic>、Box<FieldChanges>），不得加 allow 抑制
+
+clippy::result_large_err / large_enum_variant 一律通过装箱解决（Box<Diagnostic>、Box<FieldChanges>），不得加 allow 抑制
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-5b7ab572549ab16e" title="钻孔多重集消去时，孔径必须参与“几何完全相同”的判定（即使孔径不进匹配键）；同孔心多孔不得按对象顺序配对" sourceRef="session:20261216-diff-x2-query:KDC-5b7ab572549ab16e">
+
+### 钻孔多重集消去时，孔径必须参与“几何完全相同”的判定（即使孔径不进匹配键）；同孔心多孔不得按对象顺序配对
+
+钻孔多重集消去时，孔径必须参与“几何完全相同”的判定（即使孔径不进匹配键）；同孔心多孔不得按对象顺序配对
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-660e2454a1a958ed" title="AttrSetId、D 码、object / instance 下标只在单个文件内有效，跨版本比较 X2 属性必须按属性名与解码后的值比较" sourceRef="session:20261216-diff-x2-query:KDC-660e2454a1a958ed">
+
+### AttrSetId、D 码、object / instance 下标只在单个文件内有效，跨版本比较 X2 属性必须按属性名与解码后的值比较
+
+AttrSetId、D 码、object / instance 下标只在单个文件内有效，跨版本比较 X2 属性必须按属性名与解码后的值比较
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-7a4112c523730ef6" title="UD-05a（补充 UD-05 B）：draw / arc / region 只做几何键精确匹配，几何不同只报 added / removed、不报几何类 modified，铜变化以层 XOR 为准；两侧几何精确命中且两侧都是 draw /" sourceRef="session:20261216-diff-x2-query:KDC-7a4112c523730ef6">
+
+### UD-05a（补充 UD-05 B）：draw / arc / region 只做几何键精确匹配，几何不同只报 added / removed、不报几何类 modified，铜变化以层 XOR 为准；两侧几何精确命中且两侧都是 draw /
+
+UD-05a（补充 UD-05 B）：draw / arc / region 只做几何键精确匹配，几何不同只报 added / removed、不报几何类 modified，铜变化以层 XOR 为准；两侧几何精确命中且两侧都是 draw / arc / region 时，按 UD-09 B 比较属性（按属性名比较解码后的值，.N 按集合，其余按有序列表，解码失败标 uncertain），属性不同报 modified 且只含属性面，属性相同才 unchanged
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261221-7ac4768b6d2d3fa5" title="X2 属性键名与属性值在 engine 输出前都必须经同一个 Redactor 脱敏；属性名不合法时，诊断 message 不得回显原名" sourceRef="session:20261216-diff-x2-query:KDC-7ac4768b6d2d3fa5">
+
+### X2 属性键名与属性值在 engine 输出前都必须经同一个 Redactor 脱敏；属性名不合法时，诊断 message 不得回显原名
+
+X2 属性键名与属性值在 engine 输出前都必须经同一个 Redactor 脱敏；属性名不合法时，诊断 message 不得回显原名
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-7ccff691556524ee" title="Gerber 格式钻孔层的 flash 带 .P 时用 (refdes, pin) 作键，否则进钻孔池以 (镀铜, 孔心) 为键；.N 只作被比较属性，不进键" sourceRef="session:20261216-diff-x2-query:KDC-7ccff691556524ee">
+
+### Gerber 格式钻孔层的 flash 带 .P 时用 (refdes, pin) 作键，否则进钻孔池以 (镀铜, 孔心) 为键；.N 只作被比较属性，不进键
+
+Gerber 格式钻孔层的 flash 带 .P 时用 (refdes, pin) 作键，否则进钻孔池以 (镀铜, 孔心) 为键；.N 只作被比较属性，不进键
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261221-850756232a2e6252" title="diff 光圈尺寸容差的最小单位取 D_ap = max(该层 AD 长度型参数打印小数位, 该层 FS 坐标小数位)，size_tolerance_nm = 两版 ap_lsb 各一半之和并在 layer_pairs 回显；导出器省略尾随" sourceRef="session:20261216-diff-x2-query:KDC-850756232a2e6252">
+
+### diff 光圈尺寸容差的最小单位取 D_ap = max(该层 AD 长度型参数打印小数位, 该层 FS 坐标小数位)，size_tolerance_nm = 两版 ap_lsb 各一半之和并在 layer_pairs 回显；导出器省略尾随
+
+diff 光圈尺寸容差的最小单位取 D_ap = max(该层 AD 长度型参数打印小数位, 该层 FS 坐标小数位)，size_tolerance_nm = 两版 ap_lsb 各一半之和并在 layer_pairs 回显；导出器省略尾随零时不得按打印位数放宽容差（用户确认，补充 MAT-003 裁定）
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-897658fd9ea4ced6" title="query / inspect / diff 输出的 X2 属性值都经 pii::redact 脱敏；过滤、计数与 key_digest 一律用原始值计算" sourceRef="session:20261216-diff-x2-query:KDC-897658fd9ea4ced6">
+
+### query / inspect / diff 输出的 X2 属性值都经 pii::redact 脱敏；过滤、计数与 key_digest 一律用原始值计算
+
+query / inspect / diff 输出的 X2 属性值都经 pii::redact 脱敏；过滤、计数与 key_digest 一律用原始值计算
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261221-8c36ba295425983e" title="diff 中量化坐标的规范化排序只用于精确键；容差匹配必须对等价顺序逐一试配（Stroke 两种端点顺序、Polygon 全部循环起点），推导量（圆弧圆心等）按其实际量化误差放宽，不得放宽直接坐标的 UD-08 公式" sourceRef="session:20261216-diff-x2-query:KDC-8c36ba295425983e">
+
+### diff 中量化坐标的规范化排序只用于精确键；容差匹配必须对等价顺序逐一试配（Stroke 两种端点顺序、Polygon 全部循环起点），推导量（圆弧圆心等）按其实际量化误差放宽，不得放宽直接坐标的 UD-08 公式
+
+diff 中量化坐标的规范化排序只用于精确键；容差匹配必须对等价顺序逐一试配（Stroke 两种端点顺序、Polygon 全部循环起点），推导量（圆弧圆心等）按其实际量化误差放宽，不得放宽直接坐标的 UD-08 公式
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261221-9092c3be552d9981" title="diff 输出中由坐标派生的 JSON 整数（如变化包围盒）超出安全整数范围时，置 null 并发 json_integer_out_of_range，不得返回 internal" sourceRef="session:20261216-diff-x2-query:KDC-9092c3be552d9981">
+
+### diff 输出中由坐标派生的 JSON 整数（如变化包围盒）超出安全整数范围时，置 null 并发 json_integer_out_of_range，不得返回 internal
+
+diff 输出中由坐标派生的 JSON 整数（如变化包围盒）超出安全整数范围时，置 null 并发 json_integer_out_of_range，不得返回 internal
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-9255ad3293f707f9" title="X2 层级焊盘的 outline_changed 除比较 extra 外，还比较平移到首点后的相对点列（容差 2·tol），因为矩形 / 多边形光圈的尺寸变化只体现在点列上" sourceRef="session:20261216-diff-x2-query:KDC-9255ad3293f707f9">
+
+### X2 层级焊盘的 outline_changed 除比较 extra 外，还比较平移到首点后的相对点列（容差 2·tol），因为矩形 / 多边形光圈的尺寸变化只体现在点列上
+
+X2 层级焊盘的 outline_changed 除比较 extra 外，还比较平移到首点后的相对点列（容差 2·tol），因为矩形 / 多边形光圈的尺寸变化只体现在点列上
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-997c7f505c712892" title="Group 的几何由 at 与 parts 决定（变换已作用在 parts 上），GroupKey 只是 compose 在单层内的缓存键，不参与跨侧几何相同判定" sourceRef="session:20261216-diff-x2-query:KDC-997c7f505c712892">
+
+### Group 的几何由 at 与 parts 决定（变换已作用在 parts 上），GroupKey 只是 compose 在单层内的缓存键，不参与跨侧几何相同判定
+
+Group 的几何由 at 与 parts 决定（变换已作用在 parts 上），GroupKey 只是 compose 在单层内的缓存键，不参与跨侧几何相同判定
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-a35eb10f11f3f21f" title="transform 规范化复用 geom 的 GroupKey.transform（canonical），diff 内不另写一份规范化规则" sourceRef="session:20261216-diff-x2-query:KDC-a35eb10f11f3f21f">
+
+### transform 规范化复用 geom 的 GroupKey.transform（canonical），diff 内不另写一份规范化规则
+
+transform 规范化复用 geom 的 GroupKey.transform（canonical），diff 内不另写一份规范化规则
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-ade1fb08b1616784" title="diff 的包级展开预算是 UD-12 显式例外：每侧各用一个 WorkMeter::new(PACKAGE_WEIGHT_MAX)，XOR 另用独立 tick 计数器并在调用布尔引擎前计费；其他命令不得照搬，预算常量不改，超限不降级" sourceRef="session:20261216-diff-x2-query:KDC-ade1fb08b1616784">
+
+### diff 的包级展开预算是 UD-12 显式例外：每侧各用一个 WorkMeter::new(PACKAGE_WEIGHT_MAX)，XOR 另用独立 tick 计数器并在调用布尔引擎前计费；其他命令不得照搬，预算常量不改，超限不降级
+
+diff 的包级展开预算是 UD-12 显式例外：每侧各用一个 WorkMeter::new(PACKAGE_WEIGHT_MAX)，XOR 另用独立 tick 计数器并在调用布尔引擎前计费；其他命令不得照搬，预算常量不改，超限不降级
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-b2bcd87194bc9fab" title="CLI 参数校验接受的数值范围，必须保证所有派生输出坐标（如 坐标 − align）仍在 JSON 安全整数范围内；否则在输出前发出明确的 Blocked 诊断，不得落入 internal" sourceRef="session:20261216-diff-x2-query:KDC-b2bcd87194bc9fab">
+
+### CLI 参数校验接受的数值范围，必须保证所有派生输出坐标（如 坐标 − align）仍在 JSON 安全整数范围内；否则在输出前发出明确的 Blocked 诊断，不得落入 internal
+
+CLI 参数校验接受的数值范围，必须保证所有派生输出坐标（如 坐标 − align）仍在 JSON 安全整数范围内；否则在输出前发出明确的 Blocked 诊断，不得落入 internal
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-21" sid="S-20261220-b4cc219cf0eef59c" title="Excellon 坐标 LSB 按单位取该单位下坐标实际打印的最大小数位数（全零坐标不计入），带小数点格式不按 Exact 处理，避免精度不同的两版把同一个孔误报成 removed + added" sourceRef="session:20261216-diff-x2-query:KDC-b4cc219cf0eef59c">
+
+### Excellon 坐标 LSB 按单位取该单位下坐标实际打印的最大小数位数（全零坐标不计入），带小数点格式不按 Exact 处理，避免精度不同的两版把同一个孔误报成 removed + added
+
+Excellon 坐标 LSB 按单位取该单位下坐标实际打印的最大小数位数（全零坐标不计入），带小数点格式不按 Exact 处理，避免精度不同的两版把同一个孔误报成 removed + added
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-bd7c04f98fae3409" title="Region 的 GeoKey.points 必须包含圆弧段圆心，圆心随 align 平移并与端点一样按容差比较；凡会被平移或按容差比较的坐标都不得编码进 extra 字节" sourceRef="session:20261216-diff-x2-query:KDC-bd7c04f98fae3409">
+
+### Region 的 GeoKey.points 必须包含圆弧段圆心，圆心随 align 平移并与端点一样按容差比较；凡会被平移或按容差比较的坐标都不得编码进 extra 字节
+
+Region 的 GeoKey.points 必须包含圆弧段圆心，圆心随 align 平移并与端点一样按容差比较；凡会被平移或按容差比较的坐标都不得编码进 extra 字节
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-cd46392b93d80179" title="diff 诊断的 span、id、affected_outputs、resolve_with 一律带 old: / new: 侧前缀；两侧诊断并入信封时按 id 去重，data 引用的每个诊断 id 都必须存在于信封中" sourceRef="session:20261216-diff-x2-query:KDC-cd46392b93d80179">
+
+### diff 诊断的 span、id、affected_outputs、resolve_with 一律带 old: / new: 侧前缀；两侧诊断并入信封时按 id 去重，data 引用的每个诊断 id 都必须存在于信封中
+
+diff 诊断的 span、id、affected_outputs、resolve_with 一律带 old: / new: 侧前缀；两侧诊断并入信封时按 id 去重，data 引用的每个诊断 id 都必须存在于信封中
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-ce61f74e637f5530" title="判断两侧图元几何相同（如 XOR identical_items）时必须逐字段显式比较几何（坐标、尺寸、region validity 与轮廓段、极性；Group 只比 at 与逐个部件），不得直接用 Shape / Contour / A" sourceRef="session:20261216-diff-x2-query:KDC-ce61f74e637f5530">
+
+### 判断两侧图元几何相同（如 XOR identical_items）时必须逐字段显式比较几何（坐标、尺寸、region validity 与轮廓段、极性；Group 只比 at 与逐个部件），不得直接用 Shape / Contour / A
+
+判断两侧图元几何相同（如 XOR identical_items）时必须逐字段显式比较几何（坐标、尺寸、region validity 与轮廓段、极性；Group 只比 at 与逐个部件），不得直接用 Shape / Contour / Arc 的派生 PartialEq，因为它会带入 Contour.pos（SrcPos）与 GroupKey（D 码 / 变换缓存键），把纯表示变化误判为几何变化
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-cf03e81be1260d13" title="diff 的 query↔diff 行计数不变式测试，fixture 必须覆盖一侧镀铜未知、另一侧镀铜已知的组合；只断言 PoolOutcome 不算覆盖接线层" sourceRef="session:20261216-diff-x2-query:KDC-cf03e81be1260d13">
+
+### diff 的 query↔diff 行计数不变式测试，fixture 必须覆盖一侧镀铜未知、另一侧镀铜已知的组合；只断言 PoolOutcome 不算覆盖接线层
+
+diff 的 query↔diff 行计数不变式测试，fixture 必须覆盖一侧镀铜未知、另一侧镀铜已知的组合；只断言 PoolOutcome 不算覆盖接线层
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-f81eb9d70bede491" title="某池或某输入被 Blocked 时，结论可能依赖它的对侧剩余对象都必须标为 Blocked 并引用同一诊断，不得按确定的 added / removed 输出" sourceRef="session:20261216-diff-x2-query:KDC-f81eb9d70bede491">
+
+### 某池或某输入被 Blocked 时，结论可能依赖它的对侧剩余对象都必须标为 Blocked 并引用同一诊断，不得按确定的 added / removed 输出
+
+某池或某输入被 Blocked 时，结论可能依赖它的对侧剩余对象都必须标为 Blocked 并引用同一诊断，不得按确定的 added / removed 输出
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261221-fa8abdd498bb3506" title="XNC TA / TO 名称按 Gerber 名称文法校验时，必须把带前导 '.' 的片段交给 valid_name；先剥掉 '.' 再校验会让 valid_name 再剥一次点，从而放行 TA..X" sourceRef="session:20261216-diff-x2-query:KDC-fa8abdd498bb3506">
+
+### XNC TA / TO 名称按 Gerber 名称文法校验时，必须把带前导 '.' 的片段交给 valid_name；先剥掉 '.' 再校验会让 valid_name 再剥一次点，从而放行 TA..X
+
+XNC TA / TO 名称按 Gerber 名称文法校验时，必须把带前导 '.' 的片段交给 valid_name；先剥掉 '.' 再校验会让 valid_name 再剥一次点，从而放行 TA..X
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,manual" date="2026-12-21" sid="S-20261221-ce654614724806c3" title="GAP-1 的延迟观测以 CI 作业 perf-c4 为准：certified 断言阻断，超 5000 ms 预算只告警（ISS-20261218-002）" sourceRef="session:20261221-companion-s3-pr-merge:KDC-ce654614724806c3" supersedes="S-20261217-fd86ac7e7e171d92">
+
+### GAP-1 的延迟观测以 CI 作业 perf-c4 为准：certified 断言阻断，超 5000 ms 预算只告警（ISS-20261218-002）
+
+GAP-1 的延迟观测以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scripts/ci/gen-c4-scale.sh 按字节重建语料（sha256 af1b2928…0380314），预热 1 次后计时 3 次取中位数，预算 5000 ms。每次都断言结果为 certified 且 uncertain=false，违反即失败（阻断）；中位数超预算只发 ::warning，不阻断。
+
+原因：GitHub runner 上同一份代码的中位数波动约 ±30%（4089–6335 ms），而预算余量只有 0–9%，绝对阈值会持续误报；计时步骤失败还会跳过同一 job 中后续的 measure-adversarial / measure-package 守护。改为同一 runner 上的相对 A/B 判定（ISS-20261218-002）之后，才能把延迟恢复为门禁。本地数据只作参考。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-21" sid="S-20261220-6a2462c0140ae6ec" title="acid_trap 测试独立求 S-B 弦真值时不得对两侧弦端点同时做 N 倍放大后求夹角；先取每轴 floor / ceil 的整数盒，再对角点求并集，避免 u128 溢出" sourceRef="session:20261220-ralph-s2-correctness:KDC-6a2462c0140ae6ec">
+
+### acid_trap 测试独立求 S-B 弦真值时不得对两侧弦端点同时做 N 倍放大后求夹角；先取每轴 floor / ceil 的整数盒，再对角点求并集，避免 u128 溢出
+
+acid_trap 测试独立求 S-B 弦真值时不得对两侧弦端点同时做 N 倍放大后求夹角；先取每轴 floor / ceil 的整数盒，再对角点求并集，避免 u128 溢出
 
 </spec-entry>
