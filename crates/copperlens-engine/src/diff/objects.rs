@@ -145,18 +145,53 @@ fn gap(a: Nm, b: Nm) -> i128 {
     (i128::from(a.0) - i128::from(b.0)).abs()
 }
 
-/// 容差匹配：点数相同，且每个点 i 两坐标差都 ≤ point_bound(old 的类别, tol)（new 已减去 align）。
+/// 等价顺序的个数：Stroke 两端点、Polygon 顶点的循环旋转（Stroke 两点的两种旋转即两种端点
+/// 顺序；多边形已由 geom 统一为逆时针，不试反向），其余只有恒等顺序。第 k 种顺序下 old 的
+/// 第 i 点对应 new 的第 (i + k) mod n 点。
+fn rotations(geo: &GeoKey) -> usize {
+    match geo.class {
+        GeoClass::Stroke | GeoClass::Polygon => geo.points.len().max(1),
+        _ => 1,
+    }
+}
+
+/// 容差匹配：点数相同，且存在一种 new 的等价顺序，使每个点 i 两坐标差都 ≤
+/// point_bound(old 的类别, tol)（new 已减去 align）。
 pub fn points_within(old: &GeoKey, new: &GeoKey, tol_nm: i64) -> bool {
-    old.points.len() == new.points.len()
-        && old
-            .points
-            .iter()
-            .zip(&new.points)
-            .enumerate()
-            .all(|(i, (p, q))| {
+    let n = old.points.len();
+    n == new.points.len()
+        && (0..rotations(old)).any(|k| {
+            (0..n).all(|i| {
+                let (p, q) = (old.points[i], new.points[(i + k) % n]);
                 let bound = point_bound(kind_at(old, i), tol_nm);
                 gap(p.x, q.x) <= bound && gap(p.y, q.y) <= bound
             })
+        })
+}
+
+/// 相对轮廓在容差内：extra 相同、点数相同，且存在一种 new 的等价顺序，使点列平移到各自首点
+/// （old 相对 old[0]，new 相对该顺序下的首点）后每个点 i 两坐标差都 ≤ point_bound(点 i) +
+/// point_bound(首点)（两点都是直接坐标时即 2·tol）。
+pub fn outline_within(old: &GeoKey, new: &GeoKey, tol_nm: i64) -> bool {
+    let n = old.points.len();
+    let rel = |p: Point, base: Point| {
+        (
+            i128::from(p.x.0) - i128::from(base.x.0),
+            i128::from(p.y.0) - i128::from(base.y.0),
+        )
+    };
+    old.extra == new.extra
+        && n == new.points.len()
+        && (n == 0
+            || (0..rotations(old)).any(|k| {
+                let first = point_bound(kind_at(old, 0), tol_nm);
+                (0..n).all(|i| {
+                    let (px, py) = rel(old.points[i], old.points[0]);
+                    let (qx, qy) = rel(new.points[(i + k) % n], new.points[k % n]);
+                    let bound = point_bound(kind_at(old, i), tol_nm) + first;
+                    (px - qx).abs() <= bound && (py - qy).abs() <= bound
+                })
+            }))
 }
 
 /// X2 键：只给 flash。
@@ -737,6 +772,43 @@ mod tests {
         ));
         assert!(!points_within(&old, &arc((1_000_000, 0), (2545, 0)), 1272));
         assert!(!points_within(&old, &arc((1_001_273, 0), (0, 0)), 1272));
+    }
+
+    #[test]
+    fn stroke_matches_in_either_endpoint_order() {
+        let old = direct(GeoClass::Stroke, &[(0, 5_080_000), (1200, 0)]);
+        let new = direct(GeoClass::Stroke, &[(0, 0), (0, 5_080_000)]);
+        assert!(points_within(&old, &new, 1272));
+        let far = direct(GeoClass::Stroke, &[(0, 0), (0, 5_081_300)]);
+        assert!(!points_within(&old, &far, 1272));
+    }
+
+    const SQUARE: [(i64, i64); 4] = [(0, 0), (10_000, 0), (10_000, 10_000), (5, 10_000)];
+    const SQUARE_PERTURBED: [(i64, i64); 4] = [(0, 10_000), (3, 0), (10_000, 0), (10_000, 10_000)];
+
+    #[test]
+    fn polygon_matches_under_any_rotation() {
+        let old = direct(GeoClass::Polygon, &SQUARE);
+        assert!(points_within(
+            &old,
+            &direct(GeoClass::Polygon, &SQUARE_PERTURBED),
+            10
+        ));
+        let mut far = SQUARE_PERTURBED;
+        far[1] = (11, 0);
+        assert!(!points_within(&old, &direct(GeoClass::Polygon, &far), 10));
+    }
+
+    #[test]
+    fn relative_outline_tries_equivalent_orders() {
+        let old = direct(GeoClass::Polygon, &SQUARE);
+        let new = direct(GeoClass::Polygon, &SQUARE_PERTURBED);
+        assert!(outline_within(&old, &new, 10));
+        let other = GeoKey {
+            extra: vec![1],
+            ..new.clone()
+        };
+        assert!(!outline_within(&old, &other, 10));
     }
 
     #[test]

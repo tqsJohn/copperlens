@@ -9,10 +9,13 @@
 //!   inner_attributes 的 Modified；D 码不同只计 aperture_code_only；
 //! - 其余对象（flash，及两侧种类不一致的几何轮配对，例如矩形光圈 flash 与零长度走线都生成
 //!   Polygon）逐字段比较：
-//!   - geometry：class、size_nm；outline_changed = extra 不同，或点列平移到首点后有一点任一坐标差
-//!     超过 2·tol（矩形 / 多边形光圈的轮廓没有 size_nm，只能由相对点列看出；两侧各点的量化误差都
-//!     不超过 tol，相对坐标误差不超过 2·tol）；moved 只在 X2 层级判定：(new.center − align) 与 old.center
-//!     任一坐标差 > tol（几何层级位置是键的一部分，moved 恒为 false）；
+//!   - geometry：class、size_nm；outline_changed = ![`outline_within`]：extra 不同，或任一等价顺序
+//!     （Stroke 两种端点顺序、Polygon 全部循环旋转，与 matcher 候选边同一判定）下点列平移到首点后
+//!     都有一点任一坐标差超过 point_bound(该点) + point_bound(首点)（矩形 / 多边形光圈的轮廓没有
+//!     size_nm，只能由相对点列看出；两侧之差直接坐标不超过 tol、圆弧圆心不超过 2·tol，相对坐标
+//!     误差不超过两点上界之和，直接点即 2·tol）；moved 只在 X2 层级判定：(new.center − align) 与
+//!     old.center 任一坐标差 > point_bound(Direct, tol) = tol（几何层级位置是键的一部分，moved 恒为
+//!     false）；
 //!   - aperture：两侧都有 D 码且规范几何（class、size_nm、outline）不同 → (D<old>, D<new>)；规范几何
 //!     相同而只有 D 码不同不算修改，只计 aperture_code_only；
 //!   - transform：只对 Group 比较 geom 已规范化的 GroupKey.transform（DD-23，%LS1.0 与恒等相等），
@@ -41,7 +44,9 @@ use copperlens_model::nm::{Nm, Point};
 use copperlens_model::source::Span;
 
 use super::matcher::Tier;
-use super::objects::{attribute_changes, AttrChange, GeoKey, MatchObject};
+use super::objects::{
+    attribute_changes, outline_within, point_bound, AttrChange, MatchObject, PointKind,
+};
 use crate::inspect::pii;
 use crate::x2::AttrMap;
 
@@ -165,7 +170,7 @@ fn compare_geometry(
     let (o, n) = (&old.geo, &new.geo);
     let class = (o.class != n.class).then(|| (old.r.shape.to_owned(), new.r.shape.to_owned()));
     let size_nm = (o.size_nm != n.size_nm).then(|| (o.size_nm.clone(), n.size_nm.clone()));
-    let outline_changed = !same_outline(o, n, tol_nm);
+    let outline_changed = !outline_within(o, n, tol_nm);
     let moved = tier == Tier::X2 && moved(old.center, new.center, align, tol_nm);
     let reshaped = class.is_some() || size_nm.is_some() || outline_changed;
     if reshaped || moved {
@@ -191,28 +196,11 @@ fn compare_geometry(
     }
 }
 
-/// extra 相同，且点列平移到各自首点后逐点两坐标差都 ≤ 2·tol（i128，不溢出）。
-fn same_outline(a: &GeoKey, b: &GeoKey, tol_nm: i64) -> bool {
-    let bound = 2 * i128::from(tol_nm.max(0));
-    let relative = |key: &GeoKey, p: &Point| {
-        let first = key.points.first().copied().unwrap_or_default();
-        (
-            i128::from(p.x.0) - i128::from(first.x.0),
-            i128::from(p.y.0) - i128::from(first.y.0),
-        )
-    };
-    a.extra == b.extra
-        && a.points.len() == b.points.len()
-        && a.points.iter().zip(&b.points).all(|(p, q)| {
-            let ((px, py), (qx, qy)) = (relative(a, p), relative(b, q));
-            (px - qx).abs() <= bound && (py - qy).abs() <= bound
-        })
-}
-
-/// (new − align) 与 old 任一坐标差 > tol（i128，不溢出）。
+/// (new − align) 与 old 任一坐标差 > point_bound(Direct, tol)（center 按直接坐标处理；i128，
+/// 不溢出）。
 fn moved(old: Point, new: Point, align: Point, tol_nm: i64) -> bool {
     let off = |o: Nm, n: Nm, a: Nm| (i128::from(n.0) - i128::from(a.0) - i128::from(o.0)).abs();
-    let tol = i128::from(tol_nm.max(0));
+    let tol = point_bound(PointKind::Direct, tol_nm);
     off(old.x, new.x, align.x) > tol || off(old.y, new.y, align.y) > tol
 }
 

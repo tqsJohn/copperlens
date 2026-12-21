@@ -12,7 +12,9 @@
 //!    分组键，但两遍都要求孔径相等：同孔心不同孔径的孔不按 ObjRef 序硬配）；剩余对象按
 //!    (class, size, polarity, transform, extra, 点数) 相同且每个点两坐标差都 ≤ 该点的容差上界
 //!    （[`points_within`]：直接坐标 tol，圆弧圆心 2·tol）建候选二部图，连通分量 (1, 1) → matched，
-//!    只有一侧 → removed / added，其余 → 歧义组；
+//!    只有一侧 → removed / added，其余 → 歧义组。几何键的点序规范化（Stroke 端点排序、Polygon
+//!    最小顶点旋转）在量化之后进行，tol 内扰动可能改变顺序，故候选边对等价顺序试配：Stroke 两种
+//!    端点顺序、Polygon 全部循环旋转；分桶锚点取与顺序无关的 (min x, min y)；
 //! 5. 每侧各自：同一 Pad 键的对象 .N 集合不一致、同一 Component 键的对象多于 1 个 →
 //!    diff_attr_inconsistent（该组照常匹配）。
 //!
@@ -35,7 +37,8 @@ use copperlens_model::nm::{Nm, Point};
 use copperlens_model::source::Span;
 
 use super::objects::{
-    geo_bytes, key_bytes, points_within, same_attributes, GeoKey, MatchObject, X2Key,
+    geo_bytes, key_bytes, point_bound, points_within, same_attributes, GeoKey, MatchObject,
+    PointKind, X2Key,
 };
 use super::side::Side;
 use crate::x2::net_values;
@@ -498,18 +501,27 @@ impl Matcher<'_> {
         }
     }
 
-    /// 容差候选二部图的连通分量（成员按输入顺序）。边：兼容类相同且每个点两坐标差都 ≤ tol；
-    /// 以首点所在网格（边长 tol + 1）分桶，只比较相邻 3 × 3 个桶。
+    /// 容差候选二部图的连通分量（成员按输入顺序）。边：兼容类相同且 [`points_within`]（按点的
+    /// 容差类别、试等价顺序）；以与点顺序无关的锚点 (min x, min y) 所在网格分桶，边长 = 这些
+    /// 对象用到的最大点容差 + 1，只比较相邻 3 × 3 个桶（点集一一对应且各点差 ≤ 最大点容差时，
+    /// 两侧 min x / min y 之差也 ≤ 最大点容差）。
     fn components(&self, olds: &[usize], news: &[usize]) -> Vec<(Vec<usize>, Vec<usize>)> {
-        let tol = i128::from(self.input.tol_nm.max(0));
-        let cell = tol + 1;
+        let tol_nm = self.input.tol_nm;
+        let geos = || {
+            let old = olds.iter().map(|&i| &self.old_obj(i).geo);
+            old.chain(news.iter().map(|&j| &self.new_geo[j]))
+        };
+        let cell = geos()
+            .flat_map(|geo| geo.point_kinds.iter())
+            .map(|&kind| point_bound(kind, tol_nm))
+            .fold(point_bound(PointKind::Direct, tol_nm), i128::max)
+            + 1;
         let anchor = |geo: &GeoKey| {
-            geo.points.first().map_or((0, 0), |p| {
-                (
-                    i128::from(p.x.0).div_euclid(cell),
-                    i128::from(p.y.0).div_euclid(cell),
-                )
-            })
+            let min = |axis: fn(&Point) -> i64| geo.points.iter().map(axis).min().unwrap_or(0);
+            (
+                i128::from(min(|p| p.x.0)).div_euclid(cell),
+                i128::from(min(|p| p.y.0)).div_euclid(cell),
+            )
         };
         let mut buckets: BTreeMap<(Vec<u8>, i128, i128), Vec<usize>> = BTreeMap::new();
         for (a, &i) in olds.iter().enumerate() {
@@ -595,7 +607,11 @@ impl Dsu {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::diff::objects::{GeoClass, ObjRef, PointKind};
+    use crate::x2::AttrMap;
 
     const fn mm(d: u8) -> Lsb {
         Lsb::Known {
@@ -608,6 +624,80 @@ mod tests {
         Lsb::Known {
             unit_nm: 25_400_000,
             dec_digits: d,
+        }
+    }
+
+    fn object(object: u64, class: GeoClass, points: &[(i64, i64)]) -> MatchObject {
+        let points: Vec<Point> = points
+            .iter()
+            .map(|&(x, y)| Point { x: Nm(x), y: Nm(y) })
+            .collect();
+        MatchObject {
+            r: ObjRef {
+                layer: "old:top.gbr".to_owned(),
+                shape: "placeholder",
+                object,
+                instance: 0,
+                span: file_span("old:top.gbr"),
+            },
+            kind: None,
+            geo: GeoKey {
+                class,
+                size_nm: Vec::new(),
+                point_kinds: vec![PointKind::Direct; points.len()],
+                points,
+                polarity: None,
+                transform: None,
+                extra: Vec::new(),
+            },
+            x2: None,
+            has_object_x2: false,
+            attrs: AttrMap::new(),
+            undecodable: BTreeSet::new(),
+            inner_attrs: None,
+            inner_undecodable: BTreeSet::new(),
+            aperture: None,
+            drill_diameter: None,
+            center: Point::default(),
+        }
+    }
+
+    #[test]
+    fn bucket_anchor_is_order_independent() {
+        let cases = [
+            (
+                GeoClass::Stroke,
+                vec![(0, 5_080_000), (1200, 0)],
+                vec![(0, 0), (0, 5_080_000)],
+                1272,
+            ),
+            (
+                GeoClass::Polygon,
+                vec![(0, 0), (10_000, 0), (10_000, 10_000), (5, 10_000)],
+                vec![(0, 10_000), (3, 0), (10_000, 0), (10_000, 10_000)],
+                10,
+            ),
+        ];
+        for (class, old, new, tol_nm) in cases {
+            let (old, new) = ([object(0, class, &old)], [object(0, class, &new)]);
+            let outcome = match_objects(&MatchInput {
+                old: &old,
+                new: &new,
+                tol_nm,
+                align: Point::default(),
+                old_path: "old:top.gbr",
+                new_path: "new:top.gbr",
+            })
+            .expect("matching succeeds");
+            assert_eq!(
+                outcome.matched,
+                [Matched {
+                    old: 0,
+                    new: 0,
+                    tier: Tier::Geometry
+                }],
+                "{outcome:#?}"
+            );
         }
     }
 
