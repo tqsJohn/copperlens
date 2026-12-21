@@ -26,7 +26,7 @@
 //!   钻孔的 hole / slot；attrs 为有效属性（[`crate::x2::effective_attrs`]：flash / draw / arc 为
 //!   aperture TA ∪ 对象 TO、同名取 TO，region 为自身属性集，块 flash 内图元为最外层块 aperture 的 TA
 //!   ∪ 最外层块 flash 的 TO），钻孔行为 tool 定义时的 XNC TA 原值（[`crate::x2::drill_attrs`]）；
-//!   inner_attrs 只对块 flash 内图元给出最内层对象自身的属性集，其余为 null。属性值按 inspect 同一套规则 PII 脱敏为 `"<redacted>"`（键名不脱敏），
+//!   inner_attrs 只对块 flash 内图元给出最内层对象自身的属性集，其余为 null。属性键名与值按 inspect 同一套规则经同一 Redactor PII 脱敏为 `"<redacted>"`，
 //!   有替换时每层一条 layer_pii_redacted；脱敏只针对本页物化的行，翻页时该诊断可能不同。
 
 pub(crate) mod cursor;
