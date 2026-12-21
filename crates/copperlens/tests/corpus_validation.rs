@@ -20,8 +20,26 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_copperlens");
+/// 每条命令的运行次数；RAYON_NUM_THREADS 依次轮换（与 golden.rs 一致）
+const REPEAT: usize = 3;
+const RAYON_THREADS: [&str; REPEAT] = ["1", "4", "16"];
+/// 单次调用超时，只用来抓挂死（wall time 只作度量，不作判据）
+const TIMEOUT: Duration = Duration::from_secs(300);
+const POLL: Duration = Duration::from_millis(50);
+const CACHE_DIR: &str = "fixtures/external/.cache/_copperlens-corpus";
+const REGISTRY_DIR: &str = "fixtures/external/copperlens-corpus";
+const FETCH_HINT: &str = "run bash scripts/fixtures/fetch-corpus.sh first";
 
 const PIN_HEADER: &str = "url\tcommit";
 const DEFECTS_HEADER: &str = "board\tcheck\tissue\treason";
@@ -45,6 +63,20 @@ enum Cmd {
 }
 
 impl Cmd {
+    const ALL: [Cmd; 4] = [Cmd::Inspect, Cmd::Measure, Cmd::Audit, Cmd::Render];
+
+    /// 子命令参数；zip 为绝对路径，render 的 --out 相对子进程工作目录（临时目录）
+    fn argv(self, zip: &Path) -> Vec<OsString> {
+        let tail: &[&str] = match self {
+            Cmd::Inspect | Cmd::Measure => &["--json"],
+            Cmd::Audit => &["--profile", "jlcpcb", "--json"],
+            Cmd::Render => &["--out", "render.png", "--dpi", "600", "--json"],
+        };
+        let mut argv = vec![OsString::from(self.name()), zip.as_os_str().to_owned()];
+        argv.extend(tail.iter().map(OsString::from));
+        argv
+    }
+
     fn name(self) -> &'static str {
         match self {
             Cmd::Inspect => "inspect",
@@ -283,6 +315,307 @@ enum Outcome {
     Fail,
     XFail,
     XPass,
+}
+
+impl Outcome {
+    fn name(&self) -> &'static str {
+        match self {
+            Outcome::Pass => "pass",
+            Outcome::Fail => "fail",
+            Outcome::XFail => "xfail",
+            Outcome::XPass => "xpass",
+        }
+    }
+}
+
+/// 通过 L0 的语料
+struct Corpus {
+    commit: String,
+    boards: Vec<Board>,
+    defects: Vec<Defect>,
+}
+
+/// 一块板：board.zip 的绝对路径与校验后的 truth 事实
+struct Board {
+    id: String,
+    zip: PathBuf,
+    facts: Vec<Fact>,
+}
+
+/// 一次运行的结果
+struct Rep {
+    /// None：超时被杀或被信号终止
+    code: Option<i32>,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// render 写出的 render.png（其他命令为 None）
+    png: Option<Vec<u8>>,
+    wall: Duration,
+}
+
+/// 一项 L1 失败；check 形如 l1:<cmd>:<code>
+#[derive(Debug)]
+struct Failure {
+    check: String,
+    detail: String,
+    waivable: bool,
+}
+
+/// 一块板的判定汇总
+#[derive(Default)]
+struct Tally {
+    facts_pass: usize,
+    xfail: usize,
+    xpass: usize,
+    failures: usize,
+    l1_failed: bool,
+}
+
+#[test]
+fn corpus_validation() {
+    let corpus = load_corpus(&repo_root()).unwrap_or_else(|problems| {
+        panic!("{} L0 problem(s):\n{}", problems.len(), problems.join("\n"))
+    });
+    let facts_total: usize = corpus.boards.iter().map(|board| board.facts.len()).sum();
+    println!(
+        "CORPUS-PIN commit={} boards={} facts={facts_total} known_defects={}",
+        corpus.commit,
+        corpus.boards.len(),
+        corpus.defects.len()
+    );
+    let registry: BTreeMap<(&str, &str), &Defect> = corpus
+        .defects
+        .iter()
+        .map(|defect| ((defect.board.as_str(), defect.check.as_str()), defect))
+        .collect();
+
+    let mut total = Tally::default();
+    let mut blocking = Vec::new();
+    for board in &corpus.boards {
+        let tally = check_board(board, &registry, &mut blocking);
+        println!(
+            "CORPUS-BOARD {} l1={} facts={} pass={} xfail={} xpass={} failures={}",
+            board.id,
+            if tally.l1_failed { "fail" } else { "pass" },
+            board.facts.len(),
+            tally.facts_pass,
+            tally.xfail,
+            tally.xpass,
+            tally.failures
+        );
+        total.facts_pass += tally.facts_pass;
+        total.xfail += tally.xfail;
+        total.xpass += tally.xpass;
+        total.failures += tally.failures;
+    }
+    println!(
+        "CORPUS-SUMMARY boards={} facts={facts_total} pass={} xfail={} xpass={} failures={}",
+        corpus.boards.len(),
+        total.facts_pass,
+        total.xfail,
+        total.xpass,
+        total.failures
+    );
+    assert!(
+        total.failures == 0 && total.xpass == 0,
+        "copperlens-corpus: {} failure(s), {} xpass:\n{}",
+        total.failures,
+        total.xpass,
+        blocking.join("\n")
+    );
+}
+
+#[test]
+fn timeout_kills_a_child_that_does_not_exit() {
+    // mcp 在 stdin 未关闭时一直等待请求
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {BIN} mcp: {e}"));
+    let stdin = child.stdin.take();
+    assert_eq!(
+        wait_with_timeout(&mut child, Duration::from_millis(300)),
+        None
+    );
+    assert!(child.try_wait().expect("poll child").is_some());
+    drop(stdin);
+}
+
+#[test]
+fn l1_failures_classify_exit_json_ok_and_determinism() {
+    let stderr = b"line one\nthread 'main' panicked at boom\n";
+    let ok = br#"{"ok":true,"status":"ok","data":{}}"#;
+    let rep = |code: Option<i32>, stdout: &[u8]| Rep {
+        code,
+        timed_out: false,
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+        png: None,
+        wall: Duration::from_millis(5),
+    };
+    let checks = |cmd: Cmd, reps: &[Rep]| -> Vec<String> {
+        l1_failures(cmd, reps)
+            .0
+            .into_iter()
+            .map(|failure| failure.check)
+            .collect()
+    };
+
+    assert_eq!(
+        checks(
+            Cmd::Measure,
+            &[rep(Some(0), ok), rep(Some(0), ok), rep(Some(0), ok)]
+        ),
+        Vec::<String>::new()
+    );
+    for (code, expected) in [
+        (Some(101), "l1:measure:panic"),
+        (Some(2), "l1:measure:exit_nonzero"),
+        (None, "l1:measure:exit_nonzero"),
+    ] {
+        let (failures, _) = l1_failures(Cmd::Measure, &[rep(code, ok)]);
+        let failure = failures
+            .iter()
+            .find(|failure| failure.check == expected)
+            .unwrap_or_else(|| panic!("{code:?}: expected {expected}, got {failures:?}"));
+        assert!(
+            failure
+                .detail
+                .contains("stderr: thread 'main' panicked at boom"),
+            "{failure:?}"
+        );
+    }
+    let mut hung = rep(None, b"");
+    hung.timed_out = true;
+    let (failures, doc) = l1_failures(Cmd::Audit, &[hung]);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].check, "l1:audit:timeout");
+    assert!(failures[0]
+        .detail
+        .contains("stderr: thread 'main' panicked at boom"));
+    assert!(doc.is_none());
+    assert_eq!(stderr_tail(&[b'x'; 300]).len(), 200);
+    assert_eq!(stderr_tail(b""), "-");
+    assert_eq!(stderr_tail(b"  a \t b  \n\n"), "a b");
+
+    assert_eq!(
+        checks(Cmd::Measure, &[rep(Some(0), b"[]")]),
+        ["l1:measure:json_invalid"]
+    );
+    assert_eq!(
+        checks(Cmd::Measure, &[rep(Some(0), br#"{"ok":false}"#)]),
+        ["l1:measure:not_ok"]
+    );
+    assert_eq!(
+        checks(
+            Cmd::Measure,
+            &[rep(Some(0), ok), rep(Some(0), br#"{"ok":true}"#)]
+        ),
+        ["l1:measure:nondeterministic_stdout"]
+    );
+
+    let png = b"png".to_vec();
+    let sha = format!("{:x}", Sha256::digest(&png));
+    let render_ok = format!(r#"{{"ok":true,"status":"ok","data":{{"sha256":"{sha}"}}}}"#);
+    let render = |stdout: &str, png: Option<&[u8]>| Rep {
+        png: png.map(<[u8]>::to_vec),
+        ..rep(Some(0), stdout.as_bytes())
+    };
+    let good = || render(&render_ok, Some(&png));
+    assert_eq!(
+        checks(Cmd::Render, &[good(), good(), good()]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        checks(Cmd::Render, &[good(), render(&render_ok, None)]),
+        ["l1:render:no_image"]
+    );
+    assert_eq!(
+        checks(Cmd::Render, &[good(), render(&render_ok, Some(b"other"))]),
+        ["l1:render:nondeterministic_image"]
+    );
+    for stdout in [
+        r#"{"ok":true,"status":"ok","data":{"sha256":"00"}}"#,
+        r#"{"ok":true,"status":"ok","data":{"sha256":null}}"#,
+    ] {
+        let (failures, _) = l1_failures(Cmd::Render, &[render(stdout, Some(&png))]);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].check, "l1:render:image_sha_mismatch");
+        assert!(failures[0].waivable);
+    }
+
+    let (failures, _) = l1_failures(
+        Cmd::Inspect,
+        &[
+            rep(Some(0), br#"{"ok":true,"status":"blocked","data":{}}"#),
+            rep(Some(2), b"[]"),
+        ],
+    );
+    let waivable: Vec<(&str, bool)> = failures
+        .iter()
+        .map(|failure| (failure.check.as_str(), failure.waivable))
+        .collect();
+    assert_eq!(
+        waivable,
+        [
+            ("l1:inspect:exit_nonzero", false),
+            ("l1:inspect:json_invalid", false),
+            ("l1:inspect:nondeterministic_stdout", false),
+            ("l1:inspect:blocked", true),
+            ("l1:inspect:no_files", true),
+            ("l1:inspect:no_copper", true),
+        ]
+    );
+}
+
+#[test]
+fn inspect_structure_flags_waivable_codes() {
+    let doc = || {
+        serde_json::json!({
+            "ok": true,
+            "status": "ok",
+            "data": {
+                "files": [{"path": "board.zip!/a.gbr", "format": "gerber"}],
+                "board": {"copper_layer_count": 2}
+            }
+        })
+    };
+    let checks = |doc: &Value| -> Vec<String> {
+        inspect_structure(doc)
+            .into_iter()
+            .map(|failure| {
+                assert!(failure.waivable, "{failure:?}");
+                failure.check
+            })
+            .collect()
+    };
+    assert_eq!(checks(&doc()), Vec::<String>::new());
+
+    let mut blocked = doc();
+    blocked["status"] = Value::from("blocked");
+    assert_eq!(checks(&blocked), ["l1:inspect:blocked"]);
+    let mut no_files = doc();
+    no_files["data"]["files"] = serde_json::json!([]);
+    assert_eq!(checks(&no_files), ["l1:inspect:no_files"]);
+    let mut unrecognized = doc();
+    unrecognized["data"]["files"] = (0..25)
+        .map(|i| serde_json::json!({"path": format!("board.zip!/f{i}.txt"), "format": null}))
+        .collect();
+    let failures = inspect_structure(&unrecognized);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].check, "l1:inspect:unrecognized_file");
+    assert!(failures[0].detail.contains("board.zip!/f19.txt"));
+    assert!(!failures[0].detail.contains("board.zip!/f20.txt"));
+    assert!(failures[0].detail.contains("5 more"));
+    for count in [Value::Null, Value::from(0)] {
+        let mut no_copper = doc();
+        no_copper["data"]["board"]["copper_layer_count"] = count;
+        assert_eq!(checks(&no_copper), ["l1:inspect:no_copper"]);
+    }
 }
 
 #[test]
@@ -1234,4 +1567,521 @@ fn is_issue_id(s: &str) -> bool {
         Some((date, seq)) => digits(date, 8) && digits(seq, 3),
         None => false,
     }
+}
+
+/// 一块板的 L1（4 条命令各 REPEAT 次）与 L2；输出 CORPUS-METRIC / FACT / FAIL / XFAIL / XPASS 行，
+/// 阻断的行同时记入 blocking
+fn check_board(
+    board: &Board,
+    registry: &BTreeMap<(&str, &str), &Defect>,
+    blocking: &mut Vec<String>,
+) -> Tally {
+    let id = board.id.as_str();
+    let mut judge = Judge {
+        board: id,
+        registry,
+        evaluated: BTreeSet::new(),
+        blocking,
+        tally: Tally::default(),
+    };
+
+    let mut docs: BTreeMap<Cmd, Option<Value>> = BTreeMap::new();
+    for cmd in Cmd::ALL {
+        let mut reps = Vec::with_capacity(REPEAT);
+        for threads in RAYON_THREADS {
+            let rep = run_rep(cmd, &board.zip, threads);
+            let timed_out = rep.timed_out;
+            reps.push(rep);
+            if timed_out {
+                break;
+            }
+        }
+        let (failures, doc) = l1_failures(cmd, &reps);
+        let status = doc
+            .as_ref()
+            .and_then(|doc| doc.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let wall = median_ms(&reps).map_or_else(|| "timeout".to_owned(), |ms| ms.to_string());
+        println!(
+            "CORPUS-METRIC {id} {} status={status} wall_ms={wall}",
+            cmd.name()
+        );
+        for failure in &failures {
+            judge.l1(&failure.check, true, &failure.detail);
+        }
+        // 只有命令本身没有不可豁免的失败时，未失败的可登记检查才算通过（可能是 xpass），输出才供 L2 使用
+        let clean = failures.iter().all(|failure| failure.waivable);
+        if clean {
+            let prefix = format!("l1:{}:", cmd.name());
+            for check in WAIVABLE_L1
+                .iter()
+                .filter(|check| check.starts_with(&prefix))
+            {
+                if !failures.iter().any(|failure| failure.check == *check) {
+                    judge.l1(check, false, "");
+                }
+            }
+        }
+        docs.insert(cmd, if clean { doc } else { None });
+    }
+
+    for fact in &board.facts {
+        let def = fact_def(&fact.name).expect("L0 checked the FACTS mapping");
+        let check = format!("fact:{}", fact.name);
+        let Some(doc) = docs.get(&def.command).and_then(Option::as_ref) else {
+            // 命令输出因不可豁免的 L1 失败不可用：即使登记也不算 xfail
+            println!(
+                "CORPUS-FACT {id} {} expect={} actual=- result=fail",
+                fact.name, fact.expect
+            );
+            judge.evaluated.insert(check.clone());
+            judge.fail(&check, &format!("{}_unavailable", def.command.name()));
+            continue;
+        };
+        let (actual, result) = match extract(def, doc) {
+            Ok(value) => (value.to_string(), compare(fact, &value)),
+            Err(e) => ("-".to_owned(), Err(e.to_string())),
+        };
+        let failed = result.is_err();
+        let outcome = judge.report(&check, failed, &result.err().unwrap_or_default());
+        println!(
+            "CORPUS-FACT {id} {} expect={} actual={actual} result={}",
+            fact.name,
+            fact.expect,
+            outcome.name()
+        );
+        if outcome == Outcome::Pass {
+            judge.tally.facts_pass += 1;
+        }
+    }
+
+    // 登记了却未判定（命令输出不可用）的行
+    let unevaluated: Vec<(&str, usize)> = registry
+        .iter()
+        .filter(|((board_id, check), _)| *board_id == id && !judge.evaluated.contains(*check))
+        .map(|((_, check), defect)| (*check, defect.line))
+        .collect();
+    for (check, line) in unevaluated {
+        judge.fail(
+            check,
+            &format!("unevaluated: known-defects.tsv:{line} could not be checked"),
+        );
+        if check.starts_with("l1:") {
+            judge.tally.l1_failed = true;
+        }
+    }
+    judge.tally
+}
+
+/// 一块板上各检查的分类、输出与计数
+struct Judge<'a> {
+    board: &'a str,
+    registry: &'a BTreeMap<(&'a str, &'a str), &'a Defect>,
+    evaluated: BTreeSet<String>,
+    blocking: &'a mut Vec<String>,
+    tally: Tally,
+}
+
+impl Judge<'_> {
+    /// L1 检查；Fail / XPass 时该板 l1=fail
+    fn l1(&mut self, check: &str, failed: bool, detail: &str) {
+        let outcome = self.report(check, failed, detail);
+        if matches!(outcome, Outcome::Fail | Outcome::XPass) {
+            self.tally.l1_failed = true;
+        }
+    }
+
+    /// 按 known-defects 分类一项已判定的检查并输出 FAIL / XFAIL / XPASS 行
+    fn report(&mut self, check: &str, failed: bool, detail: &str) -> Outcome {
+        self.evaluated.insert(check.to_owned());
+        let defect = self.registry.get(&(self.board, check)).copied();
+        let outcome = classify(failed, defect.is_some());
+        match (&outcome, defect) {
+            (Outcome::Fail, _) => self.fail(check, detail),
+            (Outcome::XFail, Some(defect)) => {
+                println!(
+                    "CORPUS-XFAIL {} {check} {} {}",
+                    self.board, defect.issue, defect.reason
+                );
+                self.tally.xfail += 1;
+            }
+            (Outcome::XPass, Some(defect)) => {
+                self.block(format!(
+                    "CORPUS-XPASS {} {check} {} remove this row from known-defects.tsv",
+                    self.board, defect.issue
+                ));
+                self.tally.xpass += 1;
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    fn fail(&mut self, check: &str, detail: &str) {
+        self.block(format!(
+            "CORPUS-FAIL {} {check} {}",
+            self.board,
+            one_line(detail)
+        ));
+        self.tally.failures += 1;
+    }
+
+    fn block(&mut self, line: String) {
+        println!("{line}");
+        self.blocking.push(line);
+    }
+}
+
+/// L0：pin、缓存 .git/HEAD、manifest 与 FACTS 双向映射、truth、board.zip sha256、known-defects。
+/// 所有消息以 `L0 ` 开头、只含相对路径
+fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
+    let registry = root.join(REGISTRY_DIR);
+    let read = |path: &Path, label: &str| {
+        fs::read_to_string(path).map_err(|e| vec![format!("L0 {label}: {e}")])
+    };
+    let pin = parse_pin(&read(&registry.join("pin.tsv"), "pin.tsv")?)
+        .map_err(|e| vec![format!("L0 {e}")])?;
+    let commit = pin.commit;
+    let cache = root.join(CACHE_DIR).join(&commit);
+    if !cache.is_dir() {
+        return Err(vec![format!(
+            "L0 cache: {CACHE_DIR}/{commit} not found; {FETCH_HINT}"
+        )]);
+    }
+    let head = read(&cache.join(".git/HEAD"), "cache: .git/HEAD")?;
+    if head.trim() != commit {
+        return Err(vec![format!(
+            "L0 cache: .git/HEAD {} != pin {commit}; {FETCH_HINT}",
+            head.trim()
+        )]);
+    }
+    let manifest = parse_manifest(&read(&cache.join("manifest.toml"), "manifest.toml")?)
+        .map_err(|problems| prefixed("L0 ", problems))?;
+    let mut problems = prefixed("L0 manifest.toml: ", check_mapping(&manifest.facts));
+
+    let mut boards = Vec::new();
+    let mut truths = BTreeMap::new();
+    for entry in &manifest.boards {
+        let id = &entry.id;
+        let dir = cache.join(&entry.path);
+        let truth = read(&dir.join("truth.toml"), &format!("{id}/truth.toml")).and_then(|text| {
+            parse_truth(&text, id, &manifest.facts)
+                .map_err(|errors| prefixed(&format!("L0 {id}/truth.toml: "), errors))
+        });
+        let facts = truth.unwrap_or_else(|errors| {
+            problems.extend(errors);
+            Vec::new()
+        });
+        let zip = dir.join("board.zip");
+        let expected = read(&dir.join("meta.toml"), &format!("{id}/meta.toml"))
+            .and_then(|text| parse_meta_sha(&text).map_err(|e| vec![format!("L0 {id}/{e}")]));
+        match (expected, fs::read(&zip)) {
+            (Err(errors), _) => problems.extend(errors),
+            (Ok(_), Err(e)) => problems.push(format!("L0 {id}/board.zip: {e}")),
+            (Ok(expected), Ok(bytes)) => {
+                let actual = format!("{:x}", Sha256::digest(&bytes));
+                if actual != expected {
+                    problems.push(format!(
+                        "L0 {id}/board.zip: sha256 {actual} != meta.toml board_zip_sha256 {expected}"
+                    ));
+                }
+            }
+        }
+        truths.insert(id.clone(), facts.clone());
+        boards.push(Board {
+            id: id.clone(),
+            zip,
+            facts,
+        });
+    }
+
+    let defects = read(&registry.join("known-defects.tsv"), "known-defects.tsv")
+        .and_then(|text| parse_known_defects(&text).map_err(|e| vec![format!("L0 {e}")]));
+    let defects = defects.unwrap_or_else(|errors| {
+        problems.extend(errors);
+        Vec::new()
+    });
+    problems.extend(prefixed("L0 ", stale_defects(&defects, &truths)));
+    if boards.iter().all(|board| board.facts.is_empty()) {
+        problems.push("L0 manifest.toml: no board with truth facts".to_owned());
+    }
+    if problems.is_empty() {
+        Ok(Corpus {
+            commit,
+            boards,
+            defects,
+        })
+    } else {
+        Err(problems)
+    }
+}
+
+fn prefixed(prefix: &str, problems: Vec<String>) -> Vec<String> {
+    problems
+        .into_iter()
+        .map(|problem| format!("{prefix}{problem}"))
+        .collect()
+}
+
+/// 在新建的临时目录中运行一次（该目录同时作为工作目录）：stdin 置空，stdout / stderr 重定向到该目录下
+/// 的文件，清除全部 COPPERLENS_*，RAYON_NUM_THREADS = threads；超过 TIMEOUT 即杀掉
+fn run_rep(cmd: Cmd, zip: &Path, threads: &str) -> Rep {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let stdout_path = tmp.path().join("copperlens.stdout");
+    let stderr_path = tmp.path().join("copperlens.stderr");
+    let create = |path: &Path| {
+        File::create(path).unwrap_or_else(|e| panic!("create {}: {e}", path.display()))
+    };
+    let mut command = Command::new(BIN);
+    command
+        .args(cmd.argv(zip))
+        .current_dir(tmp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(create(&stdout_path)))
+        .stderr(Stdio::from(create(&stderr_path)))
+        .env("RAYON_NUM_THREADS", threads);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("COPPERLENS_") {
+            command.env_remove(&key);
+        }
+    }
+    let start = Instant::now();
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {BIN}: {e}"));
+    let status = wait_with_timeout(&mut child, TIMEOUT);
+    let wall = start.elapsed();
+    let read =
+        |path: &Path| fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let png = if cmd == Cmd::Render {
+        fs::read(tmp.path().join("render.png")).ok()
+    } else {
+        None
+    };
+    Rep {
+        code: status.and_then(|status| status.code()),
+        timed_out: status.is_none(),
+        stdout: read(&stdout_path),
+        stderr: read(&stderr_path),
+        png,
+        wall,
+    }
+}
+
+/// 轮询等待子进程；超过 limit 时杀掉并回收，返回 None
+fn wait_with_timeout(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            return Some(status);
+        }
+        if start.elapsed() >= limit {
+            child.kill().expect("kill child");
+            child.wait().expect("reap child");
+            return None;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// L1 判定（纯函数）：返回失败（同一 check 只记一次）与第 1 次 stdout 解析出的 JSON 对象
+fn l1_failures(cmd: Cmd, reps: &[Rep]) -> (Vec<Failure>, Option<Value>) {
+    let mut failures = Vec::new();
+    let mut fail = |code: &str, detail: String| {
+        let check = format!("l1:{}:{code}", cmd.name());
+        if !failures
+            .iter()
+            .any(|failure: &Failure| failure.check == check)
+        {
+            failures.push(Failure {
+                waivable: WAIVABLE_L1.contains(&check.as_str()),
+                check,
+                detail,
+            });
+        }
+    };
+    let mut docs = Vec::new();
+    for (index, rep) in reps.iter().enumerate() {
+        let run = index + 1;
+        let tail = stderr_tail(&rep.stderr);
+        if rep.timed_out {
+            fail(
+                "timeout",
+                format!("run {run} did not exit within {TIMEOUT:?} stderr: {tail}"),
+            );
+            continue;
+        }
+        match rep.code {
+            Some(0) => {}
+            Some(101) => fail("panic", format!("run {run}: exit 101 stderr: {tail}")),
+            code => fail(
+                "exit_nonzero",
+                format!("run {run}: exit {code:?} stderr: {tail}"),
+            ),
+        }
+        match serde_json::from_slice::<Value>(&rep.stdout) {
+            Ok(doc) if doc.is_object() => {
+                if doc.get("ok") != Some(&Value::Bool(true)) {
+                    fail("not_ok", format!("run {run}: ok is not true"));
+                }
+                docs.push((index, doc));
+            }
+            _ => fail(
+                "json_invalid",
+                format!("run {run}: stdout is not a JSON object"),
+            ),
+        }
+        if rep.stdout != reps[0].stdout {
+            fail(
+                "nondeterministic_stdout",
+                format!("run {run} stdout differs from run 1"),
+            );
+        }
+    }
+    let first = docs
+        .into_iter()
+        .find(|(index, _)| *index == 0)
+        .map(|(_, doc)| doc);
+    let first_ok = first
+        .as_ref()
+        .is_some_and(|doc| doc.get("ok") == Some(&Value::Bool(true)));
+    if cmd == Cmd::Render && first_ok {
+        let pngs: Option<Vec<&Vec<u8>>> = reps.iter().map(|rep| rep.png.as_ref()).collect();
+        match pngs {
+            None => fail("no_image", "render.png was not written".to_owned()),
+            Some(pngs) => {
+                let shas: Vec<String> = pngs
+                    .iter()
+                    .map(|png| format!("{:x}", Sha256::digest(png)))
+                    .collect();
+                if shas.iter().any(|sha| *sha != shas[0]) {
+                    fail(
+                        "nondeterministic_image",
+                        format!("render.png sha256 differs between runs: {}", shas.join(" ")),
+                    );
+                }
+                let declared = first
+                    .as_ref()
+                    .and_then(|doc| doc.pointer("/data/sha256"))
+                    .and_then(Value::as_str);
+                if declared != Some(shas[0].as_str()) {
+                    fail(
+                        "image_sha_mismatch",
+                        format!(
+                            "render.png sha256 {} != data.sha256 {}",
+                            shas[0],
+                            declared.unwrap_or("null")
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if cmd == Cmd::Inspect && first_ok {
+        if let Some(doc) = &first {
+            for failure in inspect_structure(doc) {
+                fail(
+                    failure.check.rsplit(':').next().expect("check code"),
+                    failure.detail,
+                );
+            }
+        }
+    }
+    (failures, first)
+}
+
+/// inspect 结构检查（均可登记豁免）：status 为 ok；data.files 为非空数组且无 format 为 null 的文件；
+/// data.board.copper_layer_count 为 ≥ 1 的整数
+fn inspect_structure(doc: &Value) -> Vec<Failure> {
+    let mut failures = Vec::new();
+    let mut fail = |code: &str, detail: String| {
+        let check = format!("l1:inspect:{code}");
+        failures.push(Failure {
+            waivable: WAIVABLE_L1.contains(&check.as_str()),
+            check,
+            detail,
+        });
+    };
+    let status = doc.get("status");
+    if status.and_then(Value::as_str) != Some("ok") {
+        fail(
+            "blocked",
+            format!("status is {}", status.unwrap_or(&Value::Null)),
+        );
+    }
+    match doc.pointer("/data/files").and_then(Value::as_array) {
+        Some(files) if !files.is_empty() => {
+            let unrecognized: Vec<&str> = files
+                .iter()
+                .filter(|file| file.get("format").is_some_and(Value::is_null))
+                .map(|file| file.get("path").and_then(Value::as_str).unwrap_or("?"))
+                .collect();
+            if !unrecognized.is_empty() {
+                let mut detail = unrecognized
+                    .iter()
+                    .take(20)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if unrecognized.len() > 20 {
+                    detail.push_str(&format!(" (and {} more)", unrecognized.len() - 20));
+                }
+                fail("unrecognized_file", format!("format is null: {detail}"));
+            }
+        }
+        _ => fail("no_files", "data.files is not a non-empty array".to_owned()),
+    }
+    let copper = doc.pointer("/data/board/copper_layer_count");
+    if !copper.and_then(Value::as_u64).is_some_and(|n| n >= 1) {
+        fail(
+            "no_copper",
+            format!("copper_layer_count is {}", copper.unwrap_or(&Value::Null)),
+        );
+    }
+    failures
+}
+
+/// stderr 的最后一个非空行：连续空白压成单个空格，至多 200 字节（落在字符边界）；为空时为 `-`
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let mut tail = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if tail.is_empty() {
+        return "-".to_owned();
+    }
+    let mut end = tail.len().min(200);
+    while !tail.is_char_boundary(end) {
+        end -= 1;
+    }
+    tail.truncate(end);
+    tail
+}
+
+/// 所有次数都未超时时 wall time 的中位数（毫秒），只作度量
+fn median_ms(reps: &[Rep]) -> Option<u128> {
+    if reps.is_empty() || reps.iter().any(|rep| rep.timed_out) {
+        return None;
+    }
+    let mut walls: Vec<u128> = reps.iter().map(|rep| rep.wall.as_millis()).collect();
+    walls.sort_unstable();
+    Some(walls[walls.len() / 2])
+}
+
+/// 压成单行，供 CORPUS-FAIL 输出
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 仓库根目录（CARGO_MANIFEST_DIR 为 <仓库>/crates/copperlens）
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("repository root")
+        .to_path_buf()
 }
