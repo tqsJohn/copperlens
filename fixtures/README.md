@@ -69,6 +69,7 @@ path	origin	license	sha256	generator	notes
 ## 许可与来源（PITFALLS L1–L6）
 
 - 只 vendor 白名单许可的样例。CC-BY-SA、GPL、CERN-OHL 以及未声明许可的样例一律不入库，只能登记到 `external/sources.tsv`，走 opt-in 下载（L1）。
+- 例外：copperlens-corpus 外部语料是第二条通道，不登记到 `external/sources.tsv`。它只在 `external/copperlens-corpus/pin.tsv` 按 40 位 commit 固定，由 `scripts/fixtures/fetch-corpus.sh` 浅取到 gitignored 的 `external/.cache/_copperlens-corpus/<commit>/`，CI 的 `corpus` 作业默认拉取；板文件与 render 产物不入库，也不作为 CI 缓存或 artifact 上传。许可证据不在本仓库登记，以该 commit 下语料仓的 `boards/<id>/meta.toml`（`license`、`license_url`、`license_evidence`、`attribution`）、`boards/<id>/LICENSE` 与需要时的 `NOTICE` 为准；许可白名单与核对由语料仓 `manifest.toml` 的 `[policy]` 与 `python3 runner/corpus_runner.py verify` 负责，本仓库的测试不检查许可。
 - 禁止提交客户文件。
 - 手写样例按语义重写，不逐字复制 Ucamco 规范中的示例；规范 PDF 不入库（L4）。
 - gerbv 只作为外部可执行 oracle 运行，不复制它的测试文件或代码（L3）。
@@ -192,13 +193,14 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
    cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture
    ```
 
-   - L0：缓存 `.git/HEAD` 等于 pin；`manifest.toml` 的 `[facts]` 与测试内 `FACTS` 映射表双向一致且 unit 相同；`truth.toml` 按 schema 2 严格解析；`board.zip` 的 SHA-256 等于 `meta.toml` 的 `board_zip_sha256`。L0 失败不可豁免。
-   - L1：每块板 inspect / measure / audit（`--profile jlcpcb`）/ render（`--out render.png --dpi 600`）各运行 3 次，要求退出码 0、stdout 为 `ok: true` 的 JSON 且 3 次逐字节一致；render 每次写出 PNG，3 次一致且等于 `data.sha256`；inspect 的 `status` 为 `ok`、`data.files` 非空且无未识别文件、`copper_layer_count` ≥ 1。measure / audit / render 的 `status` 与耗时只作度量（`CORPUS-METRIC` 行）。
+   - L0：缓存 `.git/HEAD` 等于 pin，且缓存工作树干净（`git status --porcelain --untracked-files=all` 无输出，含未跟踪文件；与拉取脚本判断缓存命中的条件相同），否则提示先运行 `scripts/fixtures/fetch-corpus.sh` 重取；`manifest.toml` 的 `[facts]` 与测试内 `FACTS` 映射表双向一致且 unit 相同；`truth.toml` 按 schema 2 严格解析；`board.zip` 的 SHA-256 等于 `meta.toml` 的 `board_zip_sha256`。L0 失败不可豁免。
+   - L1：每块板 inspect / measure / audit（`--profile jlcpcb`）/ render（`--out render.png --dpi 600`）各运行 3 次（`RAYON_NUM_THREADS` 依次为 1 / 4 / 16；单次超时 300 s，某次超时后不再重复该命令，记为不可豁免的 `l1:<cmd>:timeout`），要求退出码 0、stdout 为 `ok: true` 的 JSON 且 3 次逐字节一致；render 每次写出 PNG，3 次一致且等于 `data.sha256`；inspect 的 `status` 为 `ok`、`data.files` 非空且无未识别文件、`copper_layer_count` ≥ 1。measure / audit / render 的 `status` 与耗时只作度量（`CORPUS-METRIC` 行）。
    - L2：truth 事实取自 inspect 第 1 次输出；无容差时整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。
-   - 输出 `CORPUS-BOARD`、`CORPUS-FACT`、`CORPUS-METRIC` 行，末尾一行 `CORPUS-SUMMARY`。
+   - 输出行：L0 通过后先输出一行 `CORPUS-PIN`（pin commit、板数、事实数、known-defects 行数）；每块板每条命令一行 `CORPUS-METRIC`（status 与耗时，只作度量）；每条事实一行 `CORPUS-FACT`；阻断项 `CORPUS-FAIL`、`CORPUS-XPASS`；已登记的失败 `CORPUS-XFAIL`；每块板一行 `CORPUS-BOARD`；末尾一行 `CORPUS-SUMMARY`。`CORPUS-BOARD` 与 `CORPUS-SUMMARY` 中的 `pass` 只计事实，`xfail`、`xpass`、`failures` 同时计入 L1 检查与事实。
 4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason`，只用 LF，4 个字段非空，`issue` 为 `ISS-YYYYMMDD-NNN`。
    - 只能登记 `fact:<name>`、`l1:inspect:blocked`、`l1:inspect:unrecognized_file`、`l1:inspect:no_copper`、`l1:inspect:no_files`、`l1:render:image_sha_mismatch`；超时、panic、退出码非 0、JSON 非法、`ok` 不为 true、多次输出不一致、缺 PNG 都不能豁免。
    - 登记项失败记为 xfail（`CORPUS-XFAIL`，不失败）；登记项通过记为 xpass（`CORPUS-XPASS`，测试失败，须删除该行）；登记的板或事实已不在语料中时测试失败。
+   - 某条命令出现不可豁免的 L1 失败时，该命令的可登记检查不再判定，其输出也不供 L2 使用：依赖它的事实（不论是否登记）记为 `CORPUS-FAIL <board> fact:<name> <cmd>_unavailable`；该板已登记、却因此未判定的行记为 `CORPUS-FAIL <board> <check> unevaluated: known-defects.tsv:<行号> could not be checked`。两者都阻断、不算 xfail，登记 known-defects 不能让这类失败不阻断。
    - `external/` 不在 `fixture_policy` 的 PII 扫描范围内，`reason` 列只写检查与现象，不写个人信息。
 
 CI 的 `corpus` 作业（ubuntu-latest）依次运行拉取、带 `corpus-validation` feature 的 clippy 和上面的测试；不缓存、不上传语料或 render 产物。
