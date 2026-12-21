@@ -5,10 +5,11 @@
 //! 1. 层级：两侧都至少有一个带对象级 X2 的对象 → X2；只一侧有 → Geometry + diff_x2_asymmetric；
 //!    都没有 → Geometry；
 //! 2. 新侧几何键的点先减去 align（溢出 → arithmetic_overflow）；
-//! 3. X2 轮（层级为 X2 时）：有 X2 键的对象按键分组；组内先消去“几何键相同且属性相同”的对，再消去
-//!    几何键相同的对（各按 ObjRef 序配对）；剩 (1, 1) → matched，只剩一侧 → removed / added，
-//!    其余 → 歧义组 + diff_match_ambiguous；
-//! 4. 几何轮：其余对象（每个对象只参与一次）按几何键完全相同分组，同样两遍消去；剩余对象按
+//! 3. X2 轮（层级为 X2 时）：有 X2 键的对象按键分组；组内先消去“几何键、钻孔孔径与属性都相同”的
+//!    对，再消去几何键与钻孔孔径相同的对（各按 ObjRef 序配对）；剩 (1, 1) → matched，只剩一侧 →
+//!    removed / added，其余 → 歧义组 + diff_match_ambiguous；
+//! 4. 几何轮：其余对象（每个对象只参与一次）按几何键完全相同分组，同样两遍消去（钻孔孔径不进
+//!    分组键，但两遍都要求孔径相等：同孔心不同孔径的孔不按 ObjRef 序硬配）；剩余对象按
 //!    (class, size, polarity, transform, extra, 点数) 相同且每个点两坐标差都 ≤ tol 建候选二部图，
 //!    连通分量 (1, 1) → matched，只有一侧 → removed / added，其余 → 歧义组；
 //! 5. 每侧各自：同一 Pad 键的对象 .N 集合不一致、同一 Component 键的对象多于 1 个 →
@@ -348,7 +349,8 @@ impl Matcher<'_> {
         ids.sort_by(|&a, &b| objects[a].r.order_key().cmp(&objects[b].r.order_key()));
     }
 
-    /// 两遍消去：先配几何键相同且属性相同的对，再配几何键相同的对；返回剩余对象（按 ObjRef 序）。
+    /// 两遍消去：先配几何键、钻孔孔径与属性都相同的对，再配几何键与钻孔孔径相同的对；返回剩余
+    /// 对象（按 ObjRef 序）。
     fn cancel(
         &mut self,
         tier: Tier,
@@ -359,9 +361,14 @@ impl Matcher<'_> {
         self.by_ref_order(Side::Old, &mut olds);
         self.by_ref_order(Side::New, &mut news);
         let (olds, news) = self.cancel_pass(tier, olds, news, |m, i, j| {
-            m.old_obj(i).geo == m.new_geo[j] && same_attributes(m.old_obj(i), m.new_obj(j), key)
+            m.old_obj(i).geo == m.new_geo[j]
+                && m.old_obj(i).drill_diameter == m.new_obj(j).drill_diameter
+                && same_attributes(m.old_obj(i), m.new_obj(j), key)
         });
-        self.cancel_pass(tier, olds, news, |m, i, j| m.old_obj(i).geo == m.new_geo[j])
+        self.cancel_pass(tier, olds, news, |m, i, j| {
+            m.old_obj(i).geo == m.new_geo[j]
+                && m.old_obj(i).drill_diameter == m.new_obj(j).drill_diameter
+        })
     }
 
     /// 按 ObjRef 序：每个 old 与第一个尚未配对且满足 same 的 new 配对。

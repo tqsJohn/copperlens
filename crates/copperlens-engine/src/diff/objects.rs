@@ -118,6 +118,9 @@ pub struct MatchObject {
     pub inner_attrs: Option<AttrMap>,
     pub inner_undecodable: BTreeSet<String>,
     pub aperture: Option<DCode>,
+    /// 钻孔孔径：Excellon 孔 / 槽为 tool 孔径（Known 时），Gerber 钻孔层的孔为圆直径、槽为线宽；
+    /// 其余为 None。不进匹配键，只参与多重集消去的“完全相同”判定（review locked 3）。
+    pub drill_diameter: Option<Nm>,
     /// Circle 圆心、Stroke 中点（向下取整），其余为 `Item::bbox` 的中心（向下取整）。
     pub center: Point,
 }
@@ -164,6 +167,7 @@ fn gerber_object(path: &str, doc: &GerberDoc, stream: &GraphicsStream, item: &It
         inner_attrs,
         inner_undecodable,
         aperture: origin.aperture,
+        drill_diameter: None,
         center: center(item),
     }
 }

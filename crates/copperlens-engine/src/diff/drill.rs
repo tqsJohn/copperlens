@@ -15,7 +15,8 @@
 //!   (镀铜, 孔心) 进钻孔池；`.N` 只作为被比较属性，不进键。暗极性圆 flash 为孔、暗极性直线 draw 为槽
 //!   （端点 + 线宽），其余图元保留 Gerber 几何键；池 = 层身份的镀铜（未知为 unknown）；
 //! - 匹配复用 [`match_objects`]（多重集消去、容差候选图、一对多 / 多对一为歧义组，不贪心、不按距离
-//!   挑选）；容差 = [`match_tolerance_nm`](old 池 LSB, new 池 LSB)，一侧池的 LSB 为池内各文件 LSB
+//!   挑选）；孔径虽不进键，但经 [`MatchObject::drill_diameter`] 参与消去的“完全相同”判定：同孔心
+//!   多孔径先按孔径消去，剩余同孔心两侧各 1 个 → resized，多对多 → 歧义组（review locked 3）；容差 = [`match_tolerance_nm`](old 池 LSB, new 池 LSB)，一侧池的 LSB 为池内各文件 LSB
 //!   经 [`lsb_max`] 折叠（Excellon 用 [`excellon_lsb`]，Gerber 用 [`gerber_lsb`]）；
 //! - 跨池：unknown 池剩余的 removed 与对侧 plated / non_plated 池剩余的 added（及反向）再按同一匹配
 //!   规则配对，只取一对一的结果记入 unknown 池的 cross（镀铜变化恒为 uncertain）；跨池不成对的对象
@@ -341,6 +342,7 @@ fn excellon_object(
         inner_attrs: None,
         inner_undecodable: BTreeSet::new(),
         aperture: None,
+        drill_diameter: tool.and_then(|t| t.diameter.known().copied()),
         center,
     }
 }
@@ -374,24 +376,26 @@ fn points_center(points: &[Point]) -> Point {
     }
 }
 
-/// Gerber 钻孔层对象：暗极性圆 flash → 孔（直径记入 diameter），暗极性直线 → 槽（端点 + 线宽）；
-/// 其余保留 Gerber 几何键。
+/// Gerber 钻孔层对象：暗极性圆 flash → 孔（直径记入 diameter 与 drill_diameter），暗极性直线 →
+/// 槽（端点 + 线宽，线宽同样记入）；其余保留 Gerber 几何键，孔径为 None。
 fn gerber_drill_object(mut object: MatchObject) -> (MatchObject, Option<Nm>) {
     let dark = object.geo.polarity == Some(Polarity::Dark);
     let size = object.geo.size_nm.first().copied();
-    match (object.geo.class, size) {
+    let diameter = match (object.geo.class, size) {
         (GeoClass::Circle, Some(d)) if dark && object.kind == Some(ItemKind::Flash) => {
             object.geo = drill_geo(GeoClass::Hole, Vec::new(), object.geo.points.clone());
-            (object, Some(Nm(d)))
+            Some(Nm(d))
         }
         (GeoClass::Stroke, Some(w)) if dark => {
             let mut points = object.geo.points.clone();
             points.dedup();
             object.geo = drill_geo(GeoClass::Slot, vec![w], points);
-            (object, Some(Nm(w)))
+            Some(Nm(w))
         }
-        _ => (object, None),
-    }
+        _ => None,
+    };
+    object.drill_diameter = diameter;
+    (object, diameter)
 }
 
 /// 比较两侧的钻孔池（规则见模块文档），按 Plated、NonPlated、Unknown 顺序给出两侧出现过的池。
