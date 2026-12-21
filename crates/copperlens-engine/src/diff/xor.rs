@@ -22,7 +22,10 @@
 //!    剩余为止）再调用布尔引擎；
 //! 6. D1 = A′ ∖ B′、D2 = B′ ∖ A′（预检后 NonZero Difference）；预检或布尔引擎失败 →
 //!    diff_xor_layer_blocked；
-//! 7. 区间（见下）；溢出 → geom_area_overflow；uncertain 由 [`judge_xor`] 判定（区间跨 0）。
+//! 7. 区间（见下）；溢出 → geom_area_overflow；uncertain 由 [`judge_xor`] 判定（区间跨 0）。变化
+//!    包围盒任一坐标超出 ±JSON_SAFE_INT_MAX（`checked_json_int`）时只把 bbox_nm 置 null 并发
+//!    json_integer_out_of_range（span 为新侧文件开头，affected_outputs 为 `layer:<new path>/xor/bbox_nm`），
+//!    xor 仍为 Known，面积区间与 uncertain 不受影响（见下 bbox_nm 段）。
 //!
 //! 误差界（单位 (1/S nm)²，d = D_EMP_NM；差分不跑证书，bound_kind = empirical）：
 //!
@@ -40,7 +43,11 @@
 //! - 两侧 region_fill 相同、图元序列（平移 −align 后）逐项相同时，两侧真实图像是同一个集合，XOR
 //!   精确为 0（proven），不经布尔引擎。
 //!
-//! bbox_nm 为 D′₁ ∪ D′₂ 全部顶点的包围盒（min 向下、max 向上除以 S）；两者都为空时为 null。
+//! bbox_nm 为 D′₁ ∪ D′₂ 全部顶点的包围盒（min 向下、max 向上除以 S）；两者都为空时为 null。新侧
+//! 坐标减去 align 后包围盒可达 ±(2^53 + 板尺寸)，任一坐标超出 JSON 安全整数界时 bbox_nm 为 null
+//! 并发 json_integer_out_of_range（阻断 `<xor 输出>/bbox_nm`，层对 blocked_by 引用它）；平移不改变
+//! 面积，面积区间照常输出。align 的参数上界不改（DD-COR6：parse_align 仍接受 |v| ≤ 2^53 − 1，
+//! CommandSpec 不变），越界在输出前以明确诊断处理，不落入 internal。
 //!
 //! 预算（UD-12，见 [`crate::diff`] 模块文档）：XOR 用独立的 tick 计数器 [`xor_meter`]，与两侧的包级
 //! 展开计数器分开；预算常量不改，超限不降级。
@@ -62,7 +69,7 @@ use copperlens_model::diag::{
 };
 use copperlens_model::graphics::{Arc, Contour, FilePolarity, ImagePolarity, Segment};
 use copperlens_model::interval::{BoundKind, Interval};
-use copperlens_model::json::AreaMm2;
+use copperlens_model::json::{checked_json_int, AreaMm2, JSON_SAFE_INT_MAX};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::num::{div_ceil, div_floor, div_round_half_even};
 use copperlens_model::result::ResultValue;
@@ -253,6 +260,7 @@ impl Pair<'_> {
             return self.area_overflow();
         };
         let bbox = change_bbox(d1.iter().chain(&d2));
+        let bbox = self.json_bbox(bbox, align);
         self.known(terms, BoundKind::Empirical, bbox, "e6_boolean_xor")
     }
 
@@ -364,6 +372,28 @@ impl Pair<'_> {
             method,
             bbox_nm,
         })
+    }
+
+    /// 变化包围盒的四个坐标都是 JSON 安全整数时原样返回；否则推入 json_integer_out_of_range
+    /// （阻断 `<xor 输出>/bbox_nm`）并返回 None（见模块文档 7）。
+    fn json_bbox(&mut self, bbox: Option<BBoxJson>, align: Point) -> Option<BBoxJson> {
+        let b = bbox?;
+        if [b.x0, b.y0, b.x1, b.y1]
+            .iter()
+            .all(|v| checked_json_int(v.0).is_some())
+        {
+            return Some(b);
+        }
+        let message = format!(
+            "the change bounding box of the copper XOR of {} and {} has coordinates beyond ±{JSON_SAFE_INT_MAX} nm after applying align ({}, {}), which cannot be reported as JSON integers; bbox_nm is null",
+            self.old, self.new, align.x.0, align.y.0
+        );
+        self.diags.push(
+            Diagnostic::new(CommonCode::JsonIntegerOutOfRange, message)
+                .with_span(file_start(self.new))
+                .blocking([format!("{}/bbox_nm", self.output)]),
+        );
+        None
     }
 
     /// 推入阻断 xor 输出的诊断（span 为 path 的文件开头）。
