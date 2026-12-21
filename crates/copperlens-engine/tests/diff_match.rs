@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use copperlens_engine::diff::matcher::{
-    gerber_lsb, match_objects, match_tolerance_nm, Lsb, MatchInput, MatchOutcome, Matched, Tier,
+    aperture_lsb, gerber_lsb, match_objects, match_tolerance_nm, Lsb, MatchInput, MatchOutcome,
+    Matched, Tier,
 };
 use copperlens_engine::diff::objects::{
     attribute_changes, gerber_objects, key_bytes, AttrChange, MatchObject, X2Key,
@@ -21,10 +22,11 @@ use copperlens_model::nm::Point;
 /// 公共文件头：LAX46Y46、mm、顶层铜。
 const HEAD: &str = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n";
 
-/// 一侧的一个 Gerber 层：匹配对象、LSB 与带侧前缀的 path。
+/// 一侧的一个 Gerber 层：匹配对象、LSB、光圈尺寸 LSB 与带侧前缀的 path。
 struct Layer {
     objects: Vec<MatchObject>,
     lsb: Lsb,
+    ap_lsb: Option<Lsb>,
     path: String,
 }
 
@@ -44,6 +46,7 @@ fn layer_text(side: Side, text: &str) -> Layer {
     Layer {
         objects: gerber_objects(side, layer, doc, items),
         lsb: gerber_lsb(doc).expect("lsb is known"),
+        ap_lsb: aperture_lsb(doc),
         path: label,
     }
 }
@@ -55,10 +58,15 @@ fn layer(side: Side, body: &str) -> Layer {
 
 fn run(old: &Layer, new: &Layer) -> MatchOutcome {
     let tol_nm = match_tolerance_nm(old.lsb, new.lsb).expect("tolerance");
+    let size_tol_nm = old
+        .ap_lsb
+        .zip(new.ap_lsb)
+        .and_then(|(a, b)| match_tolerance_nm(a, b));
     match_objects(&MatchInput {
         old: &old.objects,
         new: &new.objects,
         tol_nm,
+        size_tol_nm,
         align: Point::default(),
         old_path: &old.path,
         new_path: &new.path,
@@ -678,4 +686,34 @@ fn near_vertical_stroke_endpoint_flip_matches() {
     );
     assert_eq!(match_tolerance_nm(old.lsb, new.lsb), Some(1272));
     assert_all_matched(&run(&old, &new), 2);
+}
+
+/// 来源：run-3af3ca6db70a/work/repro/mat/size（逐字转写）。mm FS 4.6 对 inch FS 4.6：坐标与光圈尺寸
+/// 容差都为 15 nm；C0.009843 = 250012 nm 对 250000、C0.039370 = 999998 nm 对 1000000。
+#[test]
+fn cross_unit_size_within_tolerance_matches() {
+    let old = layer_text(
+        Side::Old,
+        "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n\
+         %ADD10C,0.250000*%%ADD11C,1.000000*%\nD10*G01*\nX0Y0D02*X25400000Y0D01*\nD11*\n\
+         X25400000Y2540000D03*\nM02*\n",
+    );
+    let new = layer_text(
+        Side::New,
+        "%FSLAX46Y46*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n\
+         %ADD10C,0.009843*%%ADD11C,0.039370*%\nD10*G01*\nX0Y0D02*X1000000Y0D01*\nD11*\n\
+         X1000000Y100000D03*\nM02*\n",
+    );
+    assert_eq!(match_tolerance_nm(old.lsb, new.lsb), Some(15));
+    let size_tol = old
+        .ap_lsb
+        .zip(new.ap_lsb)
+        .and_then(|(a, b)| match_tolerance_nm(a, b));
+    assert_eq!(size_tol, Some(15));
+    let outcome = run(&old, &new);
+    assert_eq!(outcome.matched.len(), 2, "{outcome:#?}");
+    assert!(
+        outcome.removed.is_empty() && outcome.added.is_empty(),
+        "{outcome:#?}"
+    );
 }

@@ -713,6 +713,67 @@ mod tests {
         assert_eq!(match_tolerance_nm(mm(40), mm(0)), None);
     }
 
+    /// 解析内联 Gerber 文本。
+    fn doc(text: &str) -> GerberDoc {
+        use copperlens_formats::gerber;
+        use copperlens_model::source::{FormatKind, NameEncoding, SourceFile, SourceFileId};
+
+        let file = SourceFile {
+            id: SourceFileId(0),
+            path: "mem.gbr".to_owned(),
+            raw_name: b"mem.gbr".to_vec(),
+            name_encoding: NameEncoding::FileSystem,
+            archive_chain: Vec::new(),
+            sha256: [0; 32],
+            bytes: text.as_bytes().to_vec(),
+            format: Some(FormatKind::Gerber),
+        };
+        gerber::parse(&file, &[]).0.expect("gerber doc")
+    }
+
+    #[test]
+    fn aperture_lsb_from_ad_decimals() {
+        let mm23 = "%FSLAX23Y23*%%MOMM*%\n";
+        // AD 最多 2 位，FS 3 位：取 FS 下限
+        let text = format!("{mm23}%ADD10C,0.8*%%ADD11C,0.25*%\nD10*X0Y0D03*\nM02*\n");
+        assert_eq!(aperture_lsb(&doc(&text)), Some(mm(3)));
+        // P 只计外径（与孔），顶点数与旋转不计
+        let text = format!("{mm23}%ADD10P,1.0000X6X15.5*%\nD10*X0Y0D03*\nM02*\n");
+        assert_eq!(aperture_lsb(&doc(&text)), Some(mm(4)));
+        // 宏调用实参：AD 细于 FS
+        let text = "%FSLAX24Y24*%%MOIN*%\n%AMBOX*21,1,$1,$2,0,0,0*%\n\
+                    %ADD14BOX,1.000000X0.5*%\nD14*X0Y0D03*\nM02*\n";
+        assert_eq!(aperture_lsb(&doc(text)), Some(inch(6)));
+        // 没有 AD：FS 小数位
+        let text = "%FSLAX25Y25*%%MOMM*%\nM02*\n";
+        assert_eq!(aperture_lsb(&doc(text)), Some(mm(5)));
+        // 孔径参与
+        let text = format!("{mm23}%ADD10C,0.8X0.12345*%\nD10*X0Y0D03*\nM02*\n");
+        assert_eq!(aperture_lsb(&doc(&text)), Some(mm(5)));
+        // %FS 缺失：format Blocked
+        let text = "%MOMM*%\n%ADD10C,0.8*%\nM02*\n";
+        assert_eq!(aperture_lsb(&doc(text)), None);
+    }
+
+    #[test]
+    fn aperture_lsb_floor_is_fs_digits() {
+        let text = "%FSLAX46Y46*%%MOMM*%\n%ADD10C,0.1*%%ADD11R,1.7X1.7*%\nD10*X0Y0D03*\nM02*\n";
+        assert_eq!(
+            aperture_lsb(&doc(text)),
+            Some(Lsb::Known {
+                unit_nm: 1_000_000,
+                dec_digits: 6
+            })
+        );
+    }
+
+    #[test]
+    fn size_tolerance_examples() {
+        assert_eq!(match_tolerance_nm(mm(6), inch(6)), Some(15));
+        assert_eq!(match_tolerance_nm(mm(6), mm(6)), Some(2));
+        assert_eq!(match_tolerance_nm(mm(3), mm(3)), Some(1001));
+    }
+
     #[test]
     fn larger_lsb() {
         assert_eq!(lsb_max(mm(3), Lsb::Exact), Some(mm(3)));

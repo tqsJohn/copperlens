@@ -11,7 +11,8 @@ use copperlens_engine::diff::fields::{
     FieldChanges, GeometryChange, OffsetSuspicion,
 };
 use copperlens_engine::diff::matcher::{
-    gerber_lsb, match_objects, match_tolerance_nm, Lsb, MatchInput, MatchOutcome, Tier,
+    aperture_lsb, gerber_lsb, match_objects, match_tolerance_nm, Lsb, MatchInput, MatchOutcome,
+    Tier, Tolerance,
 };
 use copperlens_engine::diff::objects::{gerber_objects, AttrChange, MatchObject};
 use copperlens_engine::diff::side::{load_side, Side};
@@ -27,10 +28,11 @@ use copperlens_model::source::Span;
 /// 公共文件头：LAX46Y46、mm、顶层铜。
 const HEAD: &str = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n";
 
-/// 一侧的一个 Gerber 层：匹配对象、LSB、带侧前缀的 path 与文件属性。
+/// 一侧的一个 Gerber 层：匹配对象、LSB、光圈尺寸 LSB、带侧前缀的 path 与文件属性。
 struct Layer {
     objects: Vec<MatchObject>,
     lsb: Lsb,
+    ap_lsb: Option<Lsb>,
     path: String,
     file_attrs: Vec<FileAttribute>,
 }
@@ -51,6 +53,7 @@ fn layer_text(side: Side, text: &str) -> Layer {
     Layer {
         objects: gerber_objects(side, layer, doc, items),
         lsb: gerber_lsb(doc).expect("lsb is known"),
+        ap_lsb: aperture_lsb(doc),
         path: label,
         file_attrs: doc.file_attrs.clone(),
     }
@@ -65,15 +68,23 @@ fn pt(x: i64, y: i64) -> Point {
     Point { x: Nm(x), y: Nm(y) }
 }
 
-fn tol(old: &Layer, new: &Layer) -> i64 {
-    match_tolerance_nm(old.lsb, new.lsb).expect("tolerance")
+fn tol(old: &Layer, new: &Layer) -> Tolerance {
+    Tolerance {
+        point_nm: match_tolerance_nm(old.lsb, new.lsb).expect("tolerance"),
+        size_nm: old
+            .ap_lsb
+            .zip(new.ap_lsb)
+            .and_then(|(a, b)| match_tolerance_nm(a, b)),
+    }
 }
 
 fn run(old: &Layer, new: &Layer, align: Point) -> MatchOutcome {
+    let t = tol(old, new);
     match_objects(&MatchInput {
         old: &old.objects,
         new: &new.objects,
-        tol_nm: tol(old, new),
+        tol_nm: t.point_nm,
+        size_tol_nm: t.size_nm,
         align,
         old_path: &old.path,
         new_path: &new.path,
@@ -83,19 +94,11 @@ fn run(old: &Layer, new: &Layer, align: Point) -> MatchOutcome {
 
 /// 匹配对的分类结果（按 matched 顺序）。
 fn classify_all(old: &Layer, new: &Layer, outcome: &MatchOutcome, align: Point) -> Vec<Classified> {
-    let tol_nm = tol(old, new);
+    let t = tol(old, new);
     outcome
         .matched
         .iter()
-        .map(|m| {
-            classify(
-                &old.objects[m.old],
-                &new.objects[m.new],
-                m.tier,
-                tol_nm,
-                align,
-            )
-        })
+        .map(|m| classify(&old.objects[m.old], &new.objects[m.new], m.tier, &t, align))
         .collect()
 }
 
@@ -391,7 +394,7 @@ X200000Y300000D02*\nG75*\nG03*\nX0Y500000I-200000J0D01*\nG01*\n\
 G36*\nX300000Y300000D02*\nX400000Y300000D01*\nX400000Y400000D01*\nX300000Y300000D01*\nG37*\n\
 M02*\n",
     );
-    assert_eq!(tol(&old, &new), 7);
+    assert_eq!(tol(&old, &new).point_nm, 7);
     let kinds: Vec<_> = old.objects.iter().map(|o| o.kind).collect();
     assert_eq!(
         kinds,
@@ -805,7 +808,7 @@ X1181Y1181D03*\nM02*\n",
     for (old_body, new_body) in cases {
         let old = layer_text(Side::Old, &format!("{MM}{old_body}"));
         let new = layer_text(Side::New, &format!("{IN}{new_body}"));
-        assert_eq!(tol(&old, &new), 1272);
+        assert_eq!(tol(&old, &new).point_nm, 1272);
         let all = classified(&old, &new, Point::default());
         assert!(
             all.iter().all(|c| *c
@@ -815,4 +818,38 @@ X1181Y1181D03*\nM02*\n",
             "{all:#?}"
         );
     }
+}
+
+/// X2 层级的焊盘尺寸超出光圈尺寸容差（MAT-003 / DD-MAT3）：mm C1.000000 对 inch C0.040000
+/// （= 1016000 nm），size_tol = 15，差 16000 nm → Modified，size_nm 1000000 → 1016000。
+#[test]
+fn x2_pad_size_beyond_tolerance_is_modified() {
+    let old = layer_text(
+        Side::Old,
+        "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n\
+         %ADD10C,1.000000*%\n%TO.P,R1,1*%\nD10*X0Y0D03*\nM02*\n",
+    );
+    let new = layer_text(
+        Side::New,
+        "%FSLAX46Y46*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n\
+         %ADD10C,0.040000*%\n%TO.P,R1,1*%\nD10*X0Y0D03*\nM02*\n",
+    );
+    assert_eq!(
+        tol(&old, &new),
+        Tolerance {
+            point_nm: 15,
+            size_nm: Some(15)
+        }
+    );
+    let outcome = run(&old, &new, Point::default());
+    assert_eq!(outcome.matched.len(), 1, "{outcome:#?}");
+    assert_eq!(outcome.matched[0].tier, Tier::X2, "{outcome:#?}");
+    let all = classify_all(&old, &new, &outcome, Point::default());
+    let (changes, ..) = modified(&all[0]);
+    let geometry = changes.geometry.as_ref().expect("geometry change");
+    assert_eq!(
+        geometry.size_nm,
+        Some((vec![1_000_000], vec![1_016_000])),
+        "{changes:?}"
+    );
 }

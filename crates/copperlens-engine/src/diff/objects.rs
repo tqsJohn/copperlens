@@ -825,6 +825,123 @@ mod tests {
         assert_ne!(geo_bytes(&a), geo_bytes(&c));
     }
 
+    const SIZE_TOL: Tolerance = Tolerance {
+        point_nm: 1272,
+        size_nm: Some(15),
+    };
+
+    /// flash 的几何键，S = 1（Group 的 S 由 shape_key 按 GroupKey.transform 填写）。
+    fn flash(shape: &Shape) -> GeoKey {
+        let mut geo = shape_key(shape, Some(Polarity::Dark), ItemKind::Flash);
+        if geo.class != GeoClass::Group {
+            geo.size_class.scale = Some(1);
+        }
+        geo
+    }
+
+    fn rect(corners: [(i64, i64); 4]) -> Shape {
+        Shape::Polygon {
+            vertices: corners.iter().map(|&(x, y)| pt(x, y)).collect(),
+        }
+    }
+
+    const RECT: [(i64, i64); 4] = [(0, 0), (1_000_000, 0), (1_000_000, 500_000), (0, 500_000)];
+
+    #[test]
+    fn derived_point_bound_is_tol_plus_twice_s_size() {
+        assert_eq!(
+            point_bound(PointKind::ApertureDerived, &SIZE_TOL, Some(1)),
+            1302
+        );
+        // 尺寸容差不可得或 S 不可得：派生点退化为 match_tol
+        let exact = Tolerance {
+            size_nm: None,
+            ..SIZE_TOL
+        };
+        assert_eq!(point_bound(PointKind::ApertureDerived, &exact, Some(1)), 1272);
+        assert_eq!(point_bound(PointKind::ApertureDerived, &SIZE_TOL, None), 1272);
+
+        let old = flash(&rect(RECT));
+        assert!(old
+            .point_kinds
+            .iter()
+            .all(|&k| k == PointKind::ApertureDerived));
+        let shifted = |d: i64| {
+            let mut corners = RECT;
+            corners[2].0 += d;
+            flash(&rect(corners))
+        };
+        assert!(points_within(&old, &shifted(1302), &SIZE_TOL));
+        assert!(!points_within(&old, &shifted(1303), &SIZE_TOL));
+        // 走线的矩形笔扫出的 Polygon 也是派生点；圆 flash 的圆心是直接坐标
+        let draw = shape_key(&rect(RECT), Some(Polarity::Dark), ItemKind::Draw);
+        assert!(draw
+            .point_kinds
+            .iter()
+            .all(|&k| k == PointKind::ApertureDerived));
+        let circle = flash(&Shape::Circle {
+            center: pt(0, 0),
+            diameter: Nm(8),
+        });
+        assert_eq!(circle.point_kinds, [PointKind::Direct]);
+    }
+
+    fn group(corners: [(i64, i64); 4], at: (i64, i64)) -> GeoKey {
+        flash(&Shape::Group {
+            key: GroupKey {
+                aperture: DCode(14),
+                transform: ApertureTransform::IDENTITY,
+            },
+            at: pt(at.0, at.1),
+            parts: Shared::from([(Exposure::On, rect(corners))]),
+        })
+    }
+
+    #[test]
+    fn macro_part_bound_is_twice_s_size() {
+        let old = group(RECT, (0, 0));
+        assert_eq!(old.size_class.scale, Some(1));
+        let part = |d: i64| {
+            let mut corners = RECT;
+            corners[1].1 += d;
+            group(corners, (0, 0))
+        };
+        assert!(parts_within(&old, &part(30), &SIZE_TOL));
+        assert!(geo_within(&old, &part(30), &SIZE_TOL));
+        assert!(!parts_within(&old, &part(31), &SIZE_TOL));
+        assert!(!geo_within(&old, &part(31), &SIZE_TOL));
+        // at 是直接坐标：差 ≤ match_tol
+        assert!(geo_within(&old, &group(RECT, (1272, 0)), &SIZE_TOL));
+        assert!(!geo_within(&old, &group(RECT, (1273, 0)), &SIZE_TOL));
+        // 尺寸容差不可得：部件精确比较
+        let exact = Tolerance {
+            size_nm: None,
+            ..SIZE_TOL
+        };
+        assert!(!parts_within(&old, &part(1), &exact));
+        assert!(parts_within(&old, &part(0), &exact));
+    }
+
+    #[test]
+    fn compat_bytes_ignore_size_values() {
+        use crate::diff::matcher::compat_bytes;
+        let circle = |d: i64| {
+            flash(&Shape::Circle {
+                center: pt(0, 0),
+                diameter: Nm(d),
+            })
+        };
+        let (a, b) = (circle(1_000_000), circle(1_000_015));
+        assert_eq!(compat_bytes(&a), compat_bytes(&b));
+        assert_ne!(geo_bytes(&a), geo_bytes(&b));
+        let (a, mut corners) = (group(RECT, (0, 0)), RECT);
+        corners[1].1 += 7;
+        let b = group(corners, (0, 0));
+        assert_eq!(compat_bytes(&a), compat_bytes(&b));
+        assert_ne!(geo_bytes(&a), geo_bytes(&b));
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn floor_mid_rounds_down() {
         assert_eq!(floor_mid(1, 0), 0);
