@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MCP 冒烟：检查 --version，再用 MCP Inspector CLI（第三方客户端，版本写死）驱动 `copperlens mcp`：
 # tools/list（--strict：工具 schema 有可移植性错误时 Inspector 以退出码 6 结束）列出全部 7 个工具，
-# tools/call（Inspector 退出码 5 = TOOL_ERROR，即 isError:true）：仍未实现的 pcb_diff 返回 unsupported_command；
+# tools/call（Inspector 退出码 5 = TOOL_ERROR，即 isError:true）：pcb_diff 走到真实 diff 路径，输入不存在时返回 input_not_found；
 # pcb_audit 缺 profile / profile_file 返回 invalid_args；带 profile=jlcpcb 走到真实审查路径，输入不存在时返回 input_not_found。
 # Inspector 版本取自 TASK-006 执行时的 `npm view @modelcontextprotocol/inspector version`；
 # 它要求 node ^22.23.4 || ^24.22.1 || >=26.12.1。
@@ -52,6 +52,6 @@ expect_tool_error() {
   echo "ok: $INSPECTOR tools/call $tool $args -> isError:true $code"
 }
 
-expect_tool_error pcb_diff '{"old":["a.gbr"],"new":["b.gbr"]}' unsupported_command
+expect_tool_error pcb_diff '{"old":["a.gbr"],"new":["b.gbr"]}' input_not_found
 expect_tool_error pcb_audit '{"inputs":["x.gbr"]}' invalid_args
 expect_tool_error pcb_audit '{"inputs":["x.gbr"],"profile":"jlcpcb"}' input_not_found
