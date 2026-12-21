@@ -25,7 +25,8 @@
 //!   path 字节序展开；
 //! - 两侧都展开成功的 Paired 层对：匹配（容差由两侧坐标格式得出，不可得 → 该层对记录 Blocked；
 //!   光圈尺寸容差由两侧 AD 小数位与 FS 小数位得出，见 [`matcher::aperture_lsb`]，不可得时尺寸精确
-//!   比较）、分字段比较，未变的对计入 unchanged，其余为记录；一侧 skipped（或未解析）时另一侧的行计入
+//!   比较）、分字段比较，layer_pairs[] 在 match_tolerance_nm 之后回显 size_tolerance_nm（整数或
+//!   null；钻孔池不回显），未变的对计入 unchanged，其余为记录；一侧 skipped（或未解析）时另一侧的行计入
 //!   layer_rows.blocked 并发 diff_layer_geometry_blocked；Paired 的另一侧是钻孔层时、以及 Added /
 //!   Removed 层对，本侧全部行为 added / removed 记录（geometry 层级、几何键）；Blocked 层对的行计入
 //!   blocked；
@@ -468,6 +469,7 @@ impl<'a> Compare<'a> {
                 changes: pair.changes.clone(),
                 tier: None,
                 match_tolerance_nm: None,
+                size_tolerance_nm: None,
                 unchanged: None,
                 aperture_code_only: None,
                 xor: XorValue::Blocked,
@@ -685,6 +687,7 @@ impl<'a> Compare<'a> {
         let size_tol = aperture_lsb(od)
             .zip(aperture_lsb(nd))
             .and_then(|(a, b)| match_tolerance_nm(a, b));
+        out.json.size_tolerance_nm = size_tol;
         let tolerance = Tolerance {
             point_nm: tol,
             size_nm: size_tol,

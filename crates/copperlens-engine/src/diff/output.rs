@@ -111,6 +111,7 @@ pub struct LayerPairJson {
     pub changes: Vec<Change>,
     pub tier: Option<&'static str>,
     pub match_tolerance_nm: Option<i64>,
+    pub size_tolerance_nm: Option<i64>,
     pub unchanged: Option<u64>,
     pub aperture_code_only: Option<u64>,
     pub xor: XorValue,
