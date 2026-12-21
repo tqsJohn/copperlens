@@ -2,8 +2,11 @@
 //! 序列精确为 0、拒绝与 compose 诊断改写、分配前预算、确定性。真值一律在测试内用整数求出（π 用
 //! [3_141_592, 3_141_593]·10⁻⁶ 的整数括号）。所有者：TASK-008
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::path::PathBuf;
 
+use copperlens_engine::diff;
 use copperlens_engine::diff::side::{load_side, Side, SideBoard};
 use copperlens_engine::diff::xor::{
     layer_xor, layer_xor_with_limits, xor_meter, LayerXor, XorSide, XorValue,
@@ -13,7 +16,11 @@ use copperlens_engine::measure::budget::Limits;
 use copperlens_geom::expand::Item;
 use copperlens_model::diag::Diagnostic;
 use copperlens_model::interval::BoundKind;
+use copperlens_model::json::JSON_SAFE_INT_MAX;
 use copperlens_model::nm::{Nm, Point};
+use copperlens_spec::envelope::success_json;
+use copperlens_spec::request::DiffRequest;
+use serde_json::Value;
 
 const SPANS_ZERO: &str = "interval_spans_zero";
 /// 新侧层 path 为 `new:top.gbr` 时层对的 xor 输出键。
@@ -644,4 +651,187 @@ fn xor_seeded_probe_contains_truth() {
         check(160 + i, circle_body(&a), circle_body(&b), lo, hi);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// 单条走线（0.25 mm 圆光圈）；extra 追加在走线之后。
+fn track_and(extra: &str) -> String {
+    format!(
+        "{}D11*\n{}{extra}",
+        circle_aperture(11, 250),
+        stroke(0, 0, 1_000_000, 0)
+    )
+}
+
+// ⑭ COR-006（来源 run-3af3ca6db70a/work/repro/out/sweep.sh 与 review-findings COR-006）：新侧按
+// −align = +(2^53 − 1) 平移后变化包围盒的 x1 超出 JSON 安全整数界 → bbox_nm 为 null 并发
+// json_integer_out_of_range 阻断 xor/bbox_nm；面积区间照常给出（平移不改变面积）
+#[test]
+fn xor_bbox_beyond_json_range_is_blocked_not_internal() {
+    let old = Rev::old(&track_and(""));
+    let new = Rev::new(&track_and(&format!(
+        "{}D10*\n{}",
+        circle_aperture(10, 800),
+        flash(500_000, 2_000_000)
+    )));
+    let (value, diags) = run(&old, &new, at(-JSON_SAFE_INT_MAX, 0));
+    let xor = known(&value);
+    assert_eq!(xor.method, "e6_boolean_xor", "{xor:?}");
+    assert!(um2(xor).0 > 0, "{xor:?}");
+    assert!(!xor.uncertain, "{xor:?}");
+    assert_eq!(xor.bbox_nm, None, "{xor:?}");
+    let out_of_range: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code.as_str() == "json_integer_out_of_range")
+        .collect();
+    assert_eq!(out_of_range.len(), 1, "{diags:#?}");
+    let d = out_of_range[0];
+    assert_eq!(d.affected_outputs, ["layer:new:top.gbr/xor/bbox_nm"]);
+    assert_eq!(d.spans[0].path, "new:top.gbr");
+    // 整个 XOR 值可以序列化为 JSON
+    serde_json::to_string(&value).expect("xor serializes");
+}
+
+fn fixture(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(rel)
+}
+
+/// diff::run + 信封；任何 Err（含 internal）都 panic 并给出输入与 align。
+fn diff_envelope(old: &str, new: &str, align: (i64, i64)) -> Value {
+    let req = DiffRequest {
+        old: vec![fixture(old)],
+        new: vec![fixture(new)],
+        old_overrides: Vec::new(),
+        new_overrides: Vec::new(),
+        pairs: Vec::new(),
+        align: Some((Nm(align.0), Nm(align.1))),
+        limit: 1000,
+        cursor: None,
+    };
+    let out = diff::run(&req).unwrap_or_else(|e| {
+        panic!(
+            "diff {old} {new} --align={},{} failed: {e:?}",
+            align.0, align.1
+        )
+    });
+    let text = success_json("diff", out).expect("envelope serializes");
+    serde_json::from_str(&text).expect("envelope is JSON")
+}
+
+/// data 中所有 blocked_by / blocked_via 引用的 id 都在 diagnostics 中（CP-ID-DANGLING）。
+fn assert_ids_resolve(out: &Value, what: &str) {
+    let ids: BTreeSet<&str> = out["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .map(|d| d["id"].as_str().expect("id"))
+        .collect();
+    fn walk<'v>(v: &'v Value, refs: &mut Vec<&'v str>) {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if k == "blocked_by" || k == "blocked_via" {
+                        refs.extend(
+                            child
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        );
+                    }
+                    walk(child, refs);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|c| walk(c, refs)),
+            _ => {}
+        }
+    }
+    let mut refs = Vec::new();
+    walk(&out["data"], &mut refs);
+    for r in refs {
+        assert!(ids.contains(r), "{what}: dangling diagnostic id {r}");
+    }
+}
+
+// ⑮ COR-006 端到端：rev-a 对 rev-b、--align=-(2^53 − 1),0 不再返回 internal
+#[test]
+fn diff_huge_negative_align_is_not_internal() {
+    let out = diff_envelope(
+        "handwritten/diff-eco/rev-a",
+        "handwritten/diff-eco/rev-b",
+        (-JSON_SAFE_INT_MAX, 0),
+    );
+    assert_ids_resolve(&out, "rev-a rev-b");
+    let pairs = out["data"]["layer_pairs"].as_array().expect("layer_pairs");
+    for pair in pairs {
+        let bbox = &pair["xor"]["bbox_nm"];
+        if pair["xor"].is_object() && !bbox.is_null() {
+            for k in ["x0", "y0", "x1", "y1"] {
+                let v = bbox[k].as_i64().expect("bbox coordinate");
+                assert!(v.abs() <= JSON_SAFE_INT_MAX, "{pair}");
+            }
+        }
+    }
+    let out_of_range: Vec<&Value> = out["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["code"] == "json_integer_out_of_range")
+        .collect();
+    assert!(!out_of_range.is_empty(), "{out}");
+    for d in out_of_range {
+        let outputs = d["affected_outputs"].as_array().expect("affected_outputs");
+        assert_eq!(outputs.len(), 1, "{d}");
+        let output = outputs[0].as_str().expect("output");
+        let new_path = output
+            .strip_prefix("layer:")
+            .and_then(|o| o.strip_suffix("/xor/bbox_nm"))
+            .unwrap_or_else(|| panic!("unexpected affected output {output}"));
+        let pair = pairs
+            .iter()
+            .find(|p| p["new"] == new_path)
+            .unwrap_or_else(|| panic!("no layer pair for {new_path}"));
+        assert!(pair["xor"]["bbox_nm"].is_null(), "{pair}");
+        let blocked: Vec<&Value> = pair["blocked_by"]
+            .as_array()
+            .expect("blocked_by")
+            .iter()
+            .collect();
+        assert!(
+            blocked.contains(&&d["id"]),
+            "{pair} does not cite {}",
+            d["id"]
+        );
+    }
+}
+
+// ⑯ COR-006 sweep：dx、dy 各取 {0, ±(2^53 − 1), ±2^52}（25 组）× 三个输入对，diff::run 都返回 Ok，
+// 引用的诊断 id 都在信封中
+#[test]
+fn diff_align_extremes_sweep_never_internal() {
+    const VALUES: [i64; 5] = [
+        0,
+        JSON_SAFE_INT_MAX,
+        -JSON_SAFE_INT_MAX,
+        4_503_599_627_370_496,
+        -4_503_599_627_370_496,
+    ];
+    let inputs = [
+        ("handwritten/diff-eco/rev-a", "handwritten/diff-eco/rev-b"),
+        ("handwritten/diff-eco/rev-a", "handwritten/diff-eco/shift"),
+        (
+            "generated/packages/kicad-style.zip",
+            "generated/packages/kicad-style.zip",
+        ),
+    ];
+    for dx in VALUES {
+        for dy in VALUES {
+            for (old, new) in inputs {
+                let out = diff_envelope(old, new, (dx, dy));
+                assert_eq!(out["ok"], true, "{old} {new} {dx},{dy}");
+                assert_ids_resolve(&out, &format!("{old} {new} --align={dx},{dy}"));
+            }
+        }
+    }
 }
