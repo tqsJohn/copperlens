@@ -26,11 +26,18 @@
 //! 1. 任一侧有被 skip 的钻孔层（Excellon hits / slots Blocked、Gerber 钻孔层几何或展开 Blocked、
 //!    未解析）→ 全部池 Blocked（DD-18：缺失的孔不能报成 removed / added）；
 //! 2. 池内对象引用的 tool 孔径为 Blocked → 该池 Blocked；
-//! 3. 池的 LSB 或容差不可得 → 该池 Blocked。
+//! 3. 池的 LSB 或容差不可得 → 该池 Blocked；
+//! 4. 跨池依赖（review locked 4）：池 P 未 Blocked 但池内匹配后仍有 removed 或 added，且跨池关系的
+//!    对侧（P 为 unknown 时为任一 plated / non_plated 池，P 为 plated / non_plated 时为 unknown 池）
+//!    有 Blocked 的池 Q → P 整池 Blocked，[`PoolOutcome::blocked_via`] 列出这些 Q（剩余对象可能与 Q
+//!    中未比较的对象配对，不能报成确定的 removed / added）；反复应用直到不再变化（双向、可传递）。
+//!    P 没有剩余对象时不扩大。在跨池配对之前判定。
 //!
 //! 每个 Blocked 池一条 diff_drill_pool_blocked：span 为相关层的文件开头（带侧前缀），message 引用
 //! 上游 Blocked 的已映射 id，resolve_with 照搬这些上游诊断（已改写侧前缀）中的 excellon_format，
-//! affected_outputs 为 `board:board/drill_pools/<plating>`。
+//! affected_outputs 为 `board:board/drill_pools/<plating>`。规则 4 的诊断 message 点名 Q 并列出 Q 的
+//! 同一组上游 id，span 为 P 的第一层（先 old 后 new），resolve_with 照搬 Q 的；diff 的池输出另在
+//! blocked_by 中引用 Q 的诊断。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -123,6 +130,9 @@ pub struct PoolOutcome {
     /// geometry。
     pub cross: Vec<(Plating, usize, Plating, usize)>,
     pub blocked: bool,
+    /// 因跨池依赖被阻断（模块文档规则 4）时，可能与本池跨池配对的被阻断池（按 Plating 序）；其余
+    /// 情况为空。
+    pub blocked_via: Vec<Plating>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -138,6 +148,7 @@ impl PoolOutcome {
             ambiguous: Vec::new(),
             cross: Vec::new(),
             blocked: true,
+            blocked_via: Vec::new(),
             diagnostics: vec![diagnostic],
         }
     }
@@ -402,29 +413,104 @@ pub fn diff_pools(
     let platings: BTreeSet<Plating> = old.pools.keys().chain(new.pools.keys()).copied().collect();
     let skipped = ctx.skipped_blocking();
     let empty = PoolSide::empty();
-    let mut outcomes: Vec<PoolOutcome> = platings
-        .into_iter()
-        .map(|plating| {
-            if let Some(b) = &skipped {
-                return PoolOutcome::blocked(plating, b.diagnostic(plating));
-            }
-            let o = old.pools.get(&plating).unwrap_or(&empty);
-            let n = new.pools.get(&plating).unwrap_or(&empty);
-            if let Some(b) = ctx.diameter_blocking(o, n) {
-                return PoolOutcome::blocked(plating, b.diagnostic(plating));
-            }
-            let tol = o.lsb.zip(n.lsb).and_then(|(a, b)| match_tolerance_nm(a, b));
-            let Some(tol) = tol else {
-                return PoolOutcome::blocked(
-                    plating,
-                    ctx.precision_blocking(o, n).diagnostic(plating),
-                );
-            };
-            ctx.match_pool(plating, o, n, tol, align)
-        })
-        .collect();
+    let mut outcomes = Vec::new();
+    // 规则 1–3 的阻断原因与各池的诊断 span 层（规则 4 用）
+    let mut reasons: BTreeMap<Plating, Blocking> = BTreeMap::new();
+    let mut paths: BTreeMap<Plating, String> = BTreeMap::new();
+    for plating in platings {
+        let o = old.pools.get(&plating).unwrap_or(&empty);
+        let n = new.pools.get(&plating).unwrap_or(&empty);
+        paths.insert(plating, ctx.first_path(o, n));
+        let (outcome, reason) = ctx.compare_pool(plating, o, n, skipped.as_ref(), align);
+        if let Some(b) = reason {
+            reasons.insert(plating, b);
+        }
+        outcomes.push(outcome);
+    }
+    propagate_blocked(&mut outcomes, &mut reasons, &paths);
     cross_match(&mut outcomes, old.pools, new.pools, align);
     outcomes
+}
+
+/// P 与 Q 之间有跨池配对关系：恰有一个是 unknown 池。
+fn crosses(p: Plating, q: Plating) -> bool {
+    (p == Plating::Unknown) != (q == Plating::Unknown)
+}
+
+/// 规则 4（见模块文档）：反复把“仍有剩余 removed / added、且跨池对侧有 Blocked 池”的池改为
+/// Blocked，直到不再变化。outcomes 中的池两侧至少一侧有对象（池只在放入对象时建立）。reasons 为
+/// 被阻断池的原因（匹配阶段溢出而 Blocked 的池没有），新阻断的池的原因随之加入；paths 为各池诊断
+/// span 所在的层（带前缀）。
+fn propagate_blocked(
+    outcomes: &mut [PoolOutcome],
+    reasons: &mut BTreeMap<Plating, Blocking>,
+    paths: &BTreeMap<Plating, String>,
+) {
+    loop {
+        let blocked: Vec<Plating> = outcomes
+            .iter()
+            .filter(|o| o.blocked)
+            .map(|o| o.plating)
+            .collect();
+        let mut changed = false;
+        for outcome in outcomes.iter_mut() {
+            let plating = outcome.plating;
+            let via: Vec<Plating> = blocked
+                .iter()
+                .copied()
+                .filter(|&q| crosses(plating, q))
+                .collect();
+            let leftovers = !(outcome.removed.is_empty() && outcome.added.is_empty());
+            if outcome.blocked || via.is_empty() || !leftovers {
+                continue;
+            }
+            let path = paths.get(&plating).cloned().unwrap_or_default();
+            let b = dependent_blocking(&via, reasons, path);
+            *outcome = PoolOutcome {
+                blocked_via: via,
+                ..PoolOutcome::blocked(plating, b.diagnostic(plating))
+            };
+            reasons.insert(plating, b);
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// 规则 4 的阻断原因：点名 via 中的池，列出并照搬它们的上游 id 与消歧参数（去重，按池序）。
+fn dependent_blocking(
+    via: &[Plating],
+    reasons: &BTreeMap<Plating, Blocking>,
+    path: String,
+) -> Blocking {
+    let mut ids = Vec::new();
+    let mut resolve: Vec<ResolveArg> = Vec::new();
+    for b in via.iter().filter_map(|q| reasons.get(q)) {
+        push_unique(&mut ids, b.ids.iter().cloned());
+        for arg in &b.resolve {
+            if !resolve.contains(arg) {
+                resolve.push(arg.clone());
+            }
+        }
+    }
+    let pools = via
+        .iter()
+        .map(|q| format!("drill pool {}", q.as_str()))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let verb = if via.len() > 1 { "are" } else { "is" };
+    Blocking {
+        path,
+        reason: format!(
+            "its remaining holes or slots may pair across pools with {pools}, which {verb} not \
+             compared{}",
+            see(&ids)
+        ),
+        resolve,
+        ids,
+    }
 }
 
 fn pool_output(plating: Plating) -> String {
@@ -441,11 +527,14 @@ fn file_span(path: &str) -> Span {
     }
 }
 
-/// 一个池被阻断的原因：诊断 span 所在的层（带前缀）、说明（含已映射的上游 id）与照搬的消歧参数。
+/// 一个池被阻断的原因：诊断 span 所在的层（带前缀）、说明（含已映射的上游 id）、照搬的消歧参数与
+/// 说明引用的上游 id。
+#[derive(Debug, Clone)]
 struct Blocking {
     path: String,
     reason: String,
     resolve: Vec<ResolveArg>,
+    ids: Vec<DiagId>,
 }
 
 impl Blocking {
@@ -579,6 +668,7 @@ impl Ctx<'_> {
             path,
             reason,
             resolve: self.resolve(&all),
+            ids: all,
         })
     }
 
@@ -610,6 +700,7 @@ impl Ctx<'_> {
             ),
             resolve: self.resolve(&all),
             path,
+            ids: all,
         })
     }
 
@@ -651,7 +742,47 @@ impl Ctx<'_> {
             ),
             resolve: self.resolve(&all),
             path,
+            ids: all,
         }
+    }
+
+    /// 池的诊断 span 所在的层：old 侧第一层，否则 new 侧第一层（两侧都为空时为空串）。
+    fn first_path(&self, old: &PoolSide, new: &PoolSide) -> String {
+        [(Side::Old, old), (Side::New, new)]
+            .into_iter()
+            .find_map(|(side, pool)| pool.layers.first().map(|&i| self.path(side, i)))
+            .unwrap_or_default()
+    }
+
+    /// 一个池的比较（规则 1–3 与池内匹配）；按规则 1–3 被阻断时一并返回原因。
+    fn compare_pool(
+        &self,
+        plating: Plating,
+        old: &PoolSide,
+        new: &PoolSide,
+        skipped: Option<&Blocking>,
+        align: Point,
+    ) -> (PoolOutcome, Option<Blocking>) {
+        let blocked = |b: Blocking| {
+            (
+                PoolOutcome::blocked(plating, b.diagnostic(plating)),
+                Some(b),
+            )
+        };
+        if let Some(b) = skipped
+            .cloned()
+            .or_else(|| self.diameter_blocking(old, new))
+        {
+            return blocked(b);
+        }
+        let tol = old
+            .lsb
+            .zip(new.lsb)
+            .and_then(|(a, b)| match_tolerance_nm(a, b));
+        let Some(tol) = tol else {
+            return blocked(self.precision_blocking(old, new));
+        };
+        (self.match_pool(plating, old, new, tol, align), None)
     }
 
     /// 池内匹配：一侧为空时另一侧全部为 removed / added（geometry）。
@@ -673,6 +804,7 @@ impl Ctx<'_> {
             ambiguous: Vec::new(),
             cross: Vec::new(),
             blocked: false,
+            blocked_via: Vec::new(),
             diagnostics: Vec::new(),
         };
         if old.objects.is_empty() || new.objects.is_empty() {
@@ -876,4 +1008,123 @@ fn within(old: &GeoKey, new: &GeoKey, align: Point, tol: i64) -> bool {
             .iter()
             .zip(&new.points)
             .all(|(p, q)| close(p.x.0, q.x.0, align.x.0) && close(p.y.0, q.y.0, align.y.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 未阻断的池：removed / added 各为 0..removed / 0..added（geometry）。
+    fn open(plating: Plating, removed: usize, added: usize) -> PoolOutcome {
+        PoolOutcome {
+            plating,
+            tier: Some(Tier::Geometry),
+            tol_nm: Some(2),
+            matched: Vec::new(),
+            removed: (0..removed).map(|i| (i, Tier::Geometry)).collect(),
+            added: (0..added).map(|j| (j, Tier::Geometry)).collect(),
+            ambiguous: Vec::new(),
+            cross: Vec::new(),
+            blocked: false,
+            blocked_via: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// 按规则 2 阻断的池及其原因（上游 id 为 upstream）。
+    fn closed(plating: Plating, upstream: &str) -> (PoolOutcome, Blocking) {
+        let b = Blocking {
+            path: format!("old:{}.drl", plating.as_str()),
+            reason: format!("tool diameters are not determined (see {upstream})"),
+            resolve: Vec::new(),
+            ids: vec![DiagId(upstream.to_owned())],
+        };
+        (PoolOutcome::blocked(plating, b.diagnostic(plating)), b)
+    }
+
+    fn paths() -> BTreeMap<Plating, String> {
+        [Plating::Plated, Plating::NonPlated, Plating::Unknown]
+            .into_iter()
+            .map(|p| (p, format!("new:{}.drl", p.as_str())))
+            .collect()
+    }
+
+    #[test]
+    fn blocked_known_pool_blocks_unknown_pool_with_leftovers() {
+        let (plated, reason) = closed(Plating::Plated, "e1");
+        let mut outcomes = vec![plated, open(Plating::Unknown, 1, 0)];
+        let mut reasons = BTreeMap::from([(Plating::Plated, reason)]);
+        propagate_blocked(&mut outcomes, &mut reasons, &paths());
+        let unknown = &outcomes[1];
+        assert!(unknown.blocked, "{unknown:#?}");
+        assert_eq!(unknown.blocked_via, [Plating::Plated]);
+        assert!(unknown.removed.is_empty() && unknown.added.is_empty());
+        assert_eq!((unknown.tier, unknown.tol_nm), (None, None));
+        assert_eq!(unknown.diagnostics.len(), 1, "{unknown:#?}");
+        let d = &unknown.diagnostics[0];
+        assert_eq!(d.code.as_str(), "diff_drill_pool_blocked");
+        assert_eq!(
+            d.message,
+            "drill pool unknown is not compared: its remaining holes or slots may pair across \
+             pools with drill pool plated, which is not compared (see e1)"
+        );
+        assert_eq!(d.affected_outputs, ["board:board/drill_pools/unknown"]);
+        assert_eq!(d.spans[0].path, "new:unknown.drl");
+        assert!(reasons.contains_key(&Plating::Unknown));
+        // 被依赖的池不变
+        assert!(outcomes[0].blocked_via.is_empty());
+    }
+
+    #[test]
+    fn propagation_reaches_fixpoint() {
+        // plated Blocked → unknown（有 removed）Blocked → non_plated（有 added）Blocked
+        let (plated, reason) = closed(Plating::Plated, "e1");
+        let mut outcomes = vec![
+            plated,
+            open(Plating::NonPlated, 0, 1),
+            open(Plating::Unknown, 1, 0),
+        ];
+        let mut reasons = BTreeMap::from([(Plating::Plated, reason)]);
+        propagate_blocked(&mut outcomes, &mut reasons, &paths());
+        assert!(outcomes.iter().all(|o| o.blocked), "{outcomes:#?}");
+        assert_eq!(outcomes[2].blocked_via, [Plating::Plated]);
+        assert_eq!(outcomes[1].blocked_via, [Plating::Unknown]);
+        // 传递：non_plated 的诊断列出同一组上游 id
+        assert!(
+            outcomes[1].diagnostics[0]
+                .message
+                .ends_with("with drill pool unknown, which is not compared (see e1)"),
+            "{}",
+            outcomes[1].diagnostics[0].message
+        );
+
+        // 没有剩余对象的池不扩大；与被阻断池不构成跨池关系的池不受影响
+        let (plated, reason) = closed(Plating::Plated, "e1");
+        let mut outcomes = vec![
+            plated,
+            open(Plating::NonPlated, 1, 1),
+            open(Plating::Unknown, 0, 0),
+        ];
+        let mut reasons = BTreeMap::from([(Plating::Plated, reason)]);
+        propagate_blocked(&mut outcomes, &mut reasons, &paths());
+        assert!(
+            !outcomes[1].blocked && !outcomes[2].blocked,
+            "{outcomes:#?}"
+        );
+        assert_eq!(reasons.len(), 1);
+
+        // unknown Blocked 时两个已知池（都有剩余）各自阻断，blocked_via 都是 [Unknown]
+        let (unknown, reason) = closed(Plating::Unknown, "e2");
+        let mut outcomes = vec![
+            open(Plating::Plated, 1, 0),
+            open(Plating::NonPlated, 0, 2),
+            unknown,
+        ];
+        let mut reasons = BTreeMap::from([(Plating::Unknown, reason)]);
+        propagate_blocked(&mut outcomes, &mut reasons, &paths());
+        for o in &outcomes[..2] {
+            assert!(o.blocked, "{o:#?}");
+            assert_eq!(o.blocked_via, [Plating::Unknown]);
+        }
+    }
 }

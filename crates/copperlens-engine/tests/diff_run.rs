@@ -774,7 +774,11 @@ fn one_sided_unknown_pool_with_align() {
     for record in records {
         assert_eq!(record["kind"], "modified", "{record}");
         assert_eq!(record["pool"], "unknown", "{record}");
-        assert_eq!(record["delta_nm"], json!({"x": 1_000_000, "y": 0}), "{record}");
+        assert_eq!(
+            record["delta_nm"],
+            json!({"x": 1_000_000, "y": 0}),
+            "{record}"
+        );
     }
 }
 
@@ -790,7 +794,10 @@ fn eco_rev_a_vs_eagle_reports_cross_pool_hole() {
     assert_eq!(resized.len(), 1, "{resized:#?}");
     let record = resized[0];
     assert_eq!(record["pool"], "unknown", "{record}");
-    assert_eq!(record["old_ref"]["layer"], "old:rev-a/board-PTH.drl", "{record}");
+    assert_eq!(
+        record["old_ref"]["layer"], "old:rev-a/board-PTH.drl",
+        "{record}"
+    );
     assert_eq!(record["old_ref"]["object"], 0, "{record}");
     assert_eq!(
         record["new_ref"]["layer"], "new:eagle-style.zip!/board.drd",
@@ -804,7 +811,10 @@ fn eco_rev_a_vs_eagle_reports_cross_pool_hole() {
     );
     assert_eq!(out["data"]["total"], 50, "{}", out["data"]);
     assert_eq!(layer_row(&out, "old:rev-a/board-PTH.drl")["total"], 5);
-    assert_eq!(layer_row(&out, "new:eagle-style.zip!/board.drd")["total"], 4);
+    assert_eq!(
+        layer_row(&out, "new:eagle-style.zip!/board.drd")["total"],
+        4
+    );
     assert_rows_conserved(&out);
 }
 

@@ -32,7 +32,11 @@
 //!   layer_unpaired，Blocked 层对为 null；交叉标注 attribution 只在 XOR 已知且对象比较未被阻断时
 //!   给出：upper = 0 → 有记录 representation_only / 无记录 none；lower > 0 → attributed /
 //!   unattributed；其余 uncertain；
-//! - 层对与钻孔池的 blocked_by 引用阻断它们任一输出（配对、对象比较、XOR、池）的诊断；
+//! - 钻孔池（规则见 [`drill`]）：一侧没有某镀铜的池时以空池参与，所有池同一路径输出 matched /
+//!   cross / removed / added / ambiguous，unchanged 为实际计数；Blocked 池的两侧对象计入
+//!   layer_rows.blocked；
+//! - 层对与钻孔池的 blocked_by 引用阻断它们任一输出（配对、对象比较、XOR、池）的诊断；因跨池依赖
+//!   被阻断的池另引用其 blocked_via 池的诊断；
 //! - 记录的 delta_nm 一律为 new_at − old_at（不减 align，Gerber 与钻孔同一口径）；
 //! - diff 阶段诊断按 (path, code) 封顶 DIAG_PER_CODE_MAX（展开诊断与 load 诊断不在此列），与 load
 //!   诊断、展开诊断一起排序编号后再回填 data 中的 id；输出的属性值与键文本经 PII 脱敏，每个带前缀的
@@ -906,7 +910,7 @@ impl<'a> Compare<'a> {
         let (old_pools, old_skipped) = pool_sides(Side::Old, self.boards[0], &items[0]);
         let (new_pools, new_skipped) = pool_sides(Side::New, self.boards[1], &items[1]);
         drop(items);
-        let outcomes = diff_pools(
+        let mut outcomes = diff_pools(
             &PoolInput {
                 pools: &old_pools,
                 skipped: &old_skipped,
@@ -921,7 +925,20 @@ impl<'a> Compare<'a> {
             self.ids,
             upstream,
         );
-        // 一侧没有该镀铜的池时以空池参与，所有池走同一路径
+        // 第一遍：推入全部池的诊断，按镀铜记下各池的阻断句柄（跨池依赖被阻断的池另引用之）
+        let mut pool_blocked: BTreeMap<Plating, Vec<IdRef>> = BTreeMap::new();
+        for outcome in &mut outcomes {
+            let mut blocked = Vec::new();
+            for d in std::mem::take(&mut outcome.diagnostics) {
+                let blocking = !d.affected_outputs.is_empty();
+                let handle = self.push(d);
+                if blocking {
+                    blocked.push(IdRef::Diag(handle));
+                }
+            }
+            pool_blocked.insert(outcome.plating, blocked);
+        }
+        // 第二遍：一侧没有该镀铜的池时以空池参与，所有池走同一路径
         let empty = PoolSide::empty();
         let mut out = Vec::new();
         for outcome in outcomes {
@@ -941,13 +958,9 @@ impl<'a> Compare<'a> {
                 unchanged: None,
                 blocked_by: Vec::new(),
             };
-            let mut blocked = Vec::new();
-            for d in outcome.diagnostics {
-                let blocking = !d.affected_outputs.is_empty();
-                let handle = self.push(d);
-                if blocking {
-                    blocked.push(IdRef::Diag(handle));
-                }
+            let mut blocked = pool_blocked.get(&plating).cloned().unwrap_or_default();
+            for q in &outcome.blocked_via {
+                blocked.extend(pool_blocked.get(q).into_iter().flatten().cloned());
             }
             if outcome.blocked {
                 for pool in [o, n] {

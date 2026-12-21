@@ -632,6 +632,8 @@ fn blocked_unknown_pool_blocks_known_pool_with_leftovers() {
     assert!(d.message.contains("drill pool unknown"), "{}", d.message);
     assert_eq!(d.affected_outputs, ["board:board/drill_pools/plated"]);
     assert_eq!(d.spans[0].path, "new:a.drl", "{:?}", d.spans);
+    assert_eq!(plated.blocked_via, [Plating::Unknown]);
+    assert!(unknown.blocked_via.is_empty());
 }
 
 /// 1g（COR-003 不扩大）：unknown 池被阻断，但 plated 池没有剩余 removed / added → plated 池照常比较。
@@ -690,6 +692,7 @@ fn blocked_known_pool_blocks_unknown_pool_end_to_end() {
         d.message
     );
     assert!(d.message.contains("drill pool plated"), "{}", d.message);
+    assert_eq!(unknown.blocked_via, [Plating::Plated]);
 }
 
 /// 1i（COR-002，来源 repro/drx/c2）：同孔心两孔只对调 tool 孔径 → 按孔径消去，两对都 Unchanged
