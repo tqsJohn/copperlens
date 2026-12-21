@@ -638,7 +638,10 @@ fn assert_all_matched(outcome: &MatchOutcome, n: usize) {
 
 #[test]
 fn arc_center_is_derived_and_matches_across_units() {
-    let (old, new) = (layer_text(Side::Old, ARC_OLD), layer_text(Side::New, ARC_NEW));
+    let (old, new) = (
+        layer_text(Side::Old, ARC_OLD),
+        layer_text(Side::New, ARC_NEW),
+    );
     assert_eq!(match_tolerance_nm(old.lsb, new.lsb), Some(1272));
     assert_all_matched(&run(&old, &new), 1);
 }
@@ -660,9 +663,11 @@ G75*G36*X0Y0D02*G02*X401Y400I400J0D01*G01*X0Y0D01*G37*M02*\n",
 }
 
 /// 近竖直走线（来源 review repro mat/stroke）：量化使两侧端点的 (x, y) 序翻转。
-const STROKE_OLD: &str = "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.254*%\n\
+const STROKE_OLD: &str =
+    "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.254*%\n\
 D10*G01*\nX1200Y0D02*\nX0Y5080000D01*\n%ADD11R,0.254X0.508*%\nD11*\nX3000000Y3000000D03*\nM02*\n";
-const STROKE_NEW: &str = "%FSLAX24Y24*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.0100*%\n\
+const STROKE_NEW: &str =
+    "%FSLAX24Y24*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.0100*%\n\
 D10*G01*\nX0Y0D02*\nX0Y2000D01*\n%ADD11R,0.0100X0.0200*%\nD11*\nX1181Y1181D03*\nM02*\n";
 
 #[test]

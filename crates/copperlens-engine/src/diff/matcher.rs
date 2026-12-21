@@ -10,8 +10,9 @@
 //!    removed / added，其余 → 歧义组 + diff_match_ambiguous；
 //! 4. 几何轮：其余对象（每个对象只参与一次）按几何键完全相同分组，同样两遍消去（钻孔孔径不进
 //!    分组键，但两遍都要求孔径相等：同孔心不同孔径的孔不按 ObjRef 序硬配）；剩余对象按
-//!    (class, size, polarity, transform, extra, 点数) 相同且每个点两坐标差都 ≤ tol 建候选二部图，
-//!    连通分量 (1, 1) → matched，只有一侧 → removed / added，其余 → 歧义组；
+//!    (class, size, polarity, transform, extra, 点数) 相同且每个点两坐标差都 ≤ 该点的容差上界
+//!    （[`points_within`]：直接坐标 tol，圆弧圆心 2·tol）建候选二部图，连通分量 (1, 1) → matched，
+//!    只有一侧 → removed / added，其余 → 歧义组；
 //! 5. 每侧各自：同一 Pad 键的对象 .N 集合不一致、同一 Component 键的对象多于 1 个 →
 //!    diff_attr_inconsistent（该组照常匹配）。
 //!
@@ -19,7 +20,9 @@
 //! 字段比较同一判定；先配属性相同的对，避免配对顺序造成虚假的属性 modified（UD-05a）。不做最优
 //! 分配，也不按距离挑选候选（locked 3）：多对多一律整组歧义。
 //!
-//! 容差（UD-08）：tol = ½·LSB_old + ½·LSB_new + 两侧 nm 舍入各 ½，向上取整到 nm。
+//! 容差（UD-08）：tol = ½·LSB_old + ½·LSB_new + 两侧 nm 舍入各 ½，向上取整到 nm。圆弧圆心
+//! （ArcStroke 的 points[2]、region 圆弧段的 center）是推导量（量化起点 + 量化 I/J），两侧差可达
+//! LSB_o + LSB_n + 2，按 tol_center = 2·tol 比较（DD-COR4，推导见 [`super::objects::PointKind`]）。
 
 use std::collections::BTreeMap;
 
@@ -31,7 +34,9 @@ use copperlens_model::graphics::GerberDoc;
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::source::Span;
 
-use super::objects::{geo_bytes, key_bytes, same_attributes, GeoKey, MatchObject, X2Key};
+use super::objects::{
+    geo_bytes, key_bytes, points_within, same_attributes, GeoKey, MatchObject, X2Key,
+};
 use super::side::Side;
 use crate::x2::net_values;
 
@@ -527,7 +532,7 @@ impl Matcher<'_> {
                         continue;
                     };
                     for &a in bucket {
-                        if within(&self.old_obj(olds[a]).geo, geo, tol) {
+                        if points_within(&self.old_obj(olds[a]).geo, geo, self.input.tol_nm) {
                             dsu.union(a, olds.len() + b);
                         }
                     }
@@ -559,16 +564,6 @@ fn compat_bytes(geo: &GeoKey) -> Vec<u8> {
     });
     bytes.extend((geo.points.len() as u64).to_le_bytes());
     bytes
-}
-
-/// 点数相同且逐点两坐标差都 ≤ tol。
-fn within(a: &GeoKey, b: &GeoKey, tol: i128) -> bool {
-    let close = |p: i64, q: i64| (i128::from(p) - i128::from(q)).abs() <= tol;
-    a.points.len() == b.points.len()
-        && a.points
-            .iter()
-            .zip(&b.points)
-            .all(|(p, q)| close(p.x.0, q.x.0) && close(p.y.0, q.y.0))
 }
 
 /// 并查集（确定：合并时较小的根作为新根）。

@@ -68,6 +68,17 @@ pub enum GeoClass {
     Slot,
 }
 
+/// 点的容差类别（容差阶段逐点比较的上界，见 [`point_bound`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PointKind {
+    /// 文件中直接给出的坐标：两侧差 ≤ match_tolerance_nm。
+    Direct,
+    /// 圆弧圆心（ArcStroke 的 points[2]、region 圆弧段的 center）：圆心 = 量化起点 + 量化 I/J，
+    /// 单侧误差 ≤ LSB + 1 nm，两侧差 ≤ LSB_o + LSB_n + 2 ≤ 2·(⌈½LSB_o + ½LSB_n⌉ + 1)，故上界为
+    /// 2·match_tolerance_nm（由 match_tolerance_nm 唯一确定，不另行回显）。
+    Center,
+}
+
 /// 几何键（nm，规范形式）。
 ///
 /// - Circle：size [d]，points [center]；
@@ -83,14 +94,69 @@ pub enum GeoClass {
 ///
 /// size_nm：Circle [d]、Stroke / ArcStroke [w]、Slot [d]、Hole / Polygon / Region / Group 为空。
 /// 除 Group 外 transform 为 None。polarity：Gerber 图元为 Some，钻孔为 None。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// points 的规范化（端点排序、最小顶点旋转、顺时针圆弧交换端点）只服务于精确键（[`geo_bytes`] /
+/// [`key_bytes`] / key_digest）。容差阶段按 point_kinds 与等价顺序比较（[`points_within`] /
+/// [`outline_within`]），因为规范化在量化之后进行，tol 内的扰动可能改变排序结果。
+///
+/// point_kinds 与 points 等长，记录每个点的容差类别（圆弧圆心为 [`PointKind::Center`]，其余为
+/// Direct）；它不进 [`geo_bytes`]，相等判定也不比较它（与 geo_bytes 相等等价）。
+#[derive(Debug, Clone)]
 pub struct GeoKey {
     pub class: GeoClass,
     pub size_nm: Vec<i64>,
     pub points: Vec<Point>,
+    pub point_kinds: Vec<PointKind>,
     pub polarity: Option<Polarity>,
     pub transform: Option<ApertureTransform>,
     pub extra: Vec<u8>,
+}
+
+/// 只比较 [`encode_geo`] 编码的字段（不含 point_kinds），与 [`geo_bytes`] 相等等价。
+impl PartialEq for GeoKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.class == other.class
+            && self.size_nm == other.size_nm
+            && self.points == other.points
+            && self.polarity == other.polarity
+            && self.transform == other.transform
+            && self.extra == other.extra
+    }
+}
+
+impl Eq for GeoKey {}
+
+/// 一个点的容差上界（i128，tol_nm 取 max(0)）：Direct 为 tol，Center 为 2·tol。
+pub fn point_bound(kind: PointKind, tol_nm: i64) -> i128 {
+    let tol = i128::from(tol_nm.max(0));
+    match kind {
+        PointKind::Direct => tol,
+        PointKind::Center => 2 * tol,
+    }
+}
+
+/// 第 i 个点的容差类别（point_kinds 缺项按 Direct，即最严的上界）。
+fn kind_at(geo: &GeoKey, i: usize) -> PointKind {
+    geo.point_kinds.get(i).copied().unwrap_or(PointKind::Direct)
+}
+
+/// 坐标差的绝对值（i128，不溢出）。
+fn gap(a: Nm, b: Nm) -> i128 {
+    (i128::from(a.0) - i128::from(b.0)).abs()
+}
+
+/// 容差匹配：点数相同，且每个点 i 两坐标差都 ≤ point_bound(old 的类别, tol)（new 已减去 align）。
+pub fn points_within(old: &GeoKey, new: &GeoKey, tol_nm: i64) -> bool {
+    old.points.len() == new.points.len()
+        && old
+            .points
+            .iter()
+            .zip(&new.points)
+            .enumerate()
+            .all(|(i, (p, q))| {
+                let bound = point_bound(kind_at(old, i), tol_nm);
+                gap(p.x, q.x) <= bound && gap(p.y, q.y) <= bound
+            })
 }
 
 /// X2 键：只给 flash。
@@ -194,9 +260,10 @@ fn x2_key(kind: ItemKind, attrs: &AttrMap) -> Option<X2Key> {
 
 /// 形状的几何键（规范化见 [`GeoKey`]）。
 fn shape_key(shape: &Shape, polarity: Option<Polarity>) -> GeoKey {
-    let key = |class, size_nm, points| GeoKey {
+    let key = |class, size_nm, points: Vec<Point>| GeoKey {
         class,
         size_nm,
+        point_kinds: vec![PointKind::Direct; points.len()],
         points,
         polarity,
         transform: None,
@@ -217,6 +284,7 @@ fn shape_key(shape: &Shape, polarity: Option<Polarity>) -> GeoKey {
                 ArcDir::Cw => (arc.end, arc.start),
             };
             GeoKey {
+                point_kinds: vec![PointKind::Direct, PointKind::Direct, PointKind::Center],
                 extra: vec![u8::from(arc.full_circle)],
                 ..key(
                     GeoClass::ArcStroke,
@@ -229,8 +297,9 @@ fn shape_key(shape: &Shape, polarity: Option<Polarity>) -> GeoKey {
             key(GeoClass::Polygon, Vec::new(), rotated_from_min(vertices))
         }
         Shape::Region { contours, validity } => {
-            let (points, extra) = region_key(contours, *validity);
+            let (points, point_kinds, extra) = region_key(contours, *validity);
             GeoKey {
+                point_kinds,
                 extra,
                 ..key(GeoClass::Region, Vec::new(), points)
             }
@@ -277,10 +346,14 @@ fn rotated_from_min(vertices: &[Point]) -> Vec<Point> {
         .unwrap_or_else(|| vertices.to_vec())
 }
 
-/// region 的 points（各轮廓起点、段终点、圆弧段圆心，按原顺序）与 extra（有效性、每条轮廓的段数、
-/// 段类型、圆弧方向与 full_circle）。
-fn region_key(contours: &[Contour], validity: RegionValidity) -> (Vec<Point>, Vec<u8>) {
+/// region 的 points（各轮廓起点、段终点、圆弧段圆心，按原顺序）、point_kinds（圆心为 Center，
+/// 其余为 Direct）与 extra（有效性、每条轮廓的段数、段类型、圆弧方向与 full_circle）。
+fn region_key(
+    contours: &[Contour],
+    validity: RegionValidity,
+) -> (Vec<Point>, Vec<PointKind>, Vec<u8>) {
     let mut points = Vec::new();
+    let mut kinds = Vec::new();
     let mut extra = vec![match validity {
         RegionValidity::Valid => 0,
         RegionValidity::Unclosed => 1,
@@ -289,21 +362,24 @@ fn region_key(contours: &[Contour], validity: RegionValidity) -> (Vec<Point>, Ve
     put_len(&mut extra, contours.len());
     for contour in contours {
         points.push(contour.start);
+        kinds.push(PointKind::Direct);
         put_len(&mut extra, contour.segments.len());
         for segment in &contour.segments {
             match segment {
                 Segment::Line { to } => {
                     points.push(*to);
+                    kinds.push(PointKind::Direct);
                     extra.push(0);
                 }
                 Segment::Arc(arc) => {
                     points.extend([arc.end, arc.center]);
+                    kinds.extend([PointKind::Direct, PointKind::Center]);
                     extra.extend([1, arc_dir_tag(arc), u8::from(arc.full_circle)]);
                 }
             }
         }
     }
-    (points, extra)
+    (points, kinds, extra)
 }
 
 fn arc_dir_tag(arc: &Arc) -> u8 {
@@ -623,6 +699,58 @@ mod tests {
             )]),
         });
         assert_eq!(group, other);
+    }
+
+    fn geo(class: GeoClass, points: &[(i64, i64)], point_kinds: Vec<PointKind>) -> GeoKey {
+        GeoKey {
+            class,
+            size_nm: Vec::new(),
+            points: points.iter().map(|&(x, y)| pt(x, y)).collect(),
+            point_kinds,
+            polarity: Some(Polarity::Dark),
+            transform: None,
+            extra: Vec::new(),
+        }
+    }
+
+    fn direct(class: GeoClass, points: &[(i64, i64)]) -> GeoKey {
+        geo(class, points, vec![PointKind::Direct; points.len()])
+    }
+
+    #[test]
+    fn center_bound_is_twice_match_tolerance() {
+        use PointKind::{Center, Direct};
+        let arc = |start: (i64, i64), center: (i64, i64)| {
+            geo(
+                GeoClass::ArcStroke,
+                &[start, (0, 1_000_000), center],
+                vec![Direct, Direct, Center],
+            )
+        };
+        let old = arc((1_000_000, 0), (0, 0));
+        assert_eq!(point_bound(Direct, 1272), 1272);
+        assert_eq!(point_bound(Center, 1272), 2544);
+        assert!(points_within(
+            &old,
+            &arc((1_000_000, 0), (2544, -2544)),
+            1272
+        ));
+        assert!(!points_within(&old, &arc((1_000_000, 0), (2545, 0)), 1272));
+        assert!(!points_within(&old, &arc((1_001_273, 0), (0, 0)), 1272));
+    }
+
+    #[test]
+    fn geo_key_equality_ignores_point_kinds() {
+        let a = direct(GeoClass::ArcStroke, &[(1, 0), (0, 1), (0, 0)]);
+        let b = GeoKey {
+            point_kinds: vec![PointKind::Direct, PointKind::Direct, PointKind::Center],
+            ..a.clone()
+        };
+        assert_eq!(a, b);
+        assert_eq!(geo_bytes(&a), geo_bytes(&b));
+        let c = direct(GeoClass::ArcStroke, &[(1, 0), (0, 1), (0, 1)]);
+        assert_ne!(a, c);
+        assert_ne!(geo_bytes(&a), geo_bytes(&c));
     }
 
     #[test]

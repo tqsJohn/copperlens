@@ -57,7 +57,7 @@ use super::matcher::{
     gerber_lsb, lsb_max, match_objects, match_tolerance_nm, AmbiguousGroup, Lsb, MatchInput, Tier,
 };
 use super::objects::{
-    attribute_changes, gerber_objects, AttrChange, GeoClass, GeoKey, MatchObject, ObjRef,
+    attribute_changes, gerber_objects, AttrChange, GeoClass, GeoKey, MatchObject, ObjRef, PointKind,
 };
 use super::side::{IdMap, Side};
 use crate::x2::drill_attrs;
@@ -307,6 +307,7 @@ fn drill_geo(class: GeoClass, size_nm: Vec<i64>, points: Vec<Point>) -> GeoKey {
     GeoKey {
         class,
         size_nm,
+        point_kinds: vec![PointKind::Direct; points.len()],
         points,
         polarity: None,
         transform: None,
