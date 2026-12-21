@@ -198,16 +198,19 @@ pub fn collect_layer_x2(table: &AttrTable, stream: &GraphicsStream, items: &[Ite
     x2
 }
 
-/// 逐字段 PII 脱敏（键名不脱敏）；被替换时 redactor 记录 span。
+/// 键名与逐字段值经同一 Redactor 做 PII 脱敏（先名后值）；被替换时 redactor 记录 span。
+/// 脱敏后键名冲突（多个键都变成 `<redacted>`）时按 BTreeMap 后写覆盖，与 `<redacted>` 值的
+/// 合并语义一致。
 pub(crate) fn redacted(attrs: &AttrMap, redactor: &mut Redactor, span: &Span) -> AttrMap {
     attrs
         .iter()
         .map(|(name, fields)| {
+            let name = redactor.text(name, Some(span));
             let fields = fields
                 .iter()
                 .map(|field| redactor.text(field, Some(span)))
                 .collect();
-            (name.clone(), fields)
+            (name, fields)
         })
         .collect()
 }

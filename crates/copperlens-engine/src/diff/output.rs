@@ -486,7 +486,10 @@ fn attrs_json(
     changes
         .iter()
         .map(|c| AttrJson {
-            name: c.name.clone(),
+            name: match old.or(new) {
+                Some(r) => redact_text(redactors, r, &c.name),
+                None => c.name.clone(),
+            },
             old: redact_fields(redactors, old, &c.old),
             new: redact_fields(redactors, new, &c.new),
             uncertain: c.uncertain,
