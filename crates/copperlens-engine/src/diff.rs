@@ -921,15 +921,16 @@ impl<'a> Compare<'a> {
             self.ids,
             upstream,
         );
+        // 一侧没有该镀铜的池时以空池参与，所有池走同一路径
+        let empty = PoolSide::empty();
         let mut out = Vec::new();
         for outcome in outcomes {
             let plating = outcome.plating;
             let scope = Scope::Pool(pair_count, plating);
-            let (o, n) = (old_pools.get(&plating), new_pools.get(&plating));
-            let layers = |side: Side, pool: Option<&PoolSide>| -> Vec<String> {
-                pool.map_or_else(Vec::new, |p| {
-                    p.layers.iter().map(|&i| self.label(side, i)).collect()
-                })
+            let o = old_pools.get(&plating).unwrap_or(&empty);
+            let n = new_pools.get(&plating).unwrap_or(&empty);
+            let layers = |side: Side, pool: &PoolSide| -> Vec<String> {
+                pool.layers.iter().map(|&i| self.label(side, i)).collect()
             };
             let mut json = DrillPoolJson {
                 plating,
@@ -949,7 +950,7 @@ impl<'a> Compare<'a> {
                 }
             }
             if outcome.blocked {
-                for pool in [o, n].into_iter().flatten() {
+                for pool in [o, n] {
                     for obj in &pool.objects {
                         self.row(&obj.r.layer).blocked += 1;
                     }
@@ -957,22 +958,6 @@ impl<'a> Compare<'a> {
                 out.push(PoolOut { json, blocked });
                 continue;
             }
-            let (Some(o), Some(n)) = (o, n) else {
-                // 只有一侧有该池：全部为 removed / added（池内匹配输出的就是这些）
-                for &(i, tier) in &outcome.removed {
-                    if let Some(pool) = o {
-                        self.pool_record(scope, RecordKind::Removed, tier, (pool, i), None);
-                    }
-                }
-                for &(j, tier) in &outcome.added {
-                    if let Some(pool) = n {
-                        self.pool_record(scope, RecordKind::Added, tier, (pool, j), None);
-                    }
-                }
-                json.unchanged = Some(0);
-                out.push(PoolOut { json, blocked });
-                continue;
-            };
             let mut unchanged = 0u64;
             for &(oi, ni, tier) in &outcome.matched {
                 unchanged += self.hole_pair(scope, tier, (o, oi), (n, ni));

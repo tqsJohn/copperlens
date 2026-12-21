@@ -72,8 +72,8 @@ pub struct PoolSide {
 }
 
 impl PoolSide {
-    /// 空池：没有对象，LSB 为 Exact（不放宽对侧的容差）。
-    fn empty() -> PoolSide {
+    /// 空池：没有对象，LSB 为 Exact（不放宽对侧的容差）。一侧没有该镀铜的池时以空池参与比较。
+    pub fn empty() -> PoolSide {
         PoolSide {
             layers: Vec::new(),
             objects: Vec::new(),
