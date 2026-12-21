@@ -565,3 +565,198 @@ fn decimal_precision_mixed() {
     assert!(drill_doc(&zero).coord_decimals.is_empty());
     assert_eq!(excellon_lsb(drill_doc(&zero)), Some(Lsb::Exact));
 }
+
+// ---- 跨池阻断传播（COR-003）与同孔心多孔径（COR-002），TASK-001 ----
+
+/// 来源 run-3af3ca6db70a/work/repro/drx/c4/old：T1 无镀铜属性、孔 (1, 1)；T2 未定义、孔 (5, 1)。
+fn blocked_unknown_old() -> Rev {
+    rev(
+        Side::Old,
+        &[("a.drl", &drl("T1C0.400\n", "T1\nX1.0Y1.0\nT2\nX5.0Y1.0\n"))],
+    )
+}
+
+/// 来源 run-3af3ca6db70a/work/repro/drx/c1/new：PTH T1，两孔 (1, 1)、(5, 1)。
+fn plated_two_holes_new() -> Rev {
+    rev(
+        Side::New,
+        &[(
+            "a.drl",
+            &drl(&format!("{PTH}T1C0.400\n"), "T1\nX1.0Y1.0\nX5.0Y1.0\n"),
+        )],
+    )
+}
+
+/// 一侧一个 a.drl：两个 PTH tool（孔径 d1、d2，mm 文本），两孔都在 (1, 1)。
+fn coincident(side: Side, d1: &str, d2: &str) -> Rev {
+    rev(
+        side,
+        &[(
+            "a.drl",
+            &drl(
+                &format!("{PTH}T1C{d1}\n{PTH}T2C{d2}\n"),
+                "T1\nX1.0Y1.0\nT2\nX1.0Y1.0\n",
+            ),
+        )],
+    )
+}
+
+/// 一侧一个 a.drl：一个 PTH tool（孔径 d，mm 文本），孔在 (1, 1)。
+fn single_hole(side: Side, d: &str) -> Rev {
+    rev(
+        side,
+        &[("a.drl", &drl(&format!("{PTH}T1C{d}\n"), "T1\nX1.0Y1.0\n"))],
+    )
+}
+
+/// 1e（COR-003，来源 repro/drx/c4/old 对 c1/new）：unknown 池被阻断，plated 池剩余两孔可能与之跨池
+/// 配对 → plated 池整池阻断，诊断点名被依赖的 unknown 池。
+#[test]
+fn blocked_unknown_pool_blocks_known_pool_with_leftovers() {
+    let old = blocked_unknown_old();
+    let new = plated_two_holes_new();
+    let outcomes = compare(&old, &new);
+    let unknown = pool(&outcomes, Plating::Unknown);
+    let plated = pool(&outcomes, Plating::Plated);
+    assert!(unknown.blocked, "{unknown:#?}");
+    assert!(plated.blocked, "{plated:#?}");
+    assert_eq!(counts(plated), (0, 0, 0, 0), "{plated:#?}");
+    assert_eq!(plated.diagnostics.len(), 1, "{plated:#?}");
+    let d = &plated.diagnostics[0];
+    assert_eq!(d.code.as_str(), "diff_drill_pool_blocked");
+    assert!(
+        d.message.contains("drill pool plated is not compared"),
+        "{}",
+        d.message
+    );
+    assert!(d.message.contains("drill pool unknown"), "{}", d.message);
+    assert_eq!(d.affected_outputs, ["board:board/drill_pools/plated"]);
+    assert_eq!(d.spans[0].path, "new:a.drl", "{:?}", d.spans);
+}
+
+/// 1g（COR-003 不扩大）：unknown 池被阻断，但 plated 池没有剩余 removed / added → plated 池照常比较。
+#[test]
+fn blocked_unknown_pool_without_leftovers_stays_local() {
+    let old = rev(
+        Side::Old,
+        &[(
+            "a.drl",
+            &drl(&format!("{PTH}T1C0.400\n"), "T1\nX1.0Y1.0\nT2\nX5.0Y1.0\n"),
+        )],
+    );
+    let new = single_hole(Side::New, "0.400");
+    let outcomes = compare(&old, &new);
+    let unknown = pool(&outcomes, Plating::Unknown);
+    let plated = pool(&outcomes, Plating::Plated);
+    assert!(unknown.blocked, "{unknown:#?}");
+    assert!(!plated.blocked, "{plated:#?}");
+    assert_eq!(counts(plated), (1, 0, 0, 0), "{plated:#?}");
+    assert!(plated.diagnostics.is_empty(), "{plated:#?}");
+}
+
+/// COR-003 反方向的端到端用例：已知池（plated，文件级 TF.FileFunction 使未定义的 T2 也为 plated，
+/// 其孔径 Blocked）被阻断、unknown 池未被阻断且有剩余 added → unknown 池整池阻断。
+#[test]
+fn blocked_known_pool_blocks_unknown_pool_end_to_end() {
+    let plated_blocked = "M48\n; #@! TF.FileFunction,Plated,1,2,PTH\nMETRIC\nT1C0.400\n%\nG90\n\
+                          G05\nT1\nX1.0Y1.0\nT2\nX5.0Y1.0\nM30\n";
+    let old = rev(
+        Side::Old,
+        &[
+            ("a.drl", plated_blocked),
+            ("b.drl", &drl("T1C0.400\n", "T1\nX9.0Y9.0\n")),
+        ],
+    );
+    let new = rev(
+        Side::New,
+        &[("b.drl", &drl("T1C0.400\n", "T1\nX9.0Y9.0\nX7.0Y7.0\n"))],
+    );
+    assert_eq!(
+        old.pools.keys().copied().collect::<Vec<_>>(),
+        [Plating::Plated, Plating::Unknown]
+    );
+    let outcomes = compare(&old, &new);
+    let plated = pool(&outcomes, Plating::Plated);
+    let unknown = pool(&outcomes, Plating::Unknown);
+    assert!(plated.blocked, "{plated:#?}");
+    assert!(unknown.blocked, "{unknown:#?}");
+    assert_eq!(counts(unknown), (0, 0, 0, 0), "{unknown:#?}");
+    assert_eq!(unknown.diagnostics.len(), 1, "{unknown:#?}");
+    let d = &unknown.diagnostics[0];
+    assert_eq!(d.code.as_str(), "diff_drill_pool_blocked");
+    assert!(
+        d.message.contains("drill pool unknown is not compared"),
+        "{}",
+        d.message
+    );
+    assert!(d.message.contains("drill pool plated"), "{}", d.message);
+}
+
+/// 1i（COR-002，来源 repro/drx/c2）：同孔心两孔只对调 tool 孔径 → 按孔径消去，两对都 Unchanged
+/// （GAP_BASE 上为两条 Resized 0.3 ↔ 0.5）。
+#[test]
+fn coincident_holes_tool_swap_is_unchanged() {
+    let old = coincident(Side::Old, "0.300", "0.500");
+    let new = coincident(Side::New, "0.500", "0.300");
+    let outcomes = compare(&old, &new);
+    let plated = pool(&outcomes, Plating::Plated);
+    assert_eq!(counts(plated), (2, 0, 0, 0), "{plated:#?}");
+    assert_eq!(
+        classes(&old, &new, plated),
+        [DrillClassified::Unchanged, DrillClassified::Unchanged]
+    );
+}
+
+/// 1k（COR-002）：新侧删去 0.3 的孔 → 0.3 的孔 removed、0.5 的孔 Unchanged（GAP_BASE 上为
+/// resized 0.3 → 0.5 + removed 0.5）。removed 记录的键只有 (plating, center)，故按 ObjRef.object 判定。
+#[test]
+fn coincident_hole_removed_keeps_identical_diameter() {
+    let old = coincident(Side::Old, "0.300", "0.500");
+    let new = single_hole(Side::New, "0.500");
+    let outcomes = compare(&old, &new);
+    let plated = pool(&outcomes, Plating::Plated);
+    assert_eq!(counts(plated), (1, 1, 0, 0), "{plated:#?}");
+    let removed = plated.removed[0].0;
+    assert_eq!(old.pools[&Plating::Plated].objects[removed].r.object, 0);
+    assert_eq!(
+        old.pools[&Plating::Plated].diameter_of[removed],
+        Some(Nm(300_000))
+    );
+    assert_eq!(classes(&old, &new, plated), [DrillClassified::Unchanged]);
+}
+
+/// 1l（COR-002）：同孔心两侧各一个孔、孔径不同 → 仍经容差候选图配对为 Resized。
+#[test]
+fn coincident_single_hole_resized() {
+    let old = single_hole(Side::Old, "0.300");
+    let new = single_hole(Side::New, "0.500");
+    let outcomes = compare(&old, &new);
+    let plated = pool(&outcomes, Plating::Plated);
+    assert_eq!(counts(plated), (1, 0, 0, 0), "{plated:#?}");
+    assert_eq!(
+        classes(&old, &new, plated),
+        [DrillClassified::Resized {
+            old_nm: Nm(300_000),
+            new_nm: Nm(500_000),
+        }]
+    );
+}
+
+/// 1m（COR-002）：同孔心两侧各两个孔、孔径两两不同 → 一个 2 × 2 歧义组与一条 diff_match_ambiguous，
+/// 不按顺序硬配。
+#[test]
+fn coincident_holes_many_to_many_is_ambiguous() {
+    let old = coincident(Side::Old, "0.300", "0.500");
+    let new = coincident(Side::New, "0.400", "0.600");
+    let outcomes = compare(&old, &new);
+    let plated = pool(&outcomes, Plating::Plated);
+    assert_eq!(counts(plated), (0, 0, 0, 1), "{plated:#?}");
+    let group = &plated.ambiguous[0];
+    assert_eq!((group.old.len(), group.new.len()), (2, 2), "{group:#?}");
+    let ambiguous: Vec<_> = plated
+        .diagnostics
+        .iter()
+        .filter(|d| d.code.as_str() == "diff_match_ambiguous")
+        .collect();
+    assert_eq!(ambiguous.len(), 1, "{plated:#?}");
+}

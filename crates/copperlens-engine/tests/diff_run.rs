@@ -563,3 +563,299 @@ X0Y5000000D01*\nX0Y4000000D01*\nG37*\n%TD*%\n"
     assert_eq!(pair["xor"]["method"], "identical_items", "{pair}");
     assert_eq!(pair["xor"]["uncertain"], false, "{pair}");
 }
+
+// ---- 钻孔池单侧 unknown 池 / 跨池阻断 / 同孔心多孔径（TASK-001：COR-001 / COR-003 / COR-002）----
+
+/// 镀铜孔的 XNC tool 属性行。
+const PTH_ATTR: &str = "; #@! TA.AperFunction,Plated,PTH,ComponentDrill\n";
+
+/// M48 + METRIC 头（tools 为 tool 定义及其前面的 XNC 属性行）、G90 / G05、体、M30。
+fn drl_text(tools: &str, body: &str) -> String {
+    format!("M48\nMETRIC\n{tools}%\nG90\nG05\n{body}M30\n")
+}
+
+/// 来源 run-3af3ca6db70a/work/repro/drx/c1/old：T1 无镀铜属性，两孔。
+fn c1_old() -> String {
+    drl_text("T1C0.400\n", "T1\nX1.0Y1.0\nX5.0Y1.0\n")
+}
+
+/// 来源 run-3af3ca6db70a/work/repro/drx/c1/new：同 c1/old，T1 带 PTH 属性。
+fn c1_new() -> String {
+    drl_text(&format!("{PTH_ATTR}T1C0.400\n"), "T1\nX1.0Y1.0\nX5.0Y1.0\n")
+}
+
+/// 来源 run-3af3ca6db70a/work/repro/drx/c4/old：T1 无镀铜属性、孔 (1, 1)；T2 未定义、孔 (5, 1)。
+fn c4_old() -> String {
+    drl_text("T1C0.400\n", "T1\nX1.0Y1.0\nT2\nX5.0Y1.0\n")
+}
+
+/// 来源 run-3af3ca6db70a/work/repro/drx/c2/old：PTH T1 0.3、PTH T2 0.5，两孔都在 (1, 1)。
+fn c2_old() -> String {
+    drl_text(
+        &format!("{PTH_ATTR}T1C0.300\n{PTH_ATTR}T2C0.500\n"),
+        "T1\nX1.0Y1.0\nT2\nX1.0Y1.0\n",
+    )
+}
+
+/// 来源 run-3af3ca6db70a/work/repro/drx/c2/new：只把两个 tool 的孔径对调。
+fn c2_new() -> String {
+    drl_text(
+        &format!("{PTH_ATTR}T1C0.500\n{PTH_ATTR}T2C0.300\n"),
+        "T1\nX1.0Y1.0\nT2\nX1.0Y1.0\n",
+    )
+}
+
+/// 临时目录下 old/a.drl 与 new/a.drl 的 diff 请求（层 path 为 old:old/a.drl 与 new:new/a.drl）。
+fn drill_request(old: &str, new: &str) -> (tempfile::TempDir, DiffRequest) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut roots = Vec::new();
+    for (name, text) in [("old", old), ("new", new)] {
+        let root = dir.path().join(name);
+        fs::create_dir(&root).expect("create side dir");
+        fs::write(root.join("a.drl"), text).expect("write a.drl");
+        roots.push(root);
+    }
+    let req = request(&roots[..1], &roots[1..]);
+    (dir, req)
+}
+
+/// 1a 的输入：旧侧 unknown 池、新侧 plated 池。
+fn one_sided_unknown() -> (tempfile::TempDir, DiffRequest) {
+    drill_request(&c1_old(), &c1_new())
+}
+
+/// 1b 的输入：交换 1a 的两侧。
+fn one_sided_unknown_reversed() -> (tempfile::TempDir, DiffRequest) {
+    drill_request(&c1_new(), &c1_old())
+}
+
+/// 1c 的输入：新侧孔整体右移 1 mm，align = (1 mm, 0)。
+fn one_sided_unknown_aligned() -> (tempfile::TempDir, DiffRequest) {
+    let shifted = drl_text(&format!("{PTH_ATTR}T1C0.400\n"), "T1\nX2.0Y1.0\nX6.0Y1.0\n");
+    let (dir, mut req) = drill_request(&c1_old(), &shifted);
+    req.align = Some((Nm(1_000_000), Nm(0)));
+    (dir, req)
+}
+
+/// 1d 的输入（来源 review COR-001 failure_scenario）：rev-a 对 eagle-style.zip。
+fn eco_rev_a_vs_eagle() -> DiffRequest {
+    request(
+        &[fixture("handwritten/diff-eco/rev-a")],
+        &[fixture("generated/packages/eagle-style.zip")],
+    )
+}
+
+/// 1f 的输入：旧侧 unknown 池因未定义的 T2 被阻断，新侧 plated 池有两孔。
+fn blocked_unknown_vs_plated() -> (tempfile::TempDir, DiffRequest) {
+    drill_request(&c4_old(), &c1_new())
+}
+
+/// 1j 的输入：同孔心两孔、只对调 tool 孔径。
+fn coincident_tool_swap() -> (tempfile::TempDir, DiffRequest) {
+    drill_request(&c2_old(), &c2_new())
+}
+
+fn drill_pool<'a>(out: &'a Value, plating: &str) -> &'a Value {
+    out["data"]["drill_pools"]
+        .as_array()
+        .expect("drill_pools")
+        .iter()
+        .find(|p| p["plating"] == plating)
+        .unwrap_or_else(|| panic!("no {plating} pool in {}", out["data"]))
+}
+
+fn layer_row<'a>(out: &'a Value, path: &str) -> &'a Value {
+    out["data"]["layer_rows"]
+        .as_array()
+        .expect("layer_rows")
+        .iter()
+        .find(|r| r["path"] == path)
+        .unwrap_or_else(|| panic!("no layer_rows entry {path} in {}", out["data"]))
+}
+
+/// (total, unchanged, blocked)。
+fn row_counts(row: &Value) -> (u64, u64, u64) {
+    let n = |k: &str| row[k].as_u64().unwrap_or_else(|| panic!("{k} in {row}"));
+    (n("total"), n("unchanged"), n("blocked"))
+}
+
+/// 每个 layer_rows 项 total == unchanged + blocked + 记录中引用该层的 Ref 数（与
+/// layer_rows_account_for_every_row 同一口径），且每个被引用的层都在 layer_rows 中。
+fn assert_rows_conserved(out: &Value) {
+    let mut refs: BTreeMap<String, u64> = BTreeMap::new();
+    for record in records(out) {
+        for layer in ref_layers(record) {
+            *refs.entry(layer).or_default() += 1;
+        }
+    }
+    let rows = out["data"]["layer_rows"].as_array().expect("layer_rows");
+    assert!(!rows.is_empty(), "{}", out["data"]);
+    for layer in refs.keys() {
+        assert!(
+            rows.iter().any(|r| r["path"] == layer.as_str()),
+            "{layer} not in layer_rows"
+        );
+    }
+    for row in rows {
+        let (total, unchanged, blocked) = row_counts(row);
+        let path = row["path"].as_str().expect("path");
+        let referenced = refs.get(path).copied().unwrap_or(0);
+        assert_eq!(
+            total,
+            unchanged + blocked + referenced,
+            "{row} referenced {referenced}"
+        );
+    }
+}
+
+/// data 中引用的每个诊断 id 都在信封 diagnostics 中。
+fn assert_no_dangling_ids(out: &Value) {
+    let dangling: Vec<String> = referenced_ids(out)
+        .difference(&diag_ids(out))
+        .cloned()
+        .collect();
+    assert!(dangling.is_empty(), "dangling ids {dangling:?}");
+}
+
+/// 1a 与 1b 共同的断言：两条 unknown 池的 modified，镀铜 / 功能变化如给定，孔径不变；
+/// 两池 unchanged 0、未阻断；两层都是 2 行、全部由记录引用。
+fn assert_one_sided_records(out: &Value, plating: Value, function: Value) {
+    let records = records(out);
+    assert_eq!(records.len(), 2, "{records:#?}");
+    for record in records {
+        assert_eq!(record["kind"], "modified", "{record}");
+        assert_eq!(record["pool"], "unknown", "{record}");
+        assert_eq!(record["changes"]["plating"], plating, "{record}");
+        assert_eq!(record["changes"]["function"], function, "{record}");
+        assert_eq!(record["changes"]["diameter_nm"], Value::Null, "{record}");
+    }
+    for plating in ["plated", "unknown"] {
+        let pool = drill_pool(out, plating);
+        assert_eq!(pool["unchanged"], 0, "{pool}");
+        assert_eq!(pool["blocked_by"], json!([]), "{pool}");
+    }
+    for path in ["old:old/a.drl", "new:new/a.drl"] {
+        assert_eq!(row_counts(layer_row(out, path)), (2, 0, 0), "{path}");
+    }
+}
+
+/// 1a（COR-001）：旧侧只有 unknown 池、新侧只有 plated 池时，跨池配对的两孔是两条 modified
+/// （镀铜 unknown → plated 且 uncertain），GAP_BASE 上 records 为 []。
+#[test]
+fn one_sided_unknown_pool_reports_cross_pairs() {
+    let (_dir, req) = one_sided_unknown();
+    let out = diff(&req);
+    assert_one_sided_records(
+        &out,
+        json!({"old": "unknown", "new": "plated", "uncertain": true}),
+        json!({"old": null, "new": "component_drill"}),
+    );
+}
+
+/// 1b（COR-001）：反向（旧侧 plated、新侧 unknown）。
+#[test]
+fn one_sided_unknown_pool_reverse_direction() {
+    let (_dir, req) = one_sided_unknown_reversed();
+    let out = diff(&req);
+    assert_one_sided_records(
+        &out,
+        json!({"old": "plated", "new": "unknown", "uncertain": true}),
+        json!({"old": "component_drill", "new": null}),
+    );
+}
+
+/// 1c（COR-001）：带 align 时跨池配对照常，delta_nm 为 new_at − old_at（不减 align）。
+#[test]
+fn one_sided_unknown_pool_with_align() {
+    let (_dir, req) = one_sided_unknown_aligned();
+    let out = diff(&req);
+    let records = records(&out);
+    assert_eq!(records.len(), 2, "{records:#?}");
+    for record in records {
+        assert_eq!(record["kind"], "modified", "{record}");
+        assert_eq!(record["pool"], "unknown", "{record}");
+        assert_eq!(record["delta_nm"], json!({"x": 1_000_000, "y": 0}), "{record}");
+    }
+}
+
+/// 1d（COR-001，来源 review failure_scenario）：rev-a 的 PTH 孔 (10 mm, 10 mm) 与 eagle 的 unknown
+/// 池孔跨池配对为 resized 0.4 → 1.0 mm（按 ISS-20261221-005 的已登记限制不带镀铜变化）。
+#[test]
+fn eco_rev_a_vs_eagle_reports_cross_pool_hole() {
+    let out = diff(&eco_rev_a_vs_eagle());
+    let resized: Vec<&Value> = records(&out)
+        .iter()
+        .filter(|r| r["kind"] == "resized")
+        .collect();
+    assert_eq!(resized.len(), 1, "{resized:#?}");
+    let record = resized[0];
+    assert_eq!(record["pool"], "unknown", "{record}");
+    assert_eq!(record["old_ref"]["layer"], "old:rev-a/board-PTH.drl", "{record}");
+    assert_eq!(record["old_ref"]["object"], 0, "{record}");
+    assert_eq!(
+        record["new_ref"]["layer"], "new:eagle-style.zip!/board.drd",
+        "{record}"
+    );
+    assert_eq!(record["new_ref"]["object"], 0, "{record}");
+    assert_eq!(
+        record["changes"]["diameter_nm"],
+        json!({"old": 400_000, "new": 1_000_000}),
+        "{record}"
+    );
+    assert_eq!(out["data"]["total"], 50, "{}", out["data"]);
+    assert_eq!(layer_row(&out, "old:rev-a/board-PTH.drl")["total"], 5);
+    assert_eq!(layer_row(&out, "new:eagle-style.zip!/board.drd")["total"], 4);
+    assert_rows_conserved(&out);
+}
+
+/// 1f（COR-003）：unknown 池被阻断时，可能与之跨池配对的 plated 池整池阻断并引用 unknown 池的
+/// 诊断（GAP_BASE 上 plated 池 blocked_by [] 且有 2 条 added）。
+#[test]
+fn blocked_unknown_pool_propagates_to_known_pool() {
+    let (_dir, req) = blocked_unknown_vs_plated();
+    let out = diff(&req);
+    assert_eq!(records(&out).len(), 0, "{:#?}", records(&out));
+    let unknown = drill_pool(&out, "unknown");
+    let plated = drill_pool(&out, "plated");
+    assert_eq!(plated["unchanged"], Value::Null, "{plated}");
+    let upstream = unknown["blocked_by"][0].clone();
+    assert!(upstream.is_string(), "{unknown}");
+    assert!(
+        plated["blocked_by"]
+            .as_array()
+            .expect("blocked_by")
+            .contains(&upstream),
+        "{plated} vs {unknown}"
+    );
+    assert_eq!(row_counts(layer_row(&out, "new:new/a.drl")), (2, 0, 2));
+    assert_eq!(row_counts(layer_row(&out, "old:old/a.drl")), (2, 0, 2));
+    assert_no_dangling_ids(&out);
+}
+
+/// 1j（COR-002）：同孔心两孔只对调 tool 孔径 → 无记录，plated 池 unchanged 2。
+#[test]
+fn coincident_holes_tool_swap_has_no_records() {
+    let (_dir, req) = coincident_tool_swap();
+    let out = diff(&req);
+    assert_eq!(records(&out).len(), 0, "{:#?}", records(&out));
+    assert_eq!(drill_pool(&out, "plated")["unchanged"], 2);
+}
+
+/// 1n：1a / 1b / 1c / 1d / 1f / 1j 的输出逐层守恒，且引用的诊断 id 都存在。
+#[test]
+fn drill_pool_layer_rows_are_conserved() {
+    let cases = [
+        one_sided_unknown(),
+        one_sided_unknown_reversed(),
+        one_sided_unknown_aligned(),
+        blocked_unknown_vs_plated(),
+        coincident_tool_swap(),
+    ];
+    let eco = eco_rev_a_vs_eagle();
+    let requests = cases.iter().map(|(_, req)| req).chain([&eco]);
+    for req in requests {
+        let out = diff(req);
+        assert_rows_conserved(&out);
+        assert_no_dangling_ids(&out);
+    }
+}

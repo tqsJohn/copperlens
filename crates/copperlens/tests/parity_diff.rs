@@ -636,6 +636,7 @@ fn check_invariant(name: &str, args: &DiffArgs) -> (usize, usize) {
 fn query_rows_equal_diff_refs_unchanged_and_blocked() {
     let kicad_zip = fixture("generated/packages/kicad-style.zip");
     let kicad_dir = fixture("generated/packages/kicad-style");
+    let eagle = fixture("generated/packages/eagle-style.zip");
     let cases = [
         ("eco-ab", DiffArgs::new(eco("rev-a"), eco("rev-b"))),
         ("eco-shift", DiffArgs::new(eco("rev-a"), eco("shift"))),
@@ -652,10 +653,18 @@ fn query_rows_equal_diff_refs_unchanged_and_blocked() {
             DiffArgs::new(kicad_zip.clone(), kicad_zip.clone()),
         ),
         ("kicad-zip-vs-dir", DiffArgs::new(kicad_zip, kicad_dir)),
+        // 一侧镀铜已知（rev-a 的 PTH / NPTH）、另一侧镀铜未知（eagle 的 board.drd），双向
+        // （review-locked-6、DD-COR1/3）
+        ("eco-a-eagle", DiffArgs::new(eco("rev-a"), eagle.clone())),
+        ("eagle-eco-a", DiffArgs::new(eagle, eco("rev-a"))),
     ];
     for (name, args) in &cases {
         let (layers, track_like) = check_invariant(name, args);
         assert!(layers > 0, "{name}: no layer_rows");
+        // rev-a ↔ eagle 只断言守恒与 Ref 身份，不断言 track_like 计数（后续尺寸容差可能改变几何匹配）
+        if matches!(*name, "eco-a-eagle" | "eagle-eco-a") {
+            continue;
+        }
         // ECO 包对 rev-a ↔ rev-b：底层铜的走线与 region 只改 net 名（UD-05a）
         let expected = if matches!(*name, "eco-ab" | "eco-ba") {
             2
