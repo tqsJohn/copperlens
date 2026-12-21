@@ -4,7 +4,8 @@
 //! 语料按 fixtures/external/copperlens-corpus/pin.tsv（唯一 pin 来源）由 scripts/fixtures/fetch-corpus.sh
 //! 浅取到 fixtures/external/.cache/_copperlens-corpus/<commit>/（gitignored，板文件永不入库）。
 //!
-//! - L0：缓存 .git/HEAD 等于 pin；manifest.toml 的 [facts] 与本文件的 FACTS 映射表双向一致且 unit 相同
+//! - L0：缓存 .git/HEAD 等于 pin 且工作树干净（git status --porcelain --untracked-files=all 无输出，
+//!   含未跟踪文件）；manifest.toml 的 [facts] 与本文件的 FACTS 映射表双向一致且 unit 相同
 //!   （未映射即硬失败）；truth.toml 按 schema 2 严格解析（serde deny_unknown_fields）；board.zip 的
 //!   SHA-256 等于 meta.toml 的 board_zip_sha256；known-defects.tsv 合法且不陈旧。L0 失败不可豁免。
 //! - L1：每块板 inspect / measure / audit / render 各运行 3 次（RAYON_NUM_THREADS 1 / 4 / 16），要求退出码
@@ -1138,6 +1139,43 @@ fn known_defects_stale_rows_and_outcome_classification() {
     assert_eq!(classify(false, true), Outcome::XPass);
 }
 
+#[test]
+fn worktree_changes_lists_untracked_and_changed_paths() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let dir = tmp.path();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}: {status}");
+    };
+    // 不提交，免去 user.name / user.email
+    git(&["-c", "init.defaultBranch=main", "init", "-q"]);
+    assert_eq!(worktree_changes(dir), Ok(Vec::new()));
+
+    fs::create_dir(dir.join("boards")).expect("create boards");
+    fs::write(dir.join("boards/truth.toml"), "schema_version = 2\n").expect("write truth");
+    // 默认 --untracked-files=normal 只会报 `?? boards/`
+    assert_eq!(
+        worktree_changes(dir),
+        Ok(vec!["?? boards/truth.toml".to_owned()])
+    );
+
+    git(&["add", "boards/truth.toml"]);
+    fs::write(dir.join("boards/truth.toml"), "schema_version = 3\n").expect("rewrite truth");
+    assert_eq!(
+        worktree_changes(dir),
+        Ok(vec!["AM boards/truth.toml".to_owned()])
+    );
+
+    let missing = dir.join("missing");
+    let err = worktree_changes(&missing).expect_err("missing dir");
+    assert!(err.contains("git status"), "{err}");
+}
+
 /// 7 个事实名与 unit 的词表（单元测试用）
 fn test_vocab() -> BTreeMap<String, ManifestFact> {
     FACTS
@@ -1733,7 +1771,7 @@ impl Judge<'_> {
     }
 }
 
-/// L0：pin、缓存 .git/HEAD、manifest 与 FACTS 双向映射、truth、board.zip sha256、known-defects。
+/// L0：pin、缓存 .git/HEAD 与工作树干净、manifest 与 FACTS 双向映射、truth、board.zip sha256、known-defects。
 /// 所有消息以 `L0 ` 开头、只含相对路径
 fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
     let registry = root.join(REGISTRY_DIR);
@@ -1754,6 +1792,15 @@ fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
         return Err(vec![format!(
             "L0 cache: .git/HEAD {} != pin {commit}; {FETCH_HINT}",
             head.trim()
+        )]);
+    }
+    let changes =
+        worktree_changes(&cache).map_err(|e| vec![format!("L0 cache: {e}; {FETCH_HINT}")])?;
+    if let Some(first) = changes.first() {
+        return Err(vec![format!(
+            "L0 cache: worktree not clean ({} path(s), first: {}); {FETCH_HINT}",
+            changes.len(),
+            first.trim()
         )]);
     }
     let manifest = parse_manifest(&read(&cache.join("manifest.toml"), "manifest.toml")?)
@@ -1815,6 +1862,25 @@ fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
     } else {
         Err(problems)
     }
+}
+
+/// 工作树相对 HEAD 的改动与未跟踪文件：`git status --porcelain --untracked-files=all` 的输出行（与
+/// fetch-corpus.sh 的 is_clean 同判据）。dir 必须自带 .git，否则 git 会向上找到外层仓库；git 的
+/// stderr 不进消息（可能含绝对路径）
+fn worktree_changes(dir: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .map_err(|e| format!("git status: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("git status exited with {}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 fn prefixed(prefix: &str, problems: Vec<String>) -> Vec<String> {
