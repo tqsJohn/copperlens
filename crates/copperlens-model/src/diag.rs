@@ -3,7 +3,7 @@
 //! 诊断码按域拆分：每个域一个文件 `diag/<域>.rs`，用 [`diag_codes!`](crate::diag_codes) 定义该域
 //! 的 typed 枚举，变体只由该域的所有者任务追加；本文件只在新增域时修改。除 common 外，
 //! 各域的 code 字符串以 `<域>_` 开头（ingest_、gbrjob_、gerber_、excellon_、layer_、geom_、
-//! measure_、render_、audit_），全局唯一。
+//! measure_、render_、audit_、diff_），全局唯一。
 //!
 //! 诊断的 JSON 形状（字段顺序固定）：
 //!
@@ -28,6 +28,7 @@ use crate::source::{Provenance, Source, Span};
 
 mod audit;
 mod common;
+mod diff;
 mod excellon;
 mod gbrjob;
 mod geom;
@@ -39,6 +40,7 @@ mod render;
 
 pub use audit::AuditCode;
 pub use common::CommonCode;
+pub use diff::DiffCode;
 pub use excellon::ExcellonCode;
 pub use gbrjob::GbrJobCode;
 pub use geom::GeomCode;
@@ -186,6 +188,7 @@ diag_domains! {
     Measure(MeasureCode),
     Render(RenderCode),
     Audit(AuditCode),
+    Diff(DiffCode),
 }
 
 impl Serialize for DiagCode {
@@ -424,7 +427,7 @@ impl Diagnostic {
 }
 
 /// 排序键：首个 span 的 path（字节序）、byte_start、code、message；没有 span 视为空 path、0。
-fn sort_key(d: &Diagnostic) -> (&str, u64, &'static str, &str) {
+pub fn sort_key(d: &Diagnostic) -> (&str, u64, &'static str, &str) {
     let (path, byte_start) = match d.spans.first() {
         Some(span) => (span.path.as_str(), span.byte_start),
         None => ("", 0),

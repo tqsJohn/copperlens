@@ -32,6 +32,10 @@ crate::diag_codes! {
         IncrementalMode => ("excellon_incremental_mode", Info, []),
         /// 体中的 M71 / M72 切换单位，此后的坐标按新单位解码。
         UnitSwitch => ("excellon_unit_switch", Warning, []),
+        /// XNC 对象属性（; #@! TO.*）不受支持，已忽略：钻孔不带网络 / 元件 / 焊盘属性。
+        ObjectAttributeIgnored => ("excellon_object_attribute_ignored", Warning, []),
+        /// XNC TA / TO 属性名不符合 Gerber 名称文法：整条注释被忽略，message 不回显名称（QX2-002）。
+        AttributeNameInvalid => ("excellon_attribute_name_invalid", Warning, []),
         /// 文件没有 M30 结束命令。
         EndMissing => ("excellon_end_missing", Warning, []),
         /// 无法识别的命令，已忽略。

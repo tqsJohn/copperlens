@@ -149,6 +149,7 @@ fn attr(name: &str, fields: &[&str]) -> Attribute {
     Attribute {
         name: name.to_owned(),
         fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+        undecodable: false,
     }
 }
 
@@ -865,6 +866,27 @@ fn attribute_unicode_escape() {
     let d = only(&diags, "gerber_attribute_invalid");
     assert_eq!(d.severity, Severity::Warning);
     assert_eq!(doc.file_attrs[0].fields[0], "\\u00G1");
+}
+
+#[test]
+fn attribute_domain_conflict_is_reported() {
+    // GS §5.1：属性名跨域唯一；TA 与 TO 同名时告警，region 属性仍取 TO
+    let file = source(
+        "mem.gbr",
+        b"%FSLAX46Y46*%\n%MOMM*%\n%TACustom,ta*%\n%TOCustom,to*%\nG01*\nG36*\nX0Y0D02*\n\
+          X1000000Y0D01*\nX1000000Y1000000D01*\nX0Y0D01*\nG37*\nM02*\n",
+    );
+    let (doc, diags) = run(&file);
+    let d = only(&diags, "gerber_attribute_domain_conflict");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(diag_text(&file, d), "TOCustom,to*");
+    let stream = geometry(&doc);
+    assert_eq!(stream.objects.len(), 1);
+    let custom: Vec<Attribute> = attrs_of(&doc, stream.objects[0].attrs)
+        .into_iter()
+        .filter(|a| a.name == "Custom")
+        .collect();
+    assert_eq!(custom, [attr("Custom", &["to"])]);
 }
 
 // ---- D1 / D2：坐标与 span ----

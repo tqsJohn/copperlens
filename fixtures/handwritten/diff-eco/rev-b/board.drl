@@ -1,0 +1,22 @@
+M48
+METRIC
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+T1C1.0
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+T2C0.4
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+T3C0.5
+; #@! TA.AperFunction,NonPlated,NPTH,Drill
+T4C3.0
+%
+T1
+X30.0Y12.0
+T2
+X10.0Y10.0
+X20.0Y10.0
+X22.0Y10.0
+T3
+X12.0Y10.0
+T4
+X5.0Y5.0
+M30

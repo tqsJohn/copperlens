@@ -6,9 +6,11 @@
 //!   并报 gerber_attribute_invalid；
 //! - 维护当前 TA 与 TO 字典：AD / AB 创建 aperture 时 intern TA 字典，flash / draw 取 TO 字典，
 //!   region 取 TA ∪ TO（GS §5.3.1）；不带名称的 TD 清空 TA 与 TO，不影响 TF；带名称的 TD 只删除
-//!   该属性。
+//!   该属性；
+//! - 字段解码失败（保留原文）的 TA / TO 属性名随字典记录，驻留属性集时标为
+//!   `Attribute::undecodable`（UD-09：该属性比较结果为 uncertain）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_model::attrs::{AttrSetId, AttrTable};
 use copperlens_model::graphics::FilePolarity;
@@ -86,7 +88,7 @@ fn build(kind: AttrKind, name: &[u8], value: Option<&[u8]>) -> Result<AttrCmd, S
 }
 
 /// 名称：可选的前导 `.`，之后 `[_a-zA-Z$][_a-zA-Z0-9]*`（GS §3.4.5）。
-fn valid_name(name: &[u8]) -> bool {
+pub(crate) fn valid_name(name: &[u8]) -> bool {
     let body = name.strip_prefix(b".").unwrap_or(name);
     match body.split_first() {
         Some((&first, rest)) => {
@@ -137,11 +139,22 @@ pub(crate) fn file_polarity(cmd: &AttrCmd) -> Option<FilePolarity> {
     }
 }
 
-/// 当前的 aperture 属性（TA）与对象属性（TO）字典。
+/// 当前的 aperture 属性（TA）与对象属性（TO）字典，以及其中字段解码失败的属性名。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AttrState {
     aperture: BTreeMap<String, Vec<String>>,
     object: BTreeMap<String, Vec<String>>,
+    aperture_undecodable: BTreeSet<String>,
+    object_undecodable: BTreeSet<String>,
+}
+
+/// 按命令是否解码失败插入或移除标记。
+fn mark(set: &mut BTreeSet<String>, cmd: &AttrCmd) {
+    if cmd.invalid.is_some() {
+        set.insert(cmd.name.clone());
+    } else {
+        set.remove(&cmd.name);
+    }
 }
 
 impl AttrState {
@@ -151,36 +164,59 @@ impl AttrState {
             AttrKind::File => {}
             AttrKind::Aperture => {
                 self.aperture.insert(cmd.name.clone(), cmd.fields.clone());
+                mark(&mut self.aperture_undecodable, cmd);
             }
             AttrKind::Object => {
                 self.object.insert(cmd.name.clone(), cmd.fields.clone());
+                mark(&mut self.object_undecodable, cmd);
             }
             AttrKind::Delete if cmd.name.is_empty() => {
                 self.aperture.clear();
                 self.object.clear();
+                self.aperture_undecodable.clear();
+                self.object_undecodable.clear();
             }
             AttrKind::Delete => {
                 self.aperture.remove(&cmd.name);
                 self.object.remove(&cmd.name);
+                self.aperture_undecodable.remove(&cmd.name);
+                self.object_undecodable.remove(&cmd.name);
             }
+        }
+    }
+
+    /// 执行 cmd 后同一属性名是否同时在 TA 与 TO 字典中（GS §5.1 要求属性名跨域唯一）：
+    /// TA 命令的名称已在 TO 字典中，或 TO 命令的名称已在 TA 字典中。
+    pub(crate) fn domain_conflict(&self, cmd: &AttrCmd) -> bool {
+        match cmd.kind {
+            AttrKind::Aperture => self.object.contains_key(&cmd.name),
+            AttrKind::Object => self.aperture.contains_key(&cmd.name),
+            AttrKind::File | AttrKind::Delete => false,
         }
     }
 
     /// AD / AB 创建 aperture 时的属性集（TA 字典）。
     pub(crate) fn aperture_set(&self, table: &mut AttrTable) -> AttrSetId {
-        table.intern(&self.aperture)
+        table.intern_marked(&self.aperture, &self.aperture_undecodable)
     }
 
     /// flash / draw 的属性集（TO 字典）。
     pub(crate) fn object_set(&self, table: &mut AttrTable) -> AttrSetId {
-        table.intern(&self.object)
+        table.intern_marked(&self.object, &self.object_undecodable)
     }
 
-    /// region 的属性集（TA ∪ TO，同名时取 TO）。
+    /// region 的属性集（TA ∪ TO，同名时取 TO；解码失败标记随胜出的值）。
     pub(crate) fn region_set(&self, table: &mut AttrTable) -> AttrSetId {
         let mut both = self.aperture.clone();
         both.extend(self.object.iter().map(|(k, v)| (k.clone(), v.clone())));
-        table.intern(&both)
+        let undecodable = self
+            .aperture_undecodable
+            .iter()
+            .filter(|name| !self.object.contains_key(*name))
+            .chain(&self.object_undecodable)
+            .cloned()
+            .collect();
+        table.intern_marked(&both, &undecodable)
     }
 }
 
@@ -246,6 +282,67 @@ mod tests {
         assert_eq!(state.object_set(&mut table), AttrSetId::EMPTY);
         state.apply(&cmd(b"TD"));
         assert_eq!(state.aperture_set(&mut table), AttrSetId::EMPTY);
+    }
+
+    #[test]
+    fn undecodable_marks_follow_the_dictionaries() {
+        let mut table = AttrTable::new();
+        let mut state = AttrState::default();
+        state.apply(&cmd(b"TO.N,G\\qND"));
+        let bad = state.object_set(&mut table);
+        assert_eq!(table.get(bad)[0].fields, ["G\\qND"]);
+        assert!(table.get(bad)[0].undecodable);
+        // 合法转义解码出相同文本：字段相同、标记不同，是不同的属性集
+        state.apply(&cmd(b"TO.N,G\\u005CqND"));
+        let escaped = state.object_set(&mut table);
+        assert_ne!(escaped, bad);
+        assert_eq!(table.get(escaped)[0].fields, ["G\\qND"]);
+        assert!(!table.get(escaped)[0].undecodable);
+        // TD.N 清除标记；同名合法值不带标记
+        state.apply(&cmd(b"TO.N,G\\qND"));
+        state.apply(&cmd(b"TD.N"));
+        assert_eq!(state.object_set(&mut table), AttrSetId::EMPTY);
+        state.apply(&cmd(b"TO.N,GND"));
+        let good = state.object_set(&mut table);
+        assert!(!table.get(good)[0].undecodable);
+        // region：TA 解码失败、TO 同名合法 → 标记随 TO
+        state.apply(&cmd(b"TA.N,\\x"));
+        let region = state.region_set(&mut table);
+        assert_eq!(table.get(region), table.get(good));
+        state.apply(&cmd(b"TD.N"));
+        state.apply(&cmd(b"TA.N,\\x"));
+        let region = state.region_set(&mut table);
+        assert!(table.get(region)[0].undecodable);
+        // TA 快照同样带标记；TD 清空
+        let aperture = state.aperture_set(&mut table);
+        assert!(table.get(aperture)[0].undecodable);
+        state.apply(&cmd(b"TD"));
+        assert_eq!(state.region_set(&mut table), AttrSetId::EMPTY);
+    }
+
+    #[test]
+    fn domain_conflict_needs_the_same_name_in_both_dictionaries() {
+        let mut state = AttrState::default();
+        state.apply(&cmd(b"TA.X,a"));
+        assert!(state.domain_conflict(&cmd(b"TO.X,b")));
+        assert!(!state.domain_conflict(&cmd(b"TO.Y,b")));
+        assert!(!state.domain_conflict(&cmd(b"TA.X,c")));
+        assert!(!state.domain_conflict(&cmd(b"TF.X,c")));
+
+        // TD.X 删除后不再冲突
+        let mut state = AttrState::default();
+        state.apply(&cmd(b"TO.X,a"));
+        assert!(state.domain_conflict(&cmd(b"TA.X,b")));
+        state.apply(&cmd(b"TD.X"));
+        assert!(!state.domain_conflict(&cmd(b"TA.X,b")));
+
+        // 判定不改变字典：region 仍取 TO
+        let mut table = AttrTable::new();
+        let mut state = AttrState::default();
+        state.apply(&cmd(b"TA.X,ta"));
+        state.apply(&cmd(b"TO.X,to"));
+        let region = state.region_set(&mut table);
+        assert_eq!(table.get(region)[0].fields, ["to"]);
     }
 
     #[test]

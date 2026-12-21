@@ -4,9 +4,10 @@
 
 use copperlens_geom::area::area2_checked;
 use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions, Composed};
-use copperlens_geom::expand::{Item, ItemOrigin, Shape};
+use copperlens_geom::expand::{Item, ItemKind, ItemOrigin, Shape};
 use copperlens_geom::flatten::{concave_arc_vertices, ArcSpan};
 use copperlens_geom::polygon::{polygonize, ScaledPoint, ScaledShape, SCALE_S};
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::diag::Severity;
 use copperlens_model::graphics::{Arc, ArcDir, Polarity, SrcPos};
 use copperlens_model::nm::{Nm, Point};
@@ -25,7 +26,6 @@ fn pt(x: i64, y: i64) -> Point {
 fn item(shape: Shape) -> Item {
     Item {
         polarity: Polarity::Dark,
-        shape,
         origin: ItemOrigin {
             object: 0,
             instance: 0,
@@ -36,7 +36,21 @@ fn item(shape: Shape) -> Item {
                 col: 1,
             },
             aperture: None,
+            kind: shape_kind(&shape),
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
+        shape,
+    }
+}
+
+/// 合成图元按形状取对象种类：Stroke → draw、ArcStroke → arc、Region → region，其余 → flash。
+fn shape_kind(shape: &Shape) -> ItemKind {
+    match shape {
+        Shape::Stroke { .. } => ItemKind::Draw,
+        Shape::ArcStroke { .. } => ItemKind::Arc,
+        Shape::Region { .. } => ItemKind::Region,
+        Shape::Circle { .. } | Shape::Polygon { .. } | Shape::Group { .. } => ItemKind::Flash,
     }
 }
 

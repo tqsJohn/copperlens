@@ -150,6 +150,18 @@ pub struct QueryArgs {
     pub aperture: Vec<String>,
     #[arg(long, action = ArgAction::Append, help = help("query", "tool"))]
     pub tool: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "net"))]
+    pub net: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "component"))]
+    pub component: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "pin"))]
+    pub pin: Vec<String>,
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("query", "aper_function"))]
+    pub aper_function: Vec<String>,
     #[arg(long, default_value = "100", allow_negative_numbers = true,
           help = help("query", "limit"))]
     pub limit: i64,
@@ -219,6 +231,18 @@ pub struct DiffArgs {
     pub old: Vec<PathBuf>,
     #[arg(long, required = true, action = ArgAction::Append, help = help("diff", "new"))]
     pub new: Vec<PathBuf>,
+    #[arg(long, value_name = "OLD=NEW", action = ArgAction::Append, allow_hyphen_values = true,
+          help = help("diff", "pair"))]
+    pub pair: Vec<String>,
+    #[arg(long, value_name = "DX,DY", allow_hyphen_values = true, help = help("diff", "align"))]
+    pub align: Option<String>,
+    #[arg(long, default_value = "100", allow_negative_numbers = true,
+          help = help("diff", "limit"))]
+    pub limit: i64,
+    #[arg(long, help = help("diff", "cursor"))]
+    pub cursor: Option<String>,
+    #[command(flatten)]
+    pub overrides: OverrideArgs,
     #[arg(long, help = JSON.description)]
     pub json: bool,
 }
@@ -323,6 +347,10 @@ impl CliCommand {
                 }
                 v.insert("aperture", ArgValue::Texts(a.aperture));
                 v.insert("tool", ArgValue::Texts(a.tool));
+                v.insert("net", ArgValue::Texts(a.net));
+                v.insert("component", ArgValue::Texts(a.component));
+                v.insert("pin", ArgValue::Texts(a.pin));
+                v.insert("aper_function", ArgValue::Texts(a.aper_function));
                 v.insert("limit", ArgValue::Int(a.limit));
                 if let Some(cursor) = a.cursor {
                     v.insert("cursor", ArgValue::Text(cursor));
@@ -359,6 +387,15 @@ impl CliCommand {
             CliCommand::Diff(a) => {
                 v.insert("old", ArgValue::Paths(a.old));
                 v.insert("new", ArgValue::Paths(a.new));
+                v.insert("pair", ArgValue::Texts(a.pair));
+                if let Some(align) = a.align {
+                    v.insert("align", ArgValue::Text(align));
+                }
+                v.insert("limit", ArgValue::Int(a.limit));
+                if let Some(cursor) = a.cursor {
+                    v.insert("cursor", ArgValue::Text(cursor));
+                }
+                a.overrides.insert_into(&mut v);
                 ("diff", a.json)
             }
             CliCommand::Annotate(a) => {
@@ -520,7 +557,7 @@ mod tests {
     /// 等价的 CLI 参数与 MCP arguments 组装出相同的 Request（含默认值与 CLI 独有的 force）。
     #[test]
     fn cli_and_mcp_build_the_same_request() {
-        let cases: [(&[&str], &str, serde_json::Value); 10] = [
+        let cases: [(&[&str], &str, serde_json::Value); 11] = [
             (
                 &[
                     "inspect",
@@ -588,9 +625,37 @@ mod tests {
                     "dpi": 72}),
             ),
             (
-                &["diff", "--old", "a", "--old", "b", "--new", "c"],
+                &[
+                    "diff",
+                    "--old",
+                    "a",
+                    "--old",
+                    "b",
+                    "--new",
+                    "c",
+                    "--pair",
+                    "old:-t.gbr=new:t.gbr",
+                    "--align",
+                    "-5,3",
+                    "--limit",
+                    "7",
+                    "--cursor",
+                    "c1.x",
+                    "--excellon-format",
+                    "new:d.drl=inch",
+                    "--layer-role",
+                    "old:-t.gbr=Copper:L1:Top",
+                ],
                 "pcb_diff",
-                serde_json::json!({"old": ["a", "b"], "new": ["c"]}),
+                serde_json::json!({"old": ["a", "b"], "new": ["c"],
+                    "pair": ["old:-t.gbr=new:t.gbr"], "align": "-5,3", "limit": 7,
+                    "cursor": "c1.x", "excellon_format": ["new:d.drl=inch"],
+                    "layer_role": ["old:-t.gbr=Copper:L1:Top"]}),
+            ),
+            (
+                &["diff", "--old", "a", "--new", "c"],
+                "pcb_diff",
+                serde_json::json!({"old": ["a"], "new": ["c"]}),
             ),
             (
                 &[
@@ -678,7 +743,7 @@ mod tests {
     /// 语义错误由共用的 Request::build 报出，CLI 与 MCP 文本相同。
     #[test]
     fn cli_and_mcp_report_the_same_semantic_errors() {
-        let cases: [(&[&str], &str, serde_json::Value); 6] = [
+        let cases: [(&[&str], &str, serde_json::Value); 9] = [
             (
                 &["query", "a", "--limit", "0"],
                 "pcb_query",
@@ -708,6 +773,29 @@ mod tests {
                 &["annotate", "a", "--out", "o.png"],
                 "pcb_annotate",
                 serde_json::json!({"inputs": ["a"], "out": "o.png"}),
+            ),
+            (
+                &[
+                    "diff",
+                    "--old",
+                    "a",
+                    "--new",
+                    "b",
+                    "--drill-plating",
+                    "d.drl=plated",
+                ],
+                "pcb_diff",
+                serde_json::json!({"old": ["a"], "new": ["b"], "drill_plating": ["d.drl=plated"]}),
+            ),
+            (
+                &["diff", "--old", "a", "--new", "b", "--align", "1,2,3"],
+                "pcb_diff",
+                serde_json::json!({"old": ["a"], "new": ["b"], "align": "1,2,3"}),
+            ),
+            (
+                &["diff", "--old", "a", "--new", "b", "--pair", "a=b"],
+                "pcb_diff",
+                serde_json::json!({"old": ["a"], "new": ["b"], "pair": ["a=b"]}),
             ),
         ];
         for (argv, tool, mcp) in cases {

@@ -430,6 +430,9 @@ fn measure_work_budget_blocks_sr_of_small_pads() {
                 col: 1,
             },
             aperture: None,
+            kind: copperlens_geom::expand::ItemKind::Flash,
+            attrs: copperlens_model::attrs::AttrSetId::EMPTY,
+            block: None,
         },
     };
     let e: u64 = copperlens_geom::polygon::polygonize(&pad)

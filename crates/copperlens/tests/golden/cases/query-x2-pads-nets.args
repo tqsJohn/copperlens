@@ -1,0 +1,3 @@
+query
+{fixtures}/handwritten/x2-snapshot/pads-nets.gbr
+--json

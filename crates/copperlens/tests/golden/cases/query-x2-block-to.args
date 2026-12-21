@@ -1,0 +1,5 @@
+query
+{fixtures}/handwritten/x2-snapshot/block-to.gbr
+--pin
+U1:1
+--json

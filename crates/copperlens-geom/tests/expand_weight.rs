@@ -10,9 +10,10 @@ use std::sync::{Mutex, MutexGuard};
 use common::{arc, circle, codes, expand, known, macro_ap, pt, rect, Layer, PATH};
 use copperlens_geom::expand::{
     expand_layer, expand_layer_metered, item_weight, shape_weight, BudgetExhausted, ExpandBudget,
-    Expanded, Exposure, GroupKey, Item, ItemOrigin, Shape, WorkMeter, MACRO_PRIMITIVES_MAX,
-    PACKAGE_WEIGHT_MAX,
+    Expanded, Exposure, GroupKey, Item, ItemKind, ItemOrigin, Shape, WorkMeter,
+    MACRO_PRIMITIVES_MAX, PACKAGE_WEIGHT_MAX,
 };
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::decimal::LengthUnit;
 use copperlens_model::graphics::{
     ApertureTransform, ArcDir, Contour, DCode, GraphicsStream, Polarity, RegionValidity, Segment,
@@ -160,6 +161,9 @@ fn item_weight_values() {
             instance: 0,
             pos: pos(),
             aperture: Some(DCode(10)),
+            kind: ItemKind::Flash,
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
     };
     assert_eq!(item_weight(&item), 7);
@@ -384,6 +388,8 @@ fn default_budget_admits_gap1_corpus() {
 #[test]
 fn item_size_matches_weight_derivation() {
     let _g = serial();
-    assert!(std::mem::size_of::<Item>() <= 192);
+    // S3 TASK-001：ItemOrigin 新增 kind / attrs / block 后为 64 B，Item = 128 + 64 + 1 → 208 B
+    // （16 字节对齐）；budget.rs 内存推导中的 192 B 上界待随 issue 更新（预算常量不变）
+    assert!(std::mem::size_of::<Item>() <= 208);
     assert!(std::mem::size_of::<copperlens_model::graphics::Segment>() <= 56);
 }

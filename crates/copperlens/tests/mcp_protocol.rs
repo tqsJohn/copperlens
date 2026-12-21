@@ -399,7 +399,7 @@ fn protocol_version_negotiation() {
         );
         let result = tool_result(&out[1], 2);
         assert!(result.is_error, "{requested}");
-        assert_eq!(error_code_of(&result.text), "unsupported_command");
+        assert_eq!(error_code_of(&result.text), "input_not_found");
         assert_eq!(result.structured.is_some(), structured, "{requested}");
         if let Some(structured) = result.structured {
             assert_eq!(structured, parse(&result.text), "{requested}");
@@ -572,7 +572,7 @@ fn handler_panic_is_an_internal_tool_error_and_the_session_continues() {
     assert_eq!(out[2], pong(3));
     assert_eq!(
         error_code_of(&tool_result(&out[3], 4).text),
-        "unsupported_command"
+        "input_not_found"
     );
 }
 

@@ -205,7 +205,7 @@ pub const REGION_FILL: ArgSpec = flag(
 );
 
 /// 8 个按文件生效的消歧参数（值形如 `"<file>=<value>"`），inspect / query / measure / render /
-/// audit / annotate 都接受；除 audit 的选择器（copper_weight、mask_color）外，诊断的
+/// audit / diff / annotate 都接受（diff 的 file 带侧前缀 `old:` / `new:`）；除 audit 的选择器（copper_weight、mask_color）外，诊断的
 /// resolve_with 只能使用它们。
 pub static FILE_OVERRIDE_ARGS: &[ArgSpec] = &[
     EXCELLON_FORMAT,
@@ -398,7 +398,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         mcp_tool_name: Some("pcb_query"),
         summary: "List the graphical objects of a fabrication package (Gerber flashes, draws, \
                   arcs, regions; drill hits and slots) as rows, filtered by layer, role, \
-                  bounding box, aperture and tool, with cursor pagination.",
+                  bounding box, aperture and tool, and by X2 net, component, pin and aperture \
+                  function, with cursor pagination.",
         args: &[
             INPUTS,
             flag(
@@ -432,6 +433,35 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                 "Only drill rows of these tools, e.g. T01 (T1, T01 and T001 are the same). \
                  Repeatable.",
             ),
+            flag(
+                "net",
+                ArgType::StringList,
+                "Only rows whose net attribute (.N, any of its values) equals one of these names \
+                 exactly (case-sensitive; \"\" and N/C are ordinary values). Excellon holes have \
+                 no net and never match; such layers are listed in x2_unavailable_layers. \
+                 Repeatable.",
+            ),
+            flag(
+                "component",
+                ArgType::StringList,
+                "Only rows whose component reference (.C, or the reference of .P) equals one of \
+                 these exactly. Repeatable.",
+            ),
+            flag(
+                "pin",
+                ArgType::StringList,
+                "Only pad rows (.P): a value equal to the reference matches every pin of that \
+                 component; a value equal to REFDES:PIN (reference and pin joined by ':') matches \
+                 that pin. Repeatable.",
+            ),
+            flag(
+                "aper_function",
+                ArgType::StringList,
+                "Only rows whose aperture function equals one of these exactly: the first field \
+                 of .AperFunction for Gerber rows, the function field of the tool's XNC \
+                 TA.AperFunction for drill rows (e.g. SMDPad, ViaDrill); for drill rows its \
+                 plating field (Plated, NonPlated) also matches. Repeatable.",
+            ),
             ArgSpec {
                 default_json: Some("100"),
                 range: Some((1, 1000)),
@@ -459,6 +489,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         examples: &[
             "copperlens query board.zip --layer top.gbr --limit 50 --json",
             "copperlens query board.zip --bbox 0,0,10000000,5000000 --tool T01 --json",
+            "copperlens query board.zip --net GND --json",
+            "copperlens query board.zip --pin U1:1 --json",
         ],
     },
     CommandSpec {
@@ -578,8 +610,15 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "diff",
         mcp_tool_name: Some("pcb_diff"),
-        summary: "Compare two revisions of a fabrication package. Registered but not supported \
-                  in this release: always fails with error_code unsupported_command.",
+        summary: "Compare two revisions of a fabrication package: pairs layers by identity (role, \
+                  copper index, drill plating and span), reports each copper layer's XOR area as \
+                  an interval and object-level changes (added, removed, modified, resized, \
+                  ambiguous groups) matched by X2 keys or exact geometry, with cursor \
+                  pagination. Every path in the output is prefixed with old: or new:; per-file \
+                  override arguments name files the same way (old:<path>=<value>). Each revision \
+                  is expanded under its own package-level work budget, an explicit exception for \
+                  diff only to the one-budget-per-command rule; the copper XOR stage is budgeted \
+                  separately before any allocation.",
         args: &[
             ArgSpec {
                 required: true,
@@ -597,9 +636,47 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                     "Files, directories or .zip archives of the new revision. Repeatable.",
                 )
             },
+            flag(
+                "pair",
+                ArgType::StringList,
+                "Explicit layer pairing, as old:<path>=new:<path> (files[].path of each \
+                 revision). Repeatable.",
+            ),
+            flag(
+                "align",
+                ArgType::String,
+                "Translation applied to the new revision before matching and XOR: dx,dy in \
+                 integer nm (|value| <= 9007199254740991).",
+            ),
+            ArgSpec {
+                default_json: Some("100"),
+                range: Some((1, 1000)),
+                ..flag(
+                    "limit",
+                    ArgType::Integer,
+                    "Maximum number of rows in one page (1 to 1000).",
+                )
+            },
+            flag(
+                "cursor",
+                ArgType::String,
+                "Opaque cursor: the next_cursor of the previous page of the same query.",
+            ),
+            EXCELLON_FORMAT,
+            DRILL_PLATING,
+            LAYER_ROLE,
+            GERBER_UNITS,
+            GERBER_FORMAT,
+            IMAGE_POLARITY,
+            ARC_MODE,
+            REGION_FILL,
             JSON,
         ],
-        examples: &["copperlens diff --old rev-a.zip --new rev-b.zip --json"],
+        examples: &[
+            "copperlens diff --old rev-a.zip --new rev-b.zip --json",
+            "copperlens diff --old rev-a.zip --new rev-b.zip --pair \
+             old:rev-a.zip!/top.gbr=new:rev-b.zip!/F_Cu.gbr --align 1000000,0 --json",
+        ],
     },
     CommandSpec {
         name: "annotate",

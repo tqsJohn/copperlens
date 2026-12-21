@@ -9,8 +9,8 @@
 //!   失败时 stderr 首行为 `error [<error_code>]: <message>`；
 //! - 同一 CLI 用例运行两次 stdout 逐字节相同。
 //!
-//! 只有永久语义（unsupported_command、共享 Request 层的 invalid_args）才断言具体错误码；
-//! inspect / query / measure / render 只断言对拍性质，TASK-014 / 015 / 016 接入 handler 后仍成立。
+//! 只有永久语义（共享 Request 层的 invalid_args）才断言具体错误码；
+//! inspect / query / measure / render / diff 只断言对拍性质，TASK-014 / 015 / 016 接入 handler 后仍成立。
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -47,7 +47,6 @@ fn case(
 }
 
 fn cases() -> Vec<Case> {
-    const UNSUPPORTED: Option<&str> = Some("unsupported_command");
     const INVALID: Option<&str> = Some("invalid_args");
     vec![
         case(
@@ -152,7 +151,64 @@ fn cases() -> Vec<Case> {
             &["diff", "--old", "a.gbr", "--new", "b.gbr"],
             "pcb_diff",
             json!({"old": ["a.gbr"], "new": ["b.gbr"]}),
-            UNSUPPORTED,
+            None,
+        ),
+        case(
+            &[
+                "diff",
+                "--old",
+                "a.gbr",
+                "--old",
+                "b.drl",
+                "--new",
+                "c.gbr",
+                "--pair",
+                "old:a.gbr=new:c.gbr",
+                "--align",
+                "-5,3",
+                "--limit",
+                "7",
+                "--cursor",
+                "c1.x",
+                "--excellon-format",
+                "old:b.drl=inch,tz,2:4",
+                "--layer-role",
+                "new:c.gbr=Copper:L1:Top",
+            ],
+            "pcb_diff",
+            json!({"old": ["a.gbr", "b.drl"], "new": ["c.gbr"],
+                "pair": ["old:a.gbr=new:c.gbr"], "align": "-5,3", "limit": 7,
+                "cursor": "c1.x", "excellon_format": ["old:b.drl=inch,tz,2:4"],
+                "layer_role": ["new:c.gbr=Copper:L1:Top"]}),
+            None,
+        ),
+        case(
+            &[
+                "diff",
+                "--old",
+                "a.gbr",
+                "--new",
+                "b.gbr",
+                "--excellon-format",
+                "b.drl=metric",
+            ],
+            "pcb_diff",
+            json!({"old": ["a.gbr"], "new": ["b.gbr"], "excellon_format": ["b.drl=metric"]}),
+            INVALID,
+        ),
+        case(
+            &[
+                "diff", "--old", "a.gbr", "--new", "b.gbr", "--align", "1,2,3",
+            ],
+            "pcb_diff",
+            json!({"old": ["a.gbr"], "new": ["b.gbr"], "align": "1,2,3"}),
+            INVALID,
+        ),
+        case(
+            &["diff", "--old", "a.gbr", "--new", "b.gbr", "--pair", "a=b"],
+            "pcb_diff",
+            json!({"old": ["a.gbr"], "new": ["b.gbr"], "pair": ["a=b"]}),
+            INVALID,
         ),
         case(
             &["annotate", "a.gbr", "--out", "a.png", "--profile", "jlcpcb"],

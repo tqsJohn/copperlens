@@ -1,0 +1,8 @@
+diff
+--old
+{fixtures}/generated/packages/kicad-style.zip
+--new
+{fixtures}/generated/packages/kicad-style.zip
+--excellon-format
+board-PTH.drl=metric
+--json

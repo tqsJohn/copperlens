@@ -1,0 +1,5 @@
+query
+{fixtures}/generated/packages/kicad-style.zip
+--aper-function
+ViaDrill
+--json

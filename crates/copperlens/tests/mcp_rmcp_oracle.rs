@@ -6,7 +6,7 @@
 //!   回复 2025-11-25，rmcp 接受；tools/list 的名单与顺序 = CommandSpec 投影；按每个工具 inputSchema
 //!   的 required 生成参数调用全部 7 个工具，结果都是 tools/call 结果（不是 JSON-RPC 错误），
 //!   isError ⇔ 信封 ok = false，structuredContent 与 TextContent 是同一信封；
-//!   audit / annotate 缺 profile 时为 invalid_args，diff 恒为 unsupported_command。
+//!   audit / annotate 缺 profile 时为 invalid_args，diff 的输入不存在时为 input_not_found。
 //! - Auto 生命周期（先 server/discover 探测）：本服务立即回 −32601，rmcp 在同一连接上回退到
 //!   initialize，远早于 rmcp 自带的 10 s 探测超时。
 
@@ -87,7 +87,7 @@ async fn check_tools(client: &RunningService<RoleClient, ()>) {
         let ok = envelope["ok"].as_bool().expect("ok");
         assert_eq!(result.is_error, Some(!ok), "{}: {text}", tool.name);
         match tool.name.as_ref() {
-            "pcb_diff" => assert_eq!(envelope["error_code"], "unsupported_command", "{text}"),
+            "pcb_diff" => assert_eq!(envelope["error_code"], "input_not_found", "{text}"),
             // required 参数不含 profile：缺 profile 是 invalid_args
             "pcb_audit" | "pcb_annotate" => {
                 assert_eq!(envelope["error_code"], "invalid_args", "{text}");

@@ -163,6 +163,10 @@ fn query_req(dir: &Path) -> QueryRequest {
         bbox: None,
         aperture: Vec::new(),
         tool: Vec::new(),
+        net: Vec::new(),
+        component: Vec::new(),
+        pin: Vec::new(),
+        aper_function: Vec::new(),
         limit: 1,
         cursor: None,
     }

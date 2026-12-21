@@ -1,0 +1,11 @@
+M48
+; #@! TF.FileFunction,NonPlated,1,2,NPTH
+METRIC
+; #@! TA.AperFunction,NonPlated,NPTH,Drill
+T1C3.0
+%
+G90
+G05
+T1
+X6.0Y7.0
+M30

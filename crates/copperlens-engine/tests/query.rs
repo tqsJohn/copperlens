@@ -1,6 +1,9 @@
 //! query 集成测试：layer / role / bbox / aperture / tool 过滤、稳定排序、游标分页（拼接 == 全量、
 //! 末页 next_cursor 为显式 null、指纹不符 → invalid_args）、阻断层与确定性。所有者：TASK-014
+//! X2 过滤（net / component / pin / aper_function）、x2_absent_layers / x2_unavailable_layers 与旧游标
+//! 兼容：S3 TASK-003
 
+use std::fs;
 use std::path::PathBuf;
 
 use copperlens_engine::query::run;
@@ -31,6 +34,10 @@ fn request(inputs: &[PathBuf]) -> QueryRequest {
         bbox: None,
         aperture: Vec::new(),
         tool: Vec::new(),
+        net: Vec::new(),
+        component: Vec::new(),
+        pin: Vec::new(),
+        aper_function: Vec::new(),
         limit: 100,
         cursor: None,
     }
@@ -386,4 +393,189 @@ fn query_invalid_filters_invalid_args() {
         assert_eq!(err.code, ErrorCode::InvalidArgs);
         assert!(err.message.starts_with(expected), "{}", err.message);
     }
+}
+
+/// 改动前发出的游标（基线 golden query-kicad-style-copper-top 的 next_cursor）继续有效：新过滤全空时
+/// 指纹字节与基线相同（回归锚点）。
+#[test]
+fn query_old_cursor_still_valid() {
+    let mut req = request(&[kicad()]);
+    req.role = strings(&["copper_top"]);
+    req.limit = 5;
+    req.cursor = Some("c1.0000000000000005.658dc808fec561bd".to_owned());
+    let out = query(&req);
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["data"]["returned"], 5);
+}
+
+const PTH: &str = "kicad-style.zip!/board-PTH.drl";
+const NPTH: &str = "kicad-style.zip!/board-NPTH.drl";
+
+fn texts(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|v| v.as_str().expect("string"))
+        .collect()
+}
+
+fn unavailable(out: &Value) -> Vec<(&str, &str)> {
+    out["data"]["x2_unavailable_layers"]
+        .as_array()
+        .expect("x2_unavailable_layers")
+        .iter()
+        .map(|u| {
+            (
+                u["path"].as_str().expect("path"),
+                u["reason"].as_str().expect("reason"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn query_net_filter_lists_absent_and_unavailable_layers() {
+    let mut req = request(&[kicad()]);
+    req.net = strings(&["GND"]);
+    req.limit = 1000;
+    let out = query(&req);
+    let selected = rows(&out);
+    assert!(!selected.is_empty());
+    for row in selected {
+        assert!(texts(&row["attrs"][".N"]).contains(&"GND"), "{row}");
+    }
+    let absent = texts(&out["data"]["x2_absent_layers"]);
+    for path in [
+        "kicad-style.zip!/board-F_Mask.gbr",
+        "kicad-style.zip!/board-Edge_Cuts.gbr",
+    ] {
+        assert!(absent.contains(&path), "{absent:?}");
+    }
+    assert!(!absent.contains(&F_CU), "{absent:?}");
+    assert_eq!(
+        unavailable(&out),
+        [
+            (NPTH, "excellon_no_object_attributes"),
+            (PTH, "excellon_no_object_attributes"),
+        ]
+    );
+    // 区分大小写
+    req.net = strings(&["gnd"]);
+    assert_eq!(query(&req)["data"]["total"], 0);
+}
+
+#[test]
+fn query_component_filter_without_x2_is_explained() {
+    let mut req = request(&[kicad()]);
+    req.component = strings(&["U1"]);
+    let out = query(&req);
+    assert_eq!(out["data"]["total"], 0);
+    let paths: Vec<&str> = unavailable(&out).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(paths, [NPTH, PTH]);
+}
+
+#[test]
+fn query_aper_function_filter_per_row_source() {
+    let mut req = request(&[kicad()]);
+    req.limit = 1000;
+
+    // 钻孔行比较 XNC 功能字段：Gerber 行的 .AperFunction 是 ViaPad，不命中
+    req.aper_function = strings(&["ViaDrill"]);
+    let out = query(&req);
+    let selected = rows(&out);
+    assert!(!selected.is_empty());
+    for row in selected {
+        assert_eq!(row["layer"], PTH, "{row}");
+        assert_eq!(row["kind"], "hole", "{row}");
+        assert_eq!(row["attrs"][".AperFunction"][2], "ViaDrill", "{row}");
+    }
+    assert_eq!(out["data"]["x2_unavailable_layers"], serde_json::json!([]));
+    assert_eq!(out["data"]["x2_absent_layers"], serde_json::json!([]));
+
+    // 钻孔行的镀铜字段同样命中
+    req.aper_function = strings(&["NonPlated"]);
+    let out = query(&req);
+    assert_eq!(out["data"]["total"], 4);
+    for row in rows(&out) {
+        assert_eq!(row["layer"], NPTH, "{row}");
+        assert_eq!(row["attrs"][".AperFunction"][0], "NonPlated", "{row}");
+    }
+
+    // Gerber 行比较字段 0
+    req.aper_function = strings(&["SMDPad"]);
+    let out = query(&req);
+    assert!(!rows(&out).is_empty());
+    for row in rows(&out) {
+        assert_eq!(row["layer"], F_CU, "{row}");
+        assert_eq!(row["attrs"][".AperFunction"][0], "SMDPad", "{row}");
+    }
+}
+
+#[test]
+fn query_without_x2_filters_has_empty_lists() {
+    let out = query(&request(&[kicad()]));
+    assert_eq!(out["data"]["x2_absent_layers"], serde_json::json!([]));
+    assert_eq!(out["data"]["x2_unavailable_layers"], serde_json::json!([]));
+}
+
+#[test]
+fn query_x2_filter_cursor_is_bound_to_filter_values() {
+    let mut req = request(&[kicad()]);
+    req.net = strings(&["GND"]);
+    req.limit = 1;
+    let first = query(&req);
+    let cursor = first["data"]["next_cursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_owned();
+    let mut other = req.clone();
+    other.net = strings(&["SIG1"]);
+    other.cursor = Some(cursor.clone());
+    let err = query_err(&other);
+    assert_eq!(err.code, ErrorCode::InvalidArgs);
+    assert_eq!(err.message, "cursor does not match this query");
+    // 同一过滤续读
+    let (collected, _) = all_pages(&req, 1);
+    let mut full = req.clone();
+    full.limit = 1000;
+    assert_eq!(&collected, rows(&query(&full)));
+}
+
+#[test]
+fn query_x2_filter_matches_raw_value_and_outputs_redacted() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("pii.gbr");
+    fs::write(
+        &path,
+        "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.5*%\n\
+         %TO.N,/home/x*%\nD10*\nX0Y0D03*\n%TD*%\nX1000000Y0D03*\nM02*\n",
+    )
+    .expect("write test file");
+    let mut req = request(&[path]);
+    req.net = strings(&["/home/x"]);
+    let out = query(&req);
+    assert_eq!(out["data"]["total"], 1, "{out}");
+    assert_eq!(
+        rows(&out)[0]["attrs"][".N"],
+        serde_json::json!(["<redacted>"])
+    );
+    let redacted = out["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["code"] == "layer_pii_redacted")
+        .count();
+    assert_eq!(redacted, 1, "{out}");
+    // 脱敏后的值不参与匹配
+    req.net = strings(&["<redacted>"]);
+    assert_eq!(query(&req)["data"]["total"], 0);
+}
+
+#[test]
+fn query_x2_filters_deterministic() {
+    let mut req = request(&[kicad()]);
+    req.net = strings(&["GND", "SIG1"]);
+    req.aper_function = strings(&["SMDPad", "ViaDrill"]);
+    assert_eq!(query_text(&req), query_text(&req));
 }

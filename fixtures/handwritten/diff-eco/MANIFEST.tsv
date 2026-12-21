@@ -1,0 +1,18 @@
+path	origin	license	sha256	generator	notes
+rev-a/board-F_Cu.gbr	handwritten	MIT	f2cb0dac5b4e8038f31fd4f617f1192e6b5212f178161bf661d98b2420e67317	-	ECO rev-a top copper: D10 C0.8 pads R1.1 GND, R1.2 SIG, R2.1 SIG, R2.2 GND, U1.1 SIG at (30,10) mm; D11 C0.25 track R1.2 to R2.1 net SIG
+rev-a/board-B_Cu.gbr	handwritten	MIT	4a76bcd088abe70b743cfe7288171aec682401b6bc0cca2c10dc7e51109d3f05	-	ECO rev-a bottom copper: pad J1.1 net A, then after TD a track and a region with net A only (no .P)
+rev-a/board-F_Comp.gbr	handwritten	MIT	8f76184d0960bf3a231cc87e27cd393c1b94a12b38aabc84191fb013e33d762b	-	ECO rev-a component layer: ComponentMain flashes .C R1, R2, U1 at (30,10) mm
+rev-a/board-PTH.drl	handwritten	MIT	e5619dbf0cbc36be9f98722fe62c5e30e88f7bb7502006c95451af39624ad22b	-	ECO rev-a plated drill: T1 C0.4 ComponentDrill at the four R pads, T2 C1.0 ComponentDrill at U1 (30,10) mm
+rev-a/board-NPTH.drl	handwritten	MIT	d75ef2e6bfdb3c9f8f8c2abdfec122f27a6a08f1e87e0dc5dd81c8b82ae951da	-	ECO rev-a non-plated drill: T1 C3.0 at (5,5) mm
+rev-a/board-Edge_Cuts.gbr	handwritten	MIT	594f19fa320fc1fc0a8b44b96b8dbc85d1dcf1df25c0b36d9d292c074e88f55a	-	ECO rev-a profile: closed 50 x 20 mm rectangle
+rev-b/board-F_Cu.gbr	handwritten	MIT	ea727d1581341c65e878587f247009ba05dd532863d9a9c5ecf3ee8043050491	-	ECO rev-b top copper: D10 and D11 swapped (aperture code only), R1.1 net GND to VCC, R2 renumbered R5, U1.1 moved to (30,12) mm
+rev-b/board-B_Cu.gbr	handwritten	MIT	84e200f213fd43bfe11d55600a0ea924f56d194545d543599a05c1f081fffcfb	-	ECO rev-b bottom copper: net A renamed B on pad, track and region; geometry, D codes and object order unchanged (UD-05a net-only change)
+rev-b/board-F_Comp.gbr	handwritten	MIT	a52bbe6b64fb7f102549053bf194b858fd5444ed66acf24294c14b0f3b1fba25	-	ECO rev-b component layer: .C R2 renamed R5, U1 moved to (30,12) mm
+rev-b/board.drl	handwritten	MIT	442f7d034f966a084a6ebdee511335431e9dcb32804a1dd6c10a669e199e1115	-	ECO rev-b merged drill without TF.FileFunction: tools reordered, (12,10) mm resized 0.4 to 0.5, U1 hole moved to (30,12) mm, NPTH merged in by tool TA
+rev-b/board-Edge_Cuts.gbr	handwritten	MIT	594f19fa320fc1fc0a8b44b96b8dbc85d1dcf1df25c0b36d9d292c074e88f55a	-	ECO rev-b profile: unchanged from rev-a
+shift/board-F_Cu.gbr	handwritten	MIT	c826fb830b50fc7e362f5ddb8e2ab58204640956c0dbb71042587b31ba9fe2bf	-	ECO shift: board-F_Cu.gbr of rev-a translated by (+1 mm, +2 mm) (origin offset)
+shift/board-B_Cu.gbr	handwritten	MIT	5b9e24959b81b7530e94fd03bbbc644bea00816d5661b7fee043df67ee328998	-	ECO shift: board-B_Cu.gbr of rev-a translated by (+1 mm, +2 mm) (origin offset)
+shift/board-F_Comp.gbr	handwritten	MIT	c4525701cc8c60ea417cee309228efacd17453464276e365f9bd5d5246a010ec	-	ECO shift: board-F_Comp.gbr of rev-a translated by (+1 mm, +2 mm) (origin offset)
+shift/board-PTH.drl	handwritten	MIT	4f549d98812e640886fa01822625f2616a18c2b5819bae33210c4cdb80406ed6	-	ECO shift: board-PTH.drl of rev-a translated by (+1 mm, +2 mm) (origin offset)
+shift/board-NPTH.drl	handwritten	MIT	4a1b3c2bb659e8b18c4870aba7c6e6d8833f7c35afb1c58c2873f6325a59ed47	-	ECO shift: board-NPTH.drl of rev-a translated by (+1 mm, +2 mm) (origin offset)
+shift/board-Edge_Cuts.gbr	handwritten	MIT	b232c2e2d644d80021dc4d9229224cefb423033dbf69d408dd3753cad9c76fcb	-	ECO shift: board-Edge_Cuts.gbr of rev-a translated by (+1 mm, +2 mm) (origin offset)

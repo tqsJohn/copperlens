@@ -3,11 +3,12 @@
 
 use copperlens_geom::area::area2_checked;
 use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions};
-use copperlens_geom::expand::{Item, ItemOrigin, Shape};
+use copperlens_geom::expand::{Item, ItemKind, ItemOrigin, Shape};
 use copperlens_geom::polygon::{ScaledPoint, SCALE_S};
 use copperlens_geom::precheck::{
     CheckedEngineInput, PrecheckError, PrecheckItem, PRECHECK_BOUND, PRECHECK_ITEMS,
 };
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::diag::Severity;
 use copperlens_model::graphics::{Polarity, SrcPos};
 use copperlens_model::nm::{Nm, Point};
@@ -35,6 +36,9 @@ fn polygon(vertices: &[(i64, i64)]) -> Item {
                 col: 1,
             },
             aperture: None,
+            kind: ItemKind::Flash,
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
     }
 }

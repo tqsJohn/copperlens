@@ -44,6 +44,7 @@ use copperlens_geom::spacing::{
     hole_ownership, outward_deviation, ovf, point_box, scale, scaled, search_limit, shape_polys,
     Core, Deviations, HoleOwnership as Ownership, Overflow, PossibleScan, Prim, Seg, UNBOUNDED2,
 };
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::diag::{AuditCode, DiagId, Diagnostic, ResolveArg, DIAG_OUTPUTS_LISTED_MAX};
 use copperlens_model::drill::{DrillDoc, DrillFunction, Plating, SlotPath};
 use copperlens_model::graphics::{BBox, Polarity, Segment, SrcPos};
@@ -67,6 +68,7 @@ use crate::audit::threshold_spacing::{
     evidence_at, overflow_diag, pair_budget_diag, push_entity, radius_nm, shape_slack, EntityMeta,
     BOOLEAN_HIDDEN_MERGE_POSSIBLE,
 };
+use crate::load::synthetic_kind;
 use crate::measure::area::file_start;
 use crate::measure::config::{D_EMP_NM, SPACING_PAIR_EVAL_MAX};
 use crate::measure::{Candidate, MinTracker};
@@ -528,13 +530,16 @@ fn slot_shapes(path: &SlotPath, width: Nm) -> Vec<Shape> {
 fn hole_item(index: usize, pos: SrcPos, shape: Shape) -> Item {
     Item {
         polarity: Polarity::Dark,
-        shape,
         origin: ItemOrigin {
             object: u32::try_from(index).unwrap_or(u32::MAX),
             instance: 0,
             pos,
             aperture: None,
+            kind: synthetic_kind(&shape),
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
+        shape,
     }
 }
 

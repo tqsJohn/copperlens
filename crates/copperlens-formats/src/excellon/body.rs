@@ -387,6 +387,8 @@ pub(super) struct Exec {
     pub counts: BTreeMap<u32, ToolCounts>,
     pub counts_trusted: bool,
     pub diags: Vec<Diagnostic>,
+    /// 每个单位下成功解码的非零 X / Y 坐标数字串的最大小数位数（见 `DrillDoc::coord_decimals`）。
+    pub coord_decimals: BTreeMap<LengthUnit, u8>,
 }
 
 /// 执行中记录的一把 tool。
@@ -662,7 +664,7 @@ impl<'p> Machine<'p> {
 
     /// 应用本行的 X / Y（绝对替换或在文件网格上累加），返回新位置；格式未定或出错时为 None。
     fn apply_axes(&mut self, x: Option<&[u8]>, y: Option<&[u8]>, pos: SrcPos) -> Option<Point> {
-        let (number, _) = self.grid()?;
+        let (number, unit) = self.grid()?;
         let mut valid = true;
         for (text, is_x) in [(x, true), (y, false)] {
             let Some(text) = text else {
@@ -672,6 +674,15 @@ impl<'p> Machine<'p> {
                 valid = false;
                 continue;
             };
+            if coord::shape(text) != coord::Shape::Zero {
+                // scale ≤ decimal::MAX_DIGITS，转换不会失败；u8::MAX 兜底只会让 diff 容差溢出而被阻断
+                let s = u8::try_from(value.scale).unwrap_or(u8::MAX);
+                self.out
+                    .coord_decimals
+                    .entry(unit)
+                    .and_modify(|d| *d = (*d).max(s))
+                    .or_insert(s);
+            }
             let incremental = self.incremental;
             let axis = if is_x { &mut self.x } else { &mut self.y };
             let result = if incremental {
@@ -689,7 +700,6 @@ impl<'p> Machine<'p> {
         if !valid {
             return None;
         }
-        let (_, unit) = self.grid()?;
         match (self.x.nm(unit), self.y.nm(unit)) {
             (Ok(x), Ok(y)) => Some(Point { x, y }),
             (Err(e), _) | (_, Err(e)) => {
@@ -1249,5 +1259,47 @@ mod tests {
         assert!(matches!(c.center, Some(Center::Radius(b"2.0"))));
         assert!(matches!(parse_stmt(b"X1Y2X3"), StmtKind::Unknown));
         assert!(matches!(parse_stmt(b"X1G85"), StmtKind::Unknown));
+    }
+
+    /// 解析一个 Excellon 文本，返回 DrillDoc.coord_decimals。
+    fn coord_decimals(text: &str) -> BTreeMap<LengthUnit, u8> {
+        use copperlens_model::source::{FormatKind, NameEncoding, SourceFile, SourceFileId};
+        let file = SourceFile {
+            id: SourceFileId(0),
+            path: "mem.drl".to_owned(),
+            raw_name: b"mem.drl".to_vec(),
+            name_encoding: NameEncoding::FileSystem,
+            archive_chain: Vec::new(),
+            sha256: [0; 32],
+            bytes: text.as_bytes().to_vec(),
+            format: Some(FormatKind::Excellon),
+        };
+        let (doc, _) = super::super::parse(&file, &[]);
+        let doc = doc.expect("parse always returns a document");
+        assert!(doc.hits.known().is_some(), "hits are known: {doc:?}");
+        doc.coord_decimals
+    }
+
+    #[test]
+    fn coord_decimals_record_printed_precision() {
+        let body = |unit: &str, coords: &str| {
+            format!("M48\n{unit}\nT1C0.400\n%\nG90\nG05\nT1\n{coords}M30\n")
+        };
+        assert_eq!(
+            coord_decimals(&body("METRIC", "X1.5Y2.25\n")),
+            BTreeMap::from([(LengthUnit::Mm, 2)])
+        );
+        // 全零串不计
+        assert!(coord_decimals(&body("METRIC", "X0Y0\n")).is_empty());
+        // 定长串取格式的小数位
+        assert_eq!(
+            coord_decimals(&body("METRIC,TZ,000.000", "X1000Y1000\n")),
+            BTreeMap::from([(LengthUnit::Mm, 3)])
+        );
+        // M72 之后按英制记
+        assert_eq!(
+            coord_decimals(&body("METRIC", "X1.500Y1.500\nM72\nX0.1234Y0.1234\n")),
+            BTreeMap::from([(LengthUnit::Mm, 3), (LengthUnit::Inch, 4)])
+        );
     }
 }

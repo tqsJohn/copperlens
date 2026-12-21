@@ -8,7 +8,7 @@ use copperlens_model::attrs::FileAttribute;
 use copperlens_model::diag::{Candidate, Chosen, Confidence, DiagId, Diagnostic, Severity};
 use copperlens_model::drill::Plating;
 use copperlens_model::graphics::SrcPos;
-use copperlens_model::layer::{LayerIdentity, LayerRole, RoleClaim};
+use copperlens_model::layer::{FileFunction, LayerIdentity, LayerRole, LayerSide, RoleClaim};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Source, Span};
 use serde_json::{json, Value};
@@ -1211,4 +1211,70 @@ fn invalid_declarations_reported() {
         id("layer_file_function_invalid@board-job.gbrjob:700")
     );
     assert!(err.message.starts_with("gbrjob FileFunction ignored: "));
+}
+
+#[test]
+fn component_layer_file_function_from_declaration() {
+    // X2 元件层：角色仍为 other，file_function() 保留层号与面
+    let path = "assembly-top.gbr";
+    let attrs = [FileAttribute {
+        name: ".FileFunction".to_owned(),
+        fields: ["Component", "L1", "Top"].map(str::to_owned).to_vec(),
+        source: Source::X2Attribute,
+        pos: SrcPos {
+            byte_start: 0,
+            byte_end: 32,
+            line: 1,
+            col: 1,
+        },
+    }];
+    let (claims, diags) = claims_from_file_attrs(path, &attrs);
+    assert!(diags.is_empty(), "{diags:?}");
+    let (layers, diags) = identify_layers(&[gerber(path, claims)], &[]);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::Other));
+    assert_eq!(layers[0].source, Some(Source::X2Attribute));
+    assert_eq!(
+        layers[0].file_function(),
+        Some(FileFunction::Component {
+            index: 1,
+            side: LayerSide::Top
+        })
+    );
+    assert_eq!(serde_json::to_value(&layers[0]).unwrap()["role"], "other");
+
+    // gbrjob 声明同样可取回
+    let job = claim_from_job("Component,L1,Bot", span("board-job.gbrjob", 610)).unwrap();
+    let (layers, _) = identify_layers(&[gerber("assembly-bot.gbr", vec![job])], &[]);
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::Other));
+    assert_eq!(
+        layers[0].file_function(),
+        Some(FileFunction::Component {
+            index: 1,
+            side: LayerSide::Bottom
+        })
+    );
+
+    // user_override 用冒号原文
+    let path = "fab.gbr";
+    let (layers, diags) = identify_layers(
+        &[gerber(path, vec![])],
+        &[layer_role(path, "Component:L2:Bot")],
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::Other));
+    assert_eq!(layers[0].source, Some(Source::UserOverride));
+    assert_eq!(
+        layers[0].file_function(),
+        Some(FileFunction::Component {
+            index: 2,
+            side: LayerSide::Bottom
+        })
+    );
+
+    // 文件名规则识别的层没有 .FileFunction
+    let (layers, _) = identify_layers(&[gerber("board-F_Cu.gbr", vec![])], &[]);
+    assert_eq!(layers[0].source, Some(Source::NamingRule));
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::CopperTop));
+    assert_eq!(layers[0].file_function(), None);
 }

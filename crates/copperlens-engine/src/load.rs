@@ -33,10 +33,10 @@ use copperlens_formats::gerber::GerberImporter;
 use copperlens_formats::importer::Importer;
 use copperlens_formats::{excellon, gerber};
 use copperlens_geom::expand::{
-    expand_layer_metered, ExpandBudget, Expanded, Item, ItemOrigin, Shape, WorkMeter,
+    expand_layer_metered, ExpandBudget, Expanded, Item, ItemKind, ItemOrigin, Shape, WorkMeter,
     PACKAGE_WEIGHT_MAX,
 };
-use copperlens_model::attrs::FileAttribute;
+use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
     assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, LayerCode,
@@ -54,6 +54,7 @@ use serde::Serialize;
 use crate::identify::{self, IdentifyInput};
 use crate::ingest::{ingest_paths, IngestError, DEFAULT_LIMITS};
 use crate::inspect::pii;
+use crate::x2::{collect_layer_x2, LayerX2};
 
 /// 层角色覆盖参数（Gerber 与 Excellon 都适用）。
 const LAYER_ROLE: &str = "layer_role";
@@ -224,13 +225,23 @@ pub fn expand_layers(board: &BoardModel) -> Vec<Option<Expanded>> {
 /// JSON 整数界检查（[`json_range_guard`]）：越界时追加 json_integer_out_of_range，items 为
 /// Blocked。非 Gerber 层与 geometry 为 Blocked 的层为 None。
 pub fn expand_one(layer: &BoardLayer, meter: &mut WorkMeter) -> Option<Expanded> {
+    expand_one_labeled(layer, &layer.path, meter)
+}
+
+/// 与 [`expand_one`] 相同，只是展开与 JSON 整数界检查产生的诊断以 path（而不是 `layer.path`）
+/// 标注：diff 用它给图元来源与诊断加侧前缀。
+pub fn expand_one_labeled(
+    layer: &BoardLayer,
+    path: &str,
+    meter: &mut WorkMeter,
+) -> Option<Expanded> {
     let LayerContent::Gerber(doc) = &layer.content else {
         return None;
     };
     let stream = doc.geometry.known()?;
-    let mut expanded = expand_layer_metered(&layer.path, stream, &ExpandBudget::DEFAULT, meter);
+    let mut expanded = expand_layer_metered(path, stream, &ExpandBudget::DEFAULT, meter);
     let guard = match &expanded.items {
-        ResultValue::Known(items) => json_range_guard(&layer.path, items),
+        ResultValue::Known(items) => json_range_guard(path, items),
         ResultValue::Blocked(_) => None,
     };
     if let Some(diag) = guard {
@@ -318,13 +329,15 @@ fn bbox_in_json_range(b: BBox) -> bool {
     point_in_json_range(b.min) && point_in_json_range(b.max)
 }
 
-/// 一层几何的汇总（inspect 用）：图元包围盒并集、Dark 中心线包围盒与展开诊断。
+/// 一层几何的汇总（inspect 用）：图元包围盒并集、Dark 中心线包围盒、X2 实体与展开诊断。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerGeometry {
     /// 全部图元包围盒的并集（没有图元时为 Known(None)）；展开被阻断时为 Blocked。
     pub bbox: ResultValue<Option<BBox>>,
     /// Dark 图元中心线包围盒的并集（[`dark_centerline_bbox`]）；被阻断或没有 Dark 图元时为 None。
     pub centerline: Option<BBox>,
+    /// 行有效属性派生的 X2 实体（[`collect_layer_x2`]）；展开被阻断时为 None。
+    pub x2: Option<LayerX2>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -335,17 +348,24 @@ pub fn summarize_layers(board: &BoardModel, meter: &mut WorkMeter) -> Vec<Option
         .layers
         .iter()
         .map(|layer| {
+            // 与 expand_one 的前置条件相同：非 Gerber 层与 geometry 为 Blocked 的层不展开、不计费
+            let LayerContent::Gerber(doc) = &layer.content else {
+                return None;
+            };
+            let stream = doc.geometry.known()?;
             let expanded = expand_one(layer, meter)?;
-            let (bbox, centerline) = match &expanded.items {
+            let (bbox, centerline, x2) = match &expanded.items {
                 ResultValue::Known(items) => (
                     ResultValue::Known(items.iter().map(Item::bbox).reduce(BBox::union)),
                     dark_centerline_bbox(items),
+                    Some(collect_layer_x2(&doc.attrs, stream, items)),
                 ),
-                ResultValue::Blocked(ids) => (ResultValue::Blocked(ids.clone()), None),
+                ResultValue::Blocked(ids) => (ResultValue::Blocked(ids.clone()), None, None),
             };
             Some(LayerGeometry {
                 bbox,
                 centerline,
+                x2,
                 diagnostics: expanded.diagnostics,
             })
         })
@@ -906,15 +926,29 @@ pub(crate) fn slot_bbox(path: &SlotPath, diameter: Option<Nm>, pos: SrcPos) -> B
 fn ink_bbox(shape: Shape, pos: SrcPos) -> BBox {
     Item {
         polarity: Polarity::Dark,
-        shape,
         origin: ItemOrigin {
             object: 0,
             instance: 0,
             pos,
             aperture: None,
+            kind: synthetic_kind(&shape),
+            attrs: AttrSetId::EMPTY,
+            block: None,
         },
+        shape,
     }
     .bbox()
+}
+
+/// 不来自 Gerber 展开的合成图元（钻孔、标记、测试样例）的对象种类：按形状取 Stroke → draw、
+/// ArcStroke → arc、Region → region，其余 → flash。展开图元的种类以 ItemOrigin.kind 为准。
+pub(crate) fn synthetic_kind(shape: &Shape) -> ItemKind {
+    match shape {
+        Shape::Stroke { .. } => ItemKind::Draw,
+        Shape::ArcStroke { .. } => ItemKind::Arc,
+        Shape::Region { .. } => ItemKind::Region,
+        Shape::Circle { .. } | Shape::Polygon { .. } | Shape::Group { .. } => ItemKind::Flash,
+    }
 }
 
 /// tool 的显示名："T01"（至少两位）。
@@ -924,7 +958,7 @@ pub(crate) fn tool_label(number: u32) -> String {
 
 /// JSON 中的包围盒 `{"x0":..,"y0":..,"x1":..,"y1":..}`（nm，闭区间）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct BBoxJson {
+pub struct BBoxJson {
     pub x0: Nm,
     pub y0: Nm,
     pub x1: Nm,

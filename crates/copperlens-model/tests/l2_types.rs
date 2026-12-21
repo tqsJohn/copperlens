@@ -343,6 +343,55 @@ fn layer_role_override_colon_syntax() {
 }
 
 #[test]
+fn component_file_function_keeps_index_and_side() {
+    for (text, function) in [
+        (
+            "Component,L1,Top",
+            FileFunction::Component {
+                index: 1,
+                side: LayerSide::Top,
+            },
+        ),
+        (
+            "Component,L2,Bot",
+            FileFunction::Component {
+                index: 2,
+                side: LayerSide::Bottom,
+            },
+        ),
+    ] {
+        let parsed = parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(parsed, function, "{text}");
+        assert_eq!(parsed.role(), LayerRole::Other, "{text}");
+        assert_eq!(parsed.copper_index(), None, "{text}");
+        assert_eq!(parsed.plating(), None, "{text}");
+    }
+    // 不满足 Component,L<n>,Top|Bot 文法的值保持原行为：Other { name: "Component" }
+    for text in [
+        "Component,Top",
+        "Component,L0,Top",
+        "Component",
+        "Component,L1,Inr",
+        "Component,L1,Top,Extra",
+    ] {
+        assert_eq!(
+            parse(text),
+            Ok(FileFunction::Other {
+                name: "Component".to_owned()
+            }),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse_layer_role_override("Component:L2:Bot"),
+        Ok(FileFunction::Component {
+            index: 2,
+            side: LayerSide::Bottom
+        })
+    );
+}
+
+#[test]
 fn attr_table_intern_dedup() {
     let mut table = AttrTable::new();
     assert_eq!(AttrSetId::EMPTY, AttrSetId(0));
@@ -365,6 +414,7 @@ fn attr_table_intern_dedup() {
         [Attribute {
             name: ".AperFunction".to_owned(),
             fields: vec!["SMDPad".to_owned(), "CuDef".to_owned()],
+            undecodable: false,
         }]
     );
     // 属性按名称排序

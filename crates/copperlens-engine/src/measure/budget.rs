@@ -833,6 +833,7 @@ mod tests {
     use copperlens_geom::expand::{Exposure, GroupKey, Item, ItemOrigin, Shape, WorkMeter};
     use copperlens_geom::flatten::{flatten_order, grid_dir};
     use copperlens_geom::polygon::polygonize;
+    use copperlens_model::attrs::AttrSetId;
     use copperlens_model::graphics::{
         ApertureTransform, Arc, ArcDir, Contour, DCode, Polarity, RegionValidity, Segment, SrcPos,
     };
@@ -842,6 +843,7 @@ mod tests {
         admit, fragments, fragments_for, layer_cost, layer_cost_counted, settle,
         shape_vertex_bound, template, template_key, LayerCost, Limits, Refusal, Verdict,
     };
+    use crate::load::synthetic_kind;
     use crate::measure::certificate::{certify_stats, CertStats};
     use crate::measure::config::{
         CERT_WORK_MAX, MEASURE_BYTES_PER_OVERLAY_UNIT, MEASURE_LAYER_BYTES_MAX,
@@ -866,13 +868,16 @@ mod tests {
     fn item(shape: Shape) -> Item {
         Item {
             polarity: Polarity::Dark,
-            shape,
             origin: ItemOrigin {
                 object: 0,
                 instance: 0,
                 pos: pos(),
                 aperture: None,
+                kind: synthetic_kind(&shape),
+                attrs: AttrSetId::EMPTY,
+                block: None,
             },
+            shape,
         }
     }
 

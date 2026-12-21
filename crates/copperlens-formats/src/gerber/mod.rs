@@ -37,7 +37,7 @@
 
 mod aperture_def;
 mod arcs;
-mod attributes;
+pub(crate) mod attributes;
 mod coord;
 mod interp;
 mod lexer;

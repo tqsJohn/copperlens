@@ -99,6 +99,7 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
                     detail: None,
                 }),
                 function: scan.functions.get(&number).copied(),
+                attrs: scan.tool_attrs.get(&number).cloned().unwrap_or_default(),
                 pos: entry.pos,
             };
             (number, tool)
@@ -114,6 +115,7 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
         counts_trusted: exec.counts_trusted,
         file_attrs: scan.file_attrs,
         hints: Vec::new(),
+        coord_decimals: exec.coord_decimals,
     };
     drop(index);
     (Some(doc), diags)

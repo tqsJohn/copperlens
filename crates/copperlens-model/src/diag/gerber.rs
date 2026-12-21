@@ -61,6 +61,8 @@ crate::diag_codes! {
         RegionFlashInvalid => ("gerber_region_flash_invalid", Error, []),
         /// region 内出现属性命令，已忽略该命令。
         RegionAttributeInvalid => ("gerber_region_attribute_invalid", Warning, []),
+        /// 同一属性名同时出现在当前 aperture 字典（TA）与对象字典（TO）中（GS §5.1 要求跨域唯一）；保持现行为：region 与有效属性同名取 TO。
+        AttributeDomainConflict => ("gerber_attribute_domain_conflict", Warning, []),
         /// 文件结束时 SR 未关闭，已隐式关闭。
         StepRepeatUnclosed => ("gerber_step_repeat_unclosed", Warning, []),
         /// AB 内出现 SR、region 内出现 SR / AB、AB 未关闭或开关不成对。

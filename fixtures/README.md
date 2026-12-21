@@ -21,6 +21,34 @@
 - `fixture_codegen.rs` 的漂移检查只覆盖 `generated/{gerber,excellon,packages}`。其他任务需要生成样例时，新建 `generated/<新 set>/` 和自己的生成测试（例如 `crates/<crate>/tests/fixtures_<set>.rs`），不修改 `fixture_codegen.rs`。
 - 需要手写样例时，新建 `handwritten/<新 set>/`。
 
+### handwritten/x2-snapshot
+
+X2 属性快照时机与组合规则的 query 输出层样例（S3 TASK-004，`crates/copperlens/tests/x2_snapshot.rs` 与 `query-x2-*` golden）。
+全部手写、MIT，按语义自行编写，不复制规范示例；FD-03 (9) 的 ECO 包对在 TASK-013 的独立 set `handwritten/diff-eco` 中。
+
+| 文件 | 覆盖 |
+|------|------|
+| `ta-snapshot.gbr` | FD-03 (1)：TA → AD → TA 修改 → AD，已定义的 aperture 不回溯 |
+| `region-ta-to.gbr` | FD-03 (2) + FD-02：region 取 TA ∪ TO、同名取 TO，`gerber_attribute_domain_conflict` |
+| `td-delete.gbr` | FD-03 (3)：`TD.<name>` 只删一项，`TD` 不删 TF |
+| `sr-to.gbr` | FD-03 (4)：SR 内对象的 TO 随每个副本输出 |
+| `block-to.gbr` | FD-03 (5)：AB 块内外 TO（`attrs` / `inner_attrs`） |
+| `region-attr-ignored.gbr` | FD-03 (6)：region 内属性命令被忽略并诊断 |
+| `pads-nets.gbr` | FD-03 (7)：同一焊盘多个 flash、`.N` 多值、保留网络名 `""` 与 `N/C` |
+| `component-top.gbr` | FD-03 (8)：元件层 ComponentMain / `.C` / `.CRot` |
+| `xnc-to.drl` | UD-14：XNC tool 级 TA（含 `.DrillTolerance`）保留，`TO` 被忽略并诊断 |
+
+### handwritten/diff-eco
+
+FD-03 (9) 的 ECO 包对（S3 TASK-013，`crates/copperlens/tests/parity_diff.rs` 与 `diff-eco-*` golden 依赖它们）。
+全部手写、MIT；钻孔 tool 的 `TA.AperFunction` 一律显式写出，钻孔记录只来自孔径 / 孔位变化。
+
+| 目录 | 相对 `rev-a` 的变化 |
+|------|------|
+| `rev-a/` | 基线：顶层铜焊盘 R1 / R2 / U1 与一条走线，底层铜 J1.1 + 走线 + region（网络 A），元件层、PTH / NPTH 钻孔、板框 |
+| `rev-b/` | 顶层铜 D10 / D11 互换（只换 D 码）、R1.1 网络 GND → VCC、R2 改号 R5、U1.1 移到 (30,12) mm；底层铜网络 A 改名 B（几何不变，走线 / region 只改 net 名，UD-05a）；元件层 R2 → R5、U1 移动；钻孔合并为无 `TF.FileFunction` 的 `board.drl`（tool 重排、(12,10) 孔径 0.4 → 0.5、U1 孔移动）；板框不变 |
+| `shift/` | `rev-a` 全部坐标（含板框与钻孔）平移 (+1 mm, +2 mm)，其他不变 |
+
 ## MANIFEST.tsv
 
 每个 set 目录一个，用 TAB 分隔，只用 LF，表头固定：

@@ -6,6 +6,8 @@
 //! 流程：[`load_board`] → [`summarize_layers`]（逐层展开、汇总后立即释放图元，各层共用一个包级
 //! 计数器；只展开，不做布尔与多边形化）→ 板框 → 组装 data。
 //! 无法确定的字段为 null，原因、候选与消歧参数在诊断中；回显的文件文本经 PII 脱敏。
+//! 每层的 X2 计数（网络 / 元件 / 焊盘）在同一次展开中由行有效属性派生（[`crate::x2::collect_layer_x2`]），
+//! 按原始值去重：PII 值在 query 输出中脱敏后可能合并，此时 query 侧按输出值去重会少于 inspect 计数。
 //! flatten_tolerance_nm 为 null（inspect 不离散）。
 
 pub(crate) mod data;

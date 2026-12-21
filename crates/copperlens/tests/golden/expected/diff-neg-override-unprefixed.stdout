@@ -1,0 +1,1 @@
+{"ok":false,"error_code":"invalid_args","message":"argument 'excellon_format' of diff must name a file as old:<path> or new:<path>, got 'board-PTH.drl=metric'","hint":"Check the arguments against `copperlens schema`."}

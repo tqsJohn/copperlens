@@ -4,11 +4,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::collections::BTreeSet;
+
 use copperlens_engine::inspect::run;
+use copperlens_engine::query;
 use copperlens_model::source::FileOverride;
 use copperlens_spec::envelope::success_json;
-use copperlens_spec::request::InspectRequest;
-use serde_json::Value;
+use copperlens_spec::request::{InspectRequest, QueryRequest};
+use serde_json::{json, Value};
 
 fn fixture(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -464,4 +467,80 @@ fn inspect_job_pii_redacted() {
         .map(|c| c["source"].as_str().expect("source"))
         .collect();
     assert!(sources.contains(&"gbrjob"), "{sources:?}");
+}
+
+/// query 指定层全部行（单页足够：kicad-style 每层不足 1000 行）的 .N 去重值。
+fn query_layer_nets(input: &Path, path: &str) -> BTreeSet<String> {
+    let out = query::run(&QueryRequest {
+        inputs: vec![input.to_path_buf()],
+        overrides: Vec::new(),
+        layer: vec![path.to_owned()],
+        role: Vec::new(),
+        bbox: None,
+        aperture: Vec::new(),
+        tool: Vec::new(),
+        net: Vec::new(),
+        component: Vec::new(),
+        pin: Vec::new(),
+        aper_function: Vec::new(),
+        limit: 1000,
+        cursor: None,
+    })
+    .expect("query succeeds");
+    let out: Value =
+        serde_json::from_str(&success_json("query", out).expect("envelope")).expect("JSON");
+    assert!(out["data"]["next_cursor"].is_null(), "{path}: one page");
+    out["data"]["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .flat_map(|row| row["attrs"][".N"].as_array().cloned().unwrap_or_default())
+        .map(|n| n.as_str().expect(".N field").to_owned())
+        .collect()
+}
+
+#[test]
+fn inspect_layer_x2_counts() {
+    let out = inspect(&[fixture("handwritten/x2-snapshot/pads-nets.gbr")]);
+    assert_eq!(
+        layer(&out, "pads-nets.gbr")["x2"],
+        json!({"component_layer": null, "nets": 4, "components": 2, "pads": 3})
+    );
+
+    let out = inspect(&[fixture("handwritten/x2-snapshot/component-top.gbr")]);
+    let top = layer(&out, "component-top.gbr");
+    assert_eq!(top["role"], "other");
+    assert_eq!(
+        top["x2"],
+        json!({"component_layer": {"index": 1, "side": "top"}, "nets": 0, "components": 1, "pads": 0})
+    );
+
+    let kicad = fixture("generated/packages/kicad-style.zip");
+    let out = inspect(std::slice::from_ref(&kicad));
+    let f_cu = "kicad-style.zip!/board-F_Cu.gbr";
+    let nets = query_layer_nets(&kicad, f_cu);
+    assert!(!nets.is_empty(), "F_Cu carries .N");
+    assert_eq!(layer(&out, f_cu)["x2"]["nets"], nets.len(), "{nets:?}");
+    assert_eq!(
+        layer(&out, "kicad-style.zip!/board-Edge_Cuts.gbr")["x2"],
+        json!({"component_layer": null, "nets": 0, "components": 0, "pads": 0})
+    );
+    // Excellon 层没有对象级属性（与 query 的 x2_unavailable_layers 一致）
+    assert!(layer(&out, "kicad-style.zip!/board-PTH.drl")["x2"].is_null());
+}
+
+#[test]
+fn inspect_layer_x2_null_when_geometry_blocked() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // 缺 FS：几何被阻断，x2 为 null
+    let path = write(
+        dir.path(),
+        "nofs.gbr",
+        "%MOMM*%\n%TO.N,GND*%\n%ADD10C,0.1*%\nD10*\nX0Y0D03*\nM02*\n",
+    );
+    let out = inspect(&[path]);
+    let l = &out["data"]["layers"][0];
+    assert_eq!(l["format"], "gerber", "{l}");
+    assert!(l["object_counts"].is_object(), "{l}");
+    assert!(l["x2"].is_null(), "{l}");
 }

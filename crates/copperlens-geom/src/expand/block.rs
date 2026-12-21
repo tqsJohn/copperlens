@@ -4,10 +4,11 @@
 //! （包括块内 region 与 draw 路径），并与块内对象自身的变换复合；LPC 下 flash 时块内全部对象
 //! 极性翻转，逐层传递到嵌套的块。块的嵌套由调用方的显式栈展开，这里只检查深度。
 
+use copperlens_model::attrs::AttrSetId;
 use copperlens_model::decimal::{decimal_to_nm, LengthUnit};
 use copperlens_model::diag::{CommonCode, GeomCode};
 use copperlens_model::graphics::{
-    ApertureTransform, Arc, ArcDir, GraphicsObject, Polarity, StepRepeat,
+    ApertureTransform, Arc, ArcDir, DCode, GraphicsObject, Polarity, StepRepeat,
 };
 use copperlens_model::nm::Point;
 
@@ -29,6 +30,8 @@ pub(super) struct Ctx {
     flip: bool,
     /// 块嵌套深度，顶层为 0。
     depth: u32,
+    /// 最外层块 flash 的 (块 aperture D 码, 该 flash 对象的属性集)；不在块内为 None。
+    pub(super) block: Option<(DCode, AttrSetId)>,
 }
 
 impl Ctx {
@@ -40,6 +43,7 @@ impl Ctx {
             offset: Some(Point::default()),
             flip: false,
             depth: 0,
+            block: None,
         }
     }
 
@@ -112,11 +116,12 @@ impl Ctx {
     }
 }
 
-/// 在上下文 parent 中于 at 处 flash 块 aperture（对象 obj）：返回块内对象的上下文。
+/// 在上下文 parent 中于 at 处 flash 块 aperture（D 码 aperture，对象 obj）：返回块内对象的上下文。
 /// 嵌套深度超过 max_depth 时返回 geom_block_depth_exceeded。
 pub(super) fn expand_block_flash(
     parent: &Ctx,
     obj: &GraphicsObject,
+    aperture: DCode,
     at: Point,
     unit: LengthUnit,
     max_depth: u32,
@@ -154,5 +159,7 @@ pub(super) fn expand_block_flash(
         offset,
         flip: parent.flip != (obj.polarity == Polarity::Clear),
         depth,
+        // 只记录最外层块 flash，嵌套块不覆盖
+        block: parent.block.or(Some((aperture, obj.attrs))),
     })
 }
