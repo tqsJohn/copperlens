@@ -28,14 +28,21 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 rmcp = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 
 [features]
 external-corpus = []
+corpus-validation = []
 
 [[test]]
 name = "external_corpus"
 path = "tests/external_corpus.rs"
 required-features = ["external-corpus"]
+
+[[test]]
+name = "corpus_validation"
+path = "tests/corpus_validation.rs"
+required-features = ["corpus-validation"]
 
 [lints]
 workspace = true
