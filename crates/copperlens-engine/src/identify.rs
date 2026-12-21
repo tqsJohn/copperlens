@@ -19,11 +19,12 @@
 //! 两条声明相容 = role 相同，且 copper_index、plating 相同或至少一方未给出（None）：
 //! 文件名规则不知道底层铜的序号，"B_Cu" 不应与 X2 的 `Copper,L2,Bot` 冲突。
 //!
-//! 板框回退（[`identify_layers_with_job`]，job_has_size = false）：全板没有 Profile 层、恰好
-//! 一个 Gerber 层命中 `copperlens_naming::outline_fallback`（Altium GM1）且该层只有文件名
-//! 声明时，把该层提升为 Profile（weak，confidence low），并报 layer_role_conflict（chosen 为
-//! null）。此时 source / detail / confidence 取自追加在 claims 末尾的回退声明，是“来自最高
-//! 优先级来源”的例外。
+//! 板框回退（[`identify_layers_with_job`]，job_has_size = false）：输入至少两个层文件（与
+//! inspect 板框的单文件豁免一致）、全板没有 Profile 层、恰好一个 Gerber 层命中
+//! `copperlens_naming::outline_fallback`（Altium GM1）且该层只有文件名声明时，把该层提升为
+//! Profile（weak，confidence low），并报 layer_role_conflict（chosen 为 null，resolve_with
+//! 另给拒绝推断的 Other）。此时 source / detail / confidence 取自追加在 claims 末尾的回退
+//! 声明，是“来自最高优先级来源”的例外。
 
 use std::collections::BTreeMap;
 
@@ -147,7 +148,8 @@ pub fn identify_layers(
 /// 同 [`identify_layers`]，另按 job_has_size 决定是否做板框回退。
 ///
 /// job_has_size：gbrjob 同时声明了 SizeX 与 SizeY，且经 JSON 整数界检查后仍为 Some（此时
-/// 板框可由作业文件给出）。为 false 时，若同时满足：① 全板没有 role 为 Profile 的层；
+/// 板框可由作业文件给出）。为 false 时，若同时满足：⓪ 输入至少两个层文件（只有一个层文件时
+/// 不是整板，与 inspect 板框缺失的单文件豁免一致）；① 全板没有 role 为 Profile 的层；
 /// ② 恰好一个 Gerber 输入命中 `copperlens_naming::outline_fallback`；③ 该层 role 为
 /// Other；④ 该层的声明全部来自文件名规则——则把回退声明追加到该层 claims 末尾（保持按
 /// 优先级排列），并把该层提升为 Profile（confidence low、conflicted），另出一条
@@ -473,9 +475,11 @@ fn promote_outline_fallback(
     identities: &mut [LayerIdentity],
     diags: &mut Vec<Diagnostic>,
 ) {
-    if identities
-        .iter()
-        .any(|i| i.role == ResultValue::Known(LayerRole::Profile))
+    // 只有一个层文件时不是整板（同 inspect/outline.rs 的 layer_outline_missing 豁免），不回退
+    if inputs.len() < 2
+        || identities
+            .iter()
+            .any(|i| i.role == ResultValue::Known(LayerRole::Profile))
     {
         return;
     }
@@ -511,9 +515,12 @@ fn promote_outline_fallback(
 }
 
 /// 板框回退的 layer_role_conflict：采用值为末尾的回退声明；它来自文件名规则，chosen 为 null。
+/// resolve_with 在确认推断（Profile:NP）之外另给一条拒绝推断的 Other（只在此处追加，不改
+/// synthesized_value，以免影响其他冲突诊断）。
 fn fallback_diag(path: &str, claims: &[RoleClaim]) -> Diagnostic {
     let fallback = claims.last().expect("the fallback claim is pushed last");
-    let mut diag = conflict_diag(path, claims, RoleValue::of(fallback));
+    let mut diag = conflict_diag(path, claims, RoleValue::of(fallback))
+        .with_resolve(ResolveArg::file_override(LAYER_ROLE, path, "Other"));
     diag.message = format!(
         "no layer is identified as Profile and no gbrjob declares the board size: adopted {} ({}) as an inferred board outline",
         fallback.role.as_str(),

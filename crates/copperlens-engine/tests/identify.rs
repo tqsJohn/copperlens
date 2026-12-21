@@ -1331,7 +1331,37 @@ fn gm1_outline_fallback_promotes_without_profile() {
     assert_eq!(diag.candidates[0].confidence, Confidence::Low);
     assert_eq!(interp(&diag.candidates[1]), [("role", "other")]);
     assert_eq!(diag.candidates[1].confidence, Confidence::Medium);
-    assert_eq!(resolve_values(diag), ["board.GM1=Profile:NP"]);
+    assert_eq!(
+        resolve_values(diag),
+        ["board.GM1=Profile:NP", "board.GM1=Other"]
+    );
+}
+
+/// 只输入一个 GM1 文件时不是整板（同 inspect 板框的单文件豁免）：不回退，保持 Other、无诊断。
+#[test]
+fn gm1_outline_fallback_skipped_for_single_file() {
+    let inputs = [gerber("board.GM1", vec![])];
+    let (layers, diags) = identify_layers_with_job(&inputs, &[], false);
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::Other));
+    assert_eq!(layers[0].detail.as_deref(), Some("altium:GM<n>"));
+    assert_eq!(layers[0].confidence, Confidence::Medium);
+    assert!(!layers[0].conflicted);
+    assert!(layers[0].claims.iter().all(|c| c.detail != "altium:GM1"));
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+/// 同为 tier 3 的 KiCad F_Cu 与 Altium GM<n> 互不相容 → 阻断；阻断层不是 Other，不回退。
+#[test]
+fn gm1_outline_fallback_skipped_when_role_blocked() {
+    let inputs = [
+        gerber("board.GTL", vec![]),
+        gerber("board-F_Cu.GM1", vec![]),
+    ];
+    let (layers, diags) = identify_layers_with_job(&inputs, &[], false);
+    let gm1 = &layers[1];
+    assert!(gm1.role.is_blocked(), "{:?}", gm1.role);
+    assert!(gm1.claims.iter().all(|c| c.detail != "altium:GM1"));
+    assert_eq!(codes(&diags), ["layer_role_ambiguous"]);
 }
 
 #[test]

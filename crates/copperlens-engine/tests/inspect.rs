@@ -576,7 +576,24 @@ fn inspect_layer_recognition_altium_gm1_outline_fallback() {
         conflict[0]["resolve_with"][0]["value"],
         "altium-gm1/board.GM1=Profile:NP"
     );
+    assert_eq!(
+        conflict[0]["resolve_with"][1]["value"],
+        "altium-gm1/board.GM1=Other"
+    );
     assert!(diags(&out, "layer_outline_missing").is_empty());
+}
+
+/// 单独输入一个 GM1 文件（不是整板）：不回退，role 保持 other，且无任何诊断。
+#[test]
+fn inspect_layer_recognition_single_gm1_stays_other() {
+    let out = inspect(&[layer_recognition("altium-gm1").join("board.GM1")]);
+    assert_eq!(out["status"], "ok", "{out}");
+    let layers = out["data"]["layers"].as_array().expect("layers");
+    assert_eq!(layers.len(), 1, "{out}");
+    assert_eq!(layers[0]["role"], "other");
+    assert_eq!(layers[0]["role_detail"], "altium:GM<n>");
+    assert_eq!(layers[0]["conflicted"], false);
+    assert_eq!(out["diagnostics"], json!([]), "{out}");
 }
 
 #[test]
@@ -677,10 +694,9 @@ fn inspect_layer_recognition_eagle9_dotted_names() {
     assert!(diags(&out, "layer_role_unknown").is_empty(), "{out}");
 }
 
-#[test]
-fn inspect_layer_recognition_gm1_job_size_keeps_gbrjob_outline() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let pkg = dir.path().join("pkg");
+/// 把 altium-gm1 样例复制到 dir/pkg，并写入 GeneralSpecs 为 general_specs 的 gbrjob。
+fn gm1_pkg_with_job(dir: &Path, general_specs: &str) -> PathBuf {
+    let pkg = dir.join("pkg");
     fs::create_dir(&pkg).expect("mkdir");
     for name in ["board.GTL", "board.GBL", "board.GM1"] {
         fs::copy(layer_recognition("altium-gm1").join(name), pkg.join(name)).expect("copy fixture");
@@ -688,8 +704,46 @@ fn inspect_layer_recognition_gm1_job_size_keeps_gbrjob_outline() {
     write(
         &pkg,
         "board.gbrjob",
-        "{\n  \"Header\": {\n    \"GenerationSoftware\": {\"Vendor\": \"Test\", \"Application\": \"Test\", \"Version\": \"1\"}\n  },\n  \"GeneralSpecs\": {\n    \"Size\": {\"X\": 50.0, \"Y\": 40.0}\n  }\n}\n",
+        &format!(
+            "{{\n  \"Header\": {{\n    \"GenerationSoftware\": {{\"Vendor\": \"Test\", \"Application\": \"Test\", \"Version\": \"1\"}}\n  }},\n  \"GeneralSpecs\": {general_specs}\n}}\n"
+        ),
     );
+    pkg
+}
+
+/// gbrjob 未同时声明 SizeX 与 SizeY 时仍做 GM1 板框回退：outline 来自 GM1。
+fn assert_gm1_fallback_with_job(general_specs: &str) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = inspect(&[gm1_pkg_with_job(dir.path(), general_specs)]);
+    assert_eq!(out["status"], "ok", "{general_specs}: {out}");
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["source"], "profile_layer", "{general_specs}: {out}");
+    assert_eq!(outline["source_path"], "pkg/board.GM1", "{general_specs}");
+    assert_eq!(
+        layer(&out, "pkg/board.GM1")["role"],
+        "profile",
+        "{general_specs}"
+    );
+    assert!(
+        diags(&out, "layer_outline_missing").is_empty(),
+        "{general_specs}: {out}"
+    );
+}
+
+#[test]
+fn inspect_layer_recognition_gm1_job_without_size_falls_back() {
+    assert_gm1_fallback_with_job("{}");
+}
+
+#[test]
+fn inspect_layer_recognition_gm1_job_size_x_only_falls_back() {
+    assert_gm1_fallback_with_job("{\"Size\": {\"X\": 50.0}}");
+}
+
+#[test]
+fn inspect_layer_recognition_gm1_job_size_keeps_gbrjob_outline() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pkg = gm1_pkg_with_job(dir.path(), "{\"Size\": {\"X\": 50.0, \"Y\": 40.0}}");
 
     let out = inspect(&[pkg]);
     assert_eq!(out["status"], "ok", "{out}");
