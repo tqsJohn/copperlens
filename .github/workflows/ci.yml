@@ -169,7 +169,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
       - run: bash scripts/ci/mcp-inspector-smoke.sh
 
-  # GAP-1（决策 2）：证书端到端延迟守护，参考机 ubuntu-latest，不做降级与并行
+  # GAP-1（决策 2）：证书端到端延迟观测，参考机 ubuntu-latest，不做降级与并行；超预算只告警（ISS-20261218-002）
   perf-c4:
     name: perf-c4
     timeout-minutes: 40
