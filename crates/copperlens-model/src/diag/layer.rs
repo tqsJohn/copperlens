@@ -5,6 +5,10 @@
 crate::diag_codes! {
     pub enum LayerCode {
         /// 不同优先级的来源不一致：采用最高优先级来源的结论，列出全部来源。
+        ///
+        /// 例外（板框回退，见 `copperlens_engine::identify::identify_layers_with_job`）：采用的是
+        /// 优先级最低的推断 Profile（文件名回退声明），chosen 为 null，candidates[0] 为该推断；
+        /// resolve_with 同时给出确认（Profile:NP）与拒绝（Other）。
         RoleConflict => ("layer_role_conflict", Warning, ["layer_role"]),
         /// 同一优先级的来源不一致：层角色被阻断。
         RoleAmbiguous => ("layer_role_ambiguous", Ambiguous, ["layer_role"]),

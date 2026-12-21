@@ -387,6 +387,11 @@ pub struct RoleClaim {
 ///
 /// source / detail / confidence 来自决定该角色的最高优先级来源；conflicted 表示各来源的
 /// 声明不一致（详见诊断）；claims 保留全部来源的声明，按优先级排列。
+///
+/// 例外（板框回退，见 `copperlens_engine::identify::identify_layers_with_job`）：全板没有
+/// Profile 层且 gbrjob 未声明 Size 时，唯一的 Altium GM1 层可被推断为 Profile；此时
+/// source / detail / confidence 取自追加在 claims 末尾、优先级最低的回退声明（naming_rule、
+/// confidence low、conflicted 为 true），不是 claims[0]。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LayerIdentity {
     pub role: ResultValue<LayerRole>,
