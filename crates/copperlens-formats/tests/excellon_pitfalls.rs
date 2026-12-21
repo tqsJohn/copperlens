@@ -979,3 +979,68 @@ fn xnc_object_attribute_is_ignored_with_warning() {
     assert_eq!(doc.tools[&1].diameter, base.tools[&1].diameter);
     assert!(doc.tools[&1].attrs.is_empty());
 }
+
+/// QX2-002：被测 XNC 注释放在 M48 头中、tool 定义之前。
+fn xnc_comment_source(comments: &[&str]) -> SourceFile {
+    let mut text = String::from("M48\nMETRIC,TZ\n");
+    for comment in comments {
+        text.push_str(&format!("; #@! {comment}\n"));
+    }
+    text.push_str("T1C0.300\n%\nT1\nX1.0Y1.0\nM30\n");
+    source("xnc-name.drl", text.as_bytes())
+}
+
+#[test]
+fn xnc_invalid_ta_name_is_ignored_with_warning() {
+    let (doc, diags) = run(
+        &xnc_comment_source(&["TA.Owner someone@example.invalid,x"]),
+        &[],
+    );
+    let diag = only(&diags, "excellon_attribute_name_invalid");
+    assert_eq!(diag.severity, Severity::Warning);
+    assert_eq!(diag.spans[0].line, 3);
+    assert!(!diag.message.contains("someone@example.invalid"), "{}", diag.message);
+    assert!(!diag.message.contains("Owner someone"), "{}", diag.message);
+    assert!(
+        !doc.tools[&1].attrs.iter().any(|a| a.name.starts_with(".Owner")),
+        "{:?}",
+        doc.tools[&1].attrs
+    );
+}
+
+#[test]
+fn xnc_invalid_to_name_message_has_no_raw_name() {
+    let (_, diags) = run(&xnc_comment_source(&["TO.C:\\Users\\placeholder,1"]), &[]);
+    let diag = only(&diags, "excellon_attribute_name_invalid");
+    assert_eq!(diag.severity, Severity::Warning);
+    assert_eq!(diag.spans[0].line, 3);
+    assert!(
+        !codes(&diags).contains(&"excellon_object_attribute_ignored"),
+        "{:?}",
+        codes(&diags)
+    );
+    for d in &diags {
+        assert!(!d.message.contains("placeholder"), "{}", d.message);
+        assert!(!d.message.contains("Users"), "{}", d.message);
+    }
+}
+
+#[test]
+fn xnc_valid_names_are_unchanged() {
+    let (doc, diags) = run(
+        &xnc_comment_source(&["TA.AperFunction,Plated,PTH,ViaDrill", "TO.N,GND"]),
+        &[],
+    );
+    assert!(
+        !codes(&diags).contains(&"excellon_attribute_name_invalid"),
+        "{:?}",
+        codes(&diags)
+    );
+    let diag = only(&diags, "excellon_object_attribute_ignored");
+    assert_eq!(
+        diag.message,
+        "XNC object attribute TO.N is not supported and is ignored; drill holes carry no net, \
+         component or pin attributes"
+    );
+    assert_eq!(doc.tools[&1].plating.value, Plating::Plated);
+}
