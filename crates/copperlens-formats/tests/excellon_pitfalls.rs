@@ -999,10 +999,17 @@ fn xnc_invalid_ta_name_is_ignored_with_warning() {
     let diag = only(&diags, "excellon_attribute_name_invalid");
     assert_eq!(diag.severity, Severity::Warning);
     assert_eq!(diag.spans[0].line, 3);
-    assert!(!diag.message.contains("someone@example.invalid"), "{}", diag.message);
+    assert!(
+        !diag.message.contains("someone@example.invalid"),
+        "{}",
+        diag.message
+    );
     assert!(!diag.message.contains("Owner someone"), "{}", diag.message);
     assert!(
-        !doc.tools[&1].attrs.iter().any(|a| a.name.starts_with(".Owner")),
+        !doc.tools[&1]
+            .attrs
+            .iter()
+            .any(|a| a.name.starts_with(".Owner")),
         "{:?}",
         doc.tools[&1].attrs
     );

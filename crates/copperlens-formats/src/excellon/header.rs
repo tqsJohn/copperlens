@@ -27,6 +27,8 @@ use super::lexer::Line;
 use super::overrides::parse_digits;
 use super::plating::PlatingClaim;
 
+use crate::gerber::attributes::valid_name;
+
 /// 扫描结果。
 #[derive(Debug)]
 pub(super) struct Scan<'a> {
@@ -294,7 +296,9 @@ impl<'a> Scanner<'a, '_> {
     /// `; #@! TF.<name>,<fields>` → FileAttribute；`TA.<name>,<fields>` 记入当前 TA 字典（原值），其中
     /// `TA.AperFunction,Plated|NonPlated,<类型>,ViaDrill|ComponentDrill` 的镀铜与功能作用于随后定义的
     /// tool；`TD` 清空字典与镀铜 / 功能，`TD.<name>` 只删除该项（`TD.AperFunction` 同时清除镀铜与功能）；
-    /// `TO.<name>` 不支持，只发 excellon_object_attribute_ignored（ISS-20261220-019）。
+    /// `TO.<name>` 不支持，只发 excellon_object_attribute_ignored（ISS-20261220-019）。TA / TO 的名称
+    /// （含前导 `.`）按 Gerber 名称文法校验，不合法时整条注释被忽略，发 excellon_attribute_name_invalid，
+    /// message 不回显名称（QX2-002）。
     fn attribute(&mut self, text: &[u8], pos: SrcPos) {
         let Ok(text) = std::str::from_utf8(text) else {
             return;
@@ -326,6 +330,10 @@ impl<'a> Scanner<'a, '_> {
                 pos,
             });
         } else if let Some(attribute) = name.strip_prefix("TA.").filter(|a| !a.is_empty()) {
+            if !valid_name(&name.as_bytes()["TA".len()..]) {
+                self.name_invalid("TA", pos);
+                return;
+            }
             if attribute == "AperFunction" {
                 self.aper_plating = plating.map(|value| (value, pos));
                 self.aper_function = match fields.get(2).map(String::as_str) {
@@ -346,6 +354,10 @@ impl<'a> Scanner<'a, '_> {
             }
             self.aper_attrs.remove(&format!(".{attribute}"));
         } else if let Some(attribute) = name.strip_prefix("TO.").filter(|a| !a.is_empty()) {
+            if !valid_name(&name.as_bytes()["TO".len()..]) {
+                self.name_invalid("TO", pos);
+                return;
+            }
             let message = format!(
                 "XNC object attribute TO.{attribute} is not supported and is ignored; drill holes \
                  carry no net, component or pin attributes"
@@ -355,6 +367,18 @@ impl<'a> Scanner<'a, '_> {
                     .with_span(pos.to_span(self.path)),
             );
         }
+    }
+
+    /// TA / TO 名称不合法：message 只写命令种类与原因，不回显名称（名称可能含个人信息）。
+    fn name_invalid(&mut self, command: &str, pos: SrcPos) {
+        let message = format!(
+            "XNC {command} attribute name does not follow the Gerber name syntax \
+             ([_a-zA-Z$][_a-zA-Z0-9]*); the comment is ignored"
+        );
+        self.out.diags.push(
+            Diagnostic::new(ExcellonCode::AttributeNameInvalid, message)
+                .with_span(pos.to_span(self.path)),
+        );
     }
 
     /// KiCad 的 FORMAT 注释：单位、零省略或 decimal、位数作为声明，incremental 进入增量模式。

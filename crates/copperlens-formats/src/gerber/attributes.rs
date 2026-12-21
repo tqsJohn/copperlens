@@ -88,7 +88,7 @@ fn build(kind: AttrKind, name: &[u8], value: Option<&[u8]>) -> Result<AttrCmd, S
 }
 
 /// 名称：可选的前导 `.`，之后 `[_a-zA-Z$][_a-zA-Z0-9]*`（GS §3.4.5）。
-fn valid_name(name: &[u8]) -> bool {
+pub(crate) fn valid_name(name: &[u8]) -> bool {
     let body = name.strip_prefix(b".").unwrap_or(name);
     match body.split_first() {
         Some((&first, rest)) => {
