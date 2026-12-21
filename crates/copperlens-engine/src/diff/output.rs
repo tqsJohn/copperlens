@@ -739,4 +739,31 @@ mod tests {
         paired.pairs.reverse();
         assert_eq!(one, diff_fingerprint(&a, &b, &paired));
     }
+
+    #[test]
+    fn attribute_change_names_are_redacted() {
+        let change = |name: &str| AttrChange {
+            name: name.to_owned(),
+            old: Some(vec!["1".to_owned()]),
+            new: None,
+            uncertain: false,
+        };
+        let old = obj_ref("a.drl", 1);
+        let mut redactors = Redactors::new();
+        let json = attrs_json(
+            &mut redactors,
+            Some(&old),
+            None,
+            &[change("C:\\Users\\placeholder")],
+        );
+        assert_eq!(json[0].name, "<redacted>");
+        let redactor = redactors.remove("a.drl").expect("a.drl 的脱敏器");
+        assert!(redactor.diagnostic("a.drl").is_some());
+        // 合法名称原样
+        let mut redactors = Redactors::new();
+        let json = attrs_json(&mut redactors, Some(&old), None, &[change(".N")]);
+        assert_eq!(json[0].name, ".N");
+        let redactor = redactors.remove("a.drl").expect("a.drl 的脱敏器");
+        assert!(redactor.diagnostic("a.drl").is_none());
+    }
 }

@@ -513,4 +513,22 @@ mod tests {
         );
         assert!(redactor.diagnostic("a.gbr").is_some());
     }
+
+    #[test]
+    fn redacted_redacts_attribute_names_and_records_span() {
+        let mut redactor = Redactor::default();
+        let span = Span {
+            path: "a.gbr".to_owned(),
+            byte_start: 1,
+            byte_end: 2,
+            line: 1,
+            col: 2,
+        };
+        let attrs = map(&[("someone@example.invalid", &["x"]), (".N", &["GND"])]);
+        assert_eq!(
+            redacted(&attrs, &mut redactor, &span),
+            map(&[("<redacted>", &["x"]), (".N", &["GND"])])
+        );
+        assert!(redactor.diagnostic("a.gbr").is_some());
+    }
 }
