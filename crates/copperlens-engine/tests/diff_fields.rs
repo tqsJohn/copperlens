@@ -779,3 +779,40 @@ fn block_inner_track_attr_change_is_inner_only() {
     assert!(attributes.is_empty(), "{attributes:?}");
     assert_eq!(inner, [attr(".N", &["X"], &["Y"], false)]);
 }
+
+/// 跨单位（mm 4.6 对 inch 2.4）的圆弧、region 圆弧段与近竖直走线 + 矩形 flash（来源 review repro
+/// mat/arc、mat/stroke）：一一匹配，逐对分类全部 Unchanged。
+#[test]
+fn cross_unit_arc_region_stroke_classify_unchanged() {
+    const MM: &str = "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n";
+    const IN: &str = "%FSLAX24Y24*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n";
+    let cases = [
+        (
+            "%ADD10C,0.254*%\nD10*G75*\nX1200Y0D02*\nG02*X1018400Y1017200I1017200J0D01*\nM02*\n",
+            "%ADD10C,0.0100*%\nD10*G75*\nX0Y0D02*\nG02*X401Y400I400J0D01*\nM02*\n",
+        ),
+        (
+            "G75*G36*X1200Y0D02*G02*X1018400Y1017200I1017200J0D01*G01*X1200Y0D01*G37*M02*\n",
+            "G75*G36*X0Y0D02*G02*X401Y400I400J0D01*G01*X0Y0D01*G37*M02*\n",
+        ),
+        (
+            "%ADD10C,0.254*%\nD10*G01*\nX1200Y0D02*\nX0Y5080000D01*\n%ADD11R,0.254X0.508*%\nD11*\n\
+X3000000Y3000000D03*\nM02*\n",
+            "%ADD10C,0.0100*%\nD10*G01*\nX0Y0D02*\nX0Y2000D01*\n%ADD11R,0.0100X0.0200*%\nD11*\n\
+X1181Y1181D03*\nM02*\n",
+        ),
+    ];
+    for (old_body, new_body) in cases {
+        let old = layer_text(Side::Old, &format!("{MM}{old_body}"));
+        let new = layer_text(Side::New, &format!("{IN}{new_body}"));
+        assert_eq!(tol(&old, &new), 1272);
+        let all = classified(&old, &new, Point::default());
+        assert!(
+            all.iter().all(|c| *c
+                == Classified::Unchanged {
+                    aperture_code_only: false
+                }),
+            "{all:#?}"
+        );
+    }
+}

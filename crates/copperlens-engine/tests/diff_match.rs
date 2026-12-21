@@ -612,3 +612,65 @@ fn geometry_round_pairs_equal_attrs_first() {
         .expect("p is matched");
     assert!(changes(&old, &new, p).is_empty());
 }
+
+/// mm 4.6 对 inch 2.4 的同一圆弧（来源 review repro mat/arc）：起止点差 1200 / 140 / 1200 nm（≤ tol
+/// 1272），推导圆心差 2400 nm（≤ 2·tol）。
+const ARC_OLD: &str = "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.254*%\n\
+D10*G75*\nX1200Y0D02*\nG02*X1018400Y1017200I1017200J0D01*\nM02*\n";
+const ARC_NEW: &str = "%FSLAX24Y24*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.0100*%\n\
+D10*G75*\nX0Y0D02*\nG02*X401Y400I400J0D01*\nM02*\n";
+
+/// 两侧一一匹配为 n 个几何层级对（无 removed / added / 歧义）。
+fn assert_all_matched(outcome: &MatchOutcome, n: usize) {
+    let expected: Vec<Matched> = (0..n)
+        .map(|i| Matched {
+            old: i,
+            new: i,
+            tier: Tier::Geometry,
+        })
+        .collect();
+    assert_eq!(outcome.matched, expected, "{outcome:#?}");
+    assert!(
+        outcome.removed.is_empty() && outcome.added.is_empty() && outcome.ambiguous.is_empty(),
+        "{outcome:#?}"
+    );
+}
+
+#[test]
+fn arc_center_is_derived_and_matches_across_units() {
+    let (old, new) = (layer_text(Side::Old, ARC_OLD), layer_text(Side::New, ARC_NEW));
+    assert_eq!(match_tolerance_nm(old.lsb, new.lsb), Some(1272));
+    assert_all_matched(&run(&old, &new), 1);
+}
+
+#[test]
+fn region_arc_center_matches_across_units() {
+    let old = layer_text(
+        Side::Old,
+        "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n\
+G75*G36*X1200Y0D02*G02*X1018400Y1017200I1017200J0D01*G01*X1200Y0D01*G37*M02*\n",
+    );
+    let new = layer_text(
+        Side::New,
+        "%FSLAX24Y24*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n\
+G75*G36*X0Y0D02*G02*X401Y400I400J0D01*G01*X0Y0D01*G37*M02*\n",
+    );
+    assert_eq!(match_tolerance_nm(old.lsb, new.lsb), Some(1272));
+    assert_all_matched(&run(&old, &new), 1);
+}
+
+/// 近竖直走线（来源 review repro mat/stroke）：量化使两侧端点的 (x, y) 序翻转。
+const STROKE_OLD: &str = "%FSLAX46Y46*%%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.254*%\n\
+D10*G01*\nX1200Y0D02*\nX0Y5080000D01*\n%ADD11R,0.254X0.508*%\nD11*\nX3000000Y3000000D03*\nM02*\n";
+const STROKE_NEW: &str = "%FSLAX24Y24*%%MOIN*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.0100*%\n\
+D10*G01*\nX0Y0D02*\nX0Y2000D01*\n%ADD11R,0.0100X0.0200*%\nD11*\nX1181Y1181D03*\nM02*\n";
+
+#[test]
+fn near_vertical_stroke_endpoint_flip_matches() {
+    let (old, new) = (
+        layer_text(Side::Old, STROKE_OLD),
+        layer_text(Side::New, STROKE_NEW),
+    );
+    assert_eq!(match_tolerance_nm(old.lsb, new.lsb), Some(1272));
+    assert_all_matched(&run(&old, &new), 2);
+}
