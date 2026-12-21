@@ -13,15 +13,17 @@
 use std::collections::BTreeSet;
 
 use copperlens_geom::expand::{Exposure, Item, ItemKind, Shape};
+use copperlens_model::aperture::ApertureDef;
 use copperlens_model::board::BoardLayer;
+use copperlens_model::decimal::Decimal;
 use copperlens_model::graphics::{
-    ApertureTransform, Arc, ArcDir, Contour, DCode, GerberDoc, GraphicsStream, Mirror, Polarity,
-    RegionValidity, Segment,
+    ApertureTransform, Arc, ArcDir, Contour, DCode, GerberDoc, GraphicsObject, GraphicsStream,
+    Mirror, ObjectKind, Polarity, RegionValidity, Segment,
 };
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::source::Span;
 
-use super::matcher::Tier;
+use super::matcher::{Tier, Tolerance};
 use super::side::Side;
 use crate::query::shape_name;
 use crate::x2::{aper_function, effective_attrs, has_object_x2, pad_key, AttrMap, EffectiveAttrs};
@@ -77,6 +79,9 @@ pub enum PointKind {
     /// 单侧误差 ≤ LSB + 1 nm，两侧差 ≤ LSB_o + LSB_n + 2 ≤ 2·(⌈½LSB_o + ½LSB_n⌉ + 1)，故上界为
     /// 2·match_tolerance_nm（由 match_tolerance_nm 唯一确定，不另行回显）。
     Center,
+    /// 光圈派生点（flash 的 Polygon 顶点、长圆 flash 的 Stroke 端点、走线矩形笔扫出的 Polygon
+    /// 顶点）：位置 = 直接坐标 ± 光圈尺寸的一半，上界为 match_tol + 2·S·size_tol（DD-MAT3）。
+    ApertureDerived,
 }
 
 /// 几何键（nm，规范形式）。
@@ -99,8 +104,9 @@ pub enum PointKind {
 /// [`key_bytes`] / key_digest）。容差阶段按 point_kinds 与等价顺序比较（[`points_within`] /
 /// [`outline_within`]），因为规范化在量化之后进行，tol 内的扰动可能改变排序结果。
 ///
-/// point_kinds 与 points 等长，记录每个点的容差类别（圆弧圆心为 [`PointKind::Center`]，其余为
-/// Direct）；它不进 [`geo_bytes`]，相等判定也不比较它（与 geo_bytes 相等等价）。
+/// point_kinds 与 points 等长，记录每个点的容差类别（圆弧圆心为 [`PointKind::Center`]，光圈
+/// 派生点为 [`PointKind::ApertureDerived`]，其余为 Direct）；size_class 是尺寸容差阶段的元数据
+/// （[`SizeClass`]）。两者都不进 [`geo_bytes`]，相等判定也不比较它们（与 geo_bytes 相等等价）。
 #[derive(Debug, Clone)]
 pub struct GeoKey {
     pub class: GeoClass,
@@ -110,9 +116,23 @@ pub struct GeoKey {
     pub polarity: Option<Polarity>,
     pub transform: Option<ApertureTransform>,
     pub extra: Vec<u8>,
+    pub size_class: SizeClass,
 }
 
-/// 只比较 [`encode_geo`] 编码的字段（不含 point_kinds），与 [`geo_bytes`] 相等等价。
+/// 尺寸容差元数据（DD-MAT3），不参与相等、不进 [`geo_bytes`]。
+///
+/// - scale：S = ⌈max(1, |LS scale|)⌉。Group 取 GroupKey.transform.scale；其余图元的 LS 已烘焙进
+///   形状，由 [`gerber_objects`] 按层判定：全层（含 SR 与块内）没有数值上 ≠ 1 的 scale → 1；顶层、
+///   非 SR、非块对象 → 该对象的 transform.scale；其余为 None（精确比较）。钻孔为 None；
+/// - parts：Group 的结构化部件（曝光与部件几何键，局部坐标），其余为空。部件的 size 与局部点都按
+///   2·S·size_tol 比较（[`parts_within`]）。
+#[derive(Debug, Clone, Default)]
+pub struct SizeClass {
+    pub scale: Option<i64>,
+    pub parts: Vec<(Exposure, GeoKey)>,
+}
+
+/// 只比较 [`encode_geo`] 编码的字段（不含 point_kinds 与 size_class），与 [`geo_bytes`] 相等等价。
 impl PartialEq for GeoKey {
     fn eq(&self, other: &Self) -> bool {
         self.class == other.class
@@ -126,12 +146,120 @@ impl PartialEq for GeoKey {
 
 impl Eq for GeoKey {}
 
-/// 一个点的容差上界（i128，tol_nm 取 max(0)）：Direct 为 tol，Center 为 2·tol。
-pub fn point_bound(kind: PointKind, tol_nm: i64) -> i128 {
-    let tol = i128::from(tol_nm.max(0));
+/// 一个点的容差上界（i128，容差取 max(0)）：Direct 为 tol，Center 为 2·tol，ApertureDerived 为
+/// tol + 2·S·size_tol（size_tol 或 S 不可得时退化为 tol）。s 为该对的 S（[`pair_scale`]）。
+pub fn point_bound(kind: PointKind, t: &Tolerance, s: Option<i64>) -> i128 {
+    let tol = i128::from(t.point_nm.max(0));
     match kind {
         PointKind::Direct => tol,
         PointKind::Center => 2 * tol,
+        PointKind::ApertureDerived => tol + 2 * size_bound(t, s),
+    }
+}
+
+/// S·size_tol（i128）；size_tol 或 S 不可得时为 0（精确比较）。
+fn size_bound(t: &Tolerance, s: Option<i64>) -> i128 {
+    match (t.size_nm, s) {
+        (Some(st), Some(s)) => i128::from(st.max(0)) * i128::from(s.max(1)),
+        _ => 0,
+    }
+}
+
+/// 一对对象的 S：两侧取 max，任一侧不可得为 None。
+pub fn pair_scale(old: &GeoKey, new: &GeoKey) -> Option<i64> {
+    Some(old.size_class.scale?.max(new.size_class.scale?))
+}
+
+/// S = ⌈max(1, |scale|)⌉（整数运算）；超出 i64 时为 None。
+fn ceil_scale(scale: Decimal) -> Option<i64> {
+    let unit = 10u128.checked_pow(scale.scale)?;
+    i64::try_from(scale.mantissa.unsigned_abs().div_ceil(unit).max(1)).ok()
+}
+
+/// scale 数值上为 1（`%LS1.0` 与 IDENTITY 按表示不相等，须按 mantissa / 10^scale 判定）。
+fn is_unit_scale(scale: Decimal) -> bool {
+    10i128.checked_pow(scale.scale) == Some(scale.mantissa)
+}
+
+/// 对象（含 SR 内）是否都没有数值上 ≠ 1 的 scale。
+fn all_unit_scale(objects: &[GraphicsObject]) -> bool {
+    objects.iter().all(|o| {
+        is_unit_scale(o.transform.scale)
+            && match &o.kind {
+                ObjectKind::StepRepeat(sr) => all_unit_scale(&sr.objects),
+                _ => true,
+            }
+    })
+}
+
+/// 直接尺寸（Circle 直径、Stroke / ArcStroke 线宽、Slot 孔径）在容差内：个数相同且每项
+/// |Δ| ≤ S·size_tol（size_tol 或 S 不可得时精确相等）。
+pub fn size_within(old: &GeoKey, new: &GeoKey, t: &Tolerance) -> bool {
+    let bound = size_bound(t, pair_scale(old, new));
+    old.size_nm.len() == new.size_nm.len()
+        && old
+            .size_nm
+            .iter()
+            .zip(&new.size_nm)
+            .all(|(&a, &b)| gap(Nm(a), Nm(b)) <= bound)
+}
+
+/// Group 部件在容差内（非 Group 两侧部件都为空，恒为 true）：部件数、曝光与每个部件的结构
+/// （[`structure_bytes`]）相同，部件 size 与局部点（试等价顺序）差都 ≤ 2·S·size_tol（size_tol 或
+/// S 不可得时精确相等）。
+pub fn parts_within(old: &GeoKey, new: &GeoKey, t: &Tolerance) -> bool {
+    let bound = 2 * size_bound(t, pair_scale(old, new));
+    let (a, b) = (&old.size_class.parts, &new.size_class.parts);
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((ea, pa), (eb, pb))| {
+            ea == eb
+                && structure_bytes(pa) == structure_bytes(pb)
+                && pa
+                    .size_nm
+                    .iter()
+                    .zip(&pb.size_nm)
+                    .all(|(&x, &y)| gap(Nm(x), Nm(y)) <= bound)
+                && ordered_within(pa, pb, |_| bound)
+        })
+}
+
+/// 容差候选判定：[`size_within`]、[`parts_within`] 与 [`points_within`] 都成立。
+pub fn geo_within(old: &GeoKey, new: &GeoKey, t: &Tolerance) -> bool {
+    size_within(old, new, t) && parts_within(old, new, t) && points_within(old, new, t)
+}
+
+/// 结构字节：class、size 个数、polarity、transform、extra 的结构部分与点数，不含 size 数值、
+/// 点坐标与 Group 部件数值（Group 的 extra 换成各部件的曝光与结构字节）。
+pub fn structure_bytes(geo: &GeoKey) -> Vec<u8> {
+    let mut bytes = geo_bytes(&GeoKey {
+        size_nm: vec![0; geo.size_nm.len()],
+        points: Vec::new(),
+        extra: extra_structure(geo),
+        ..geo.clone()
+    });
+    put_len(&mut bytes, geo.points.len());
+    bytes
+}
+
+/// extra 的结构部分：Group 为部件数 + 每个部件的曝光与 [`structure_bytes`]，其余为 extra 本身
+/// （ArcStroke 的 full_circle、Region 的有效性与段结构都不含数值）。
+fn extra_structure(geo: &GeoKey) -> Vec<u8> {
+    if geo.class != GeoClass::Group {
+        return geo.extra.clone();
+    }
+    let mut out = Vec::new();
+    put_len(&mut out, geo.size_class.parts.len());
+    for (exposure, part) in &geo.size_class.parts {
+        out.push(exposure_tag(*exposure));
+        out.extend(structure_bytes(part));
+    }
+    out
+}
+
+fn exposure_tag(exposure: Exposure) -> u8 {
+    match exposure {
+        Exposure::On => 0,
+        Exposure::Off => 1,
     }
 }
 
@@ -155,24 +283,32 @@ fn rotations(geo: &GeoKey) -> usize {
     }
 }
 
-/// 容差匹配：点数相同，且存在一种 new 的等价顺序，使每个点 i 两坐标差都 ≤
-/// point_bound(old 的类别, tol)（new 已减去 align）。
-pub fn points_within(old: &GeoKey, new: &GeoKey, tol_nm: i64) -> bool {
+/// 点数相同，且存在一种 new 的等价顺序，使每个点 i 两坐标差都 ≤ bound(i)。
+fn ordered_within(old: &GeoKey, new: &GeoKey, bound: impl Fn(usize) -> i128) -> bool {
     let n = old.points.len();
     n == new.points.len()
         && (0..rotations(old)).any(|k| {
             (0..n).all(|i| {
                 let (p, q) = (old.points[i], new.points[(i + k) % n]);
-                let bound = point_bound(kind_at(old, i), tol_nm);
+                let bound = bound(i);
                 gap(p.x, q.x) <= bound && gap(p.y, q.y) <= bound
             })
         })
 }
 
-/// 相对轮廓在容差内：extra 相同、点数相同，且存在一种 new 的等价顺序，使点列平移到各自首点
-/// （old 相对 old[0]，new 相对该顺序下的首点）后每个点 i 两坐标差都 ≤ point_bound(点 i) +
-/// point_bound(首点)（两点都是直接坐标时即 2·tol）。
-pub fn outline_within(old: &GeoKey, new: &GeoKey, tol_nm: i64) -> bool {
+/// 容差匹配：点数相同，且存在一种 new 的等价顺序，使每个点 i 两坐标差都 ≤
+/// point_bound(old 的类别, t, S)（new 已减去 align）。
+pub fn points_within(old: &GeoKey, new: &GeoKey, t: &Tolerance) -> bool {
+    let s = pair_scale(old, new);
+    ordered_within(old, new, |i| point_bound(kind_at(old, i), t, s))
+}
+
+/// 相对轮廓在容差内：extra 的结构部分相同、Group 部件在容差内（[`parts_within`]）、点数相同，且
+/// 存在一种 new 的等价顺序，使点列平移到各自首点（old 相对 old[0]，new 相对该顺序下的首点）后
+/// 每个点 i 两坐标差都 ≤ point_bound(点 i) + point_bound(首点)（直接点即 2·tol，派生点即
+/// 2·tol + 4·S·size_tol）。
+pub fn outline_within(old: &GeoKey, new: &GeoKey, t: &Tolerance) -> bool {
+    let s = pair_scale(old, new);
     let n = old.points.len();
     let rel = |p: Point, base: Point| {
         (
@@ -180,15 +316,16 @@ pub fn outline_within(old: &GeoKey, new: &GeoKey, tol_nm: i64) -> bool {
             i128::from(p.y.0) - i128::from(base.y.0),
         )
     };
-    old.extra == new.extra
+    extra_structure(old) == extra_structure(new)
+        && parts_within(old, new, t)
         && n == new.points.len()
         && (n == 0
             || (0..rotations(old)).any(|k| {
-                let first = point_bound(kind_at(old, 0), tol_nm);
+                let first = point_bound(kind_at(old, 0), t, s);
                 (0..n).all(|i| {
                     let (px, py) = rel(old.points[i], old.points[0]);
                     let (qx, qy) = rel(new.points[(i + k) % n], new.points[k % n]);
-                    let bound = point_bound(kind_at(old, i), tol_nm) + first;
+                    let bound = point_bound(kind_at(old, i), t, s) + first;
                     (px - qx).abs() <= bound && (py - qy).abs() <= bound
                 })
             }))
@@ -237,14 +374,42 @@ pub fn gerber_objects(
         return Vec::new();
     };
     let path = side.label(&layer.path);
+    let unit_scale = all_unit_scale(&stream.objects)
+        && stream.apertures.values().all(|entry| match &entry.def {
+            ApertureDef::Block { objects } => all_unit_scale(objects),
+            _ => true,
+        });
     items
         .iter()
-        .map(|item| gerber_object(&path, doc, stream, item))
+        .map(|item| gerber_object(&path, doc, stream, unit_scale, item))
         .collect()
 }
 
-fn gerber_object(path: &str, doc: &GerberDoc, stream: &GraphicsStream, item: &Item) -> MatchObject {
+/// 非 Group 图元的 S（见 [`SizeClass`]）：unit_scale 为全层没有数值上 ≠ 1 的 scale。
+fn item_scale(stream: &GraphicsStream, unit_scale: bool, item: &Item) -> Option<i64> {
+    if unit_scale {
+        return Some(1);
+    }
     let origin = &item.origin;
+    let object = stream.objects.get(usize::try_from(origin.object).ok()?)?;
+    match (&object.kind, &origin.block) {
+        (ObjectKind::StepRepeat(_), _) | (_, Some(_)) => None,
+        _ => ceil_scale(object.transform.scale),
+    }
+}
+
+fn gerber_object(
+    path: &str,
+    doc: &GerberDoc,
+    stream: &GraphicsStream,
+    unit_scale: bool,
+    item: &Item,
+) -> MatchObject {
+    let origin = &item.origin;
+    let mut geo = shape_key(&item.shape, Some(item.polarity), origin.kind);
+    if geo.class != GeoClass::Group {
+        geo.size_class.scale = item_scale(stream, unit_scale, item);
+    }
     let EffectiveAttrs {
         attrs,
         inner_attrs,
@@ -260,7 +425,7 @@ fn gerber_object(path: &str, doc: &GerberDoc, stream: &GraphicsStream, item: &It
             span: origin.pos.to_span(path),
         },
         kind: Some(origin.kind),
-        geo: shape_key(&item.shape, Some(item.polarity)),
+        geo,
         x2: x2_key(origin.kind, &attrs),
         has_object_x2: has_object_x2(&attrs) || inner_attrs.as_ref().is_some_and(has_object_x2),
         attrs,
@@ -293,16 +458,31 @@ fn x2_key(kind: ItemKind, attrs: &AttrMap) -> Option<X2Key> {
     })
 }
 
-/// 形状的几何键（规范化见 [`GeoKey`]）。
-fn shape_key(shape: &Shape, polarity: Option<Polarity>) -> GeoKey {
-    let key = |class, size_nm, points: Vec<Point>| GeoKey {
-        class,
-        size_nm,
-        point_kinds: vec![PointKind::Direct; points.len()],
-        points,
-        polarity,
-        transform: None,
-        extra: Vec::new(),
+/// 形状的几何键（规范化见 [`GeoKey`]）。kind 为图元种类：Flash 的 Polygon / Stroke 与 Draw 的
+/// Polygon（矩形笔扫出）的点为 [`PointKind::ApertureDerived`]。非 Group 的 size_class.scale 为
+/// None，由 [`gerber_objects`] 填写。
+fn shape_key(shape: &Shape, polarity: Option<Polarity>, kind: ItemKind) -> GeoKey {
+    let key = |class, size_nm, points: Vec<Point>| {
+        let derived = matches!(
+            (kind, class),
+            (ItemKind::Flash, GeoClass::Polygon | GeoClass::Stroke)
+                | (ItemKind::Draw, GeoClass::Polygon)
+        );
+        let point_kind = if derived {
+            PointKind::ApertureDerived
+        } else {
+            PointKind::Direct
+        };
+        GeoKey {
+            class,
+            size_nm,
+            point_kinds: vec![point_kind; points.len()],
+            points,
+            polarity,
+            transform: None,
+            extra: Vec::new(),
+            size_class: SizeClass::default(),
+        }
     };
     match shape {
         Shape::Circle { center, diameter } => {
@@ -344,18 +524,23 @@ fn shape_key(shape: &Shape, polarity: Option<Polarity>) -> GeoKey {
             at,
             parts,
         } => {
+            let parts: Vec<(Exposure, GeoKey)> = parts
+                .iter()
+                .map(|(exposure, part)| (*exposure, shape_key(part, None, kind)))
+                .collect();
             let mut extra = Vec::new();
             put_len(&mut extra, parts.len());
-            for (exposure, part) in parts.iter() {
-                extra.push(match exposure {
-                    Exposure::On => 0,
-                    Exposure::Off => 1,
-                });
-                encode_geo(&shape_key(part, None), &mut extra);
+            for (exposure, part) in &parts {
+                extra.push(exposure_tag(*exposure));
+                encode_geo(part, &mut extra);
             }
             GeoKey {
                 transform: Some(group.transform),
                 extra,
+                size_class: SizeClass {
+                    scale: ceil_scale(group.transform.scale),
+                    parts,
+                },
                 ..key(GeoClass::Group, Vec::new(), vec![*at])
             }
         }
@@ -623,7 +808,7 @@ mod tests {
     }
 
     fn key(shape: &Shape) -> GeoKey {
-        shape_key(shape, Some(Polarity::Dark))
+        shape_key(shape, Some(Polarity::Dark), ItemKind::Flash)
     }
 
     #[test]
@@ -745,11 +930,20 @@ mod tests {
             polarity: Some(Polarity::Dark),
             transform: None,
             extra: Vec::new(),
+            size_class: SizeClass::default(),
         }
     }
 
     fn direct(class: GeoClass, points: &[(i64, i64)]) -> GeoKey {
         geo(class, points, vec![PointKind::Direct; points.len()])
+    }
+
+    /// 只有坐标容差（尺寸容差不可得）。
+    const fn tol(point_nm: i64) -> Tolerance {
+        Tolerance {
+            point_nm,
+            size_nm: None,
+        }
     }
 
     #[test]
@@ -763,24 +957,21 @@ mod tests {
             )
         };
         let old = arc((1_000_000, 0), (0, 0));
-        assert_eq!(point_bound(Direct, 1272), 1272);
-        assert_eq!(point_bound(Center, 1272), 2544);
-        assert!(points_within(
-            &old,
-            &arc((1_000_000, 0), (2544, -2544)),
-            1272
-        ));
-        assert!(!points_within(&old, &arc((1_000_000, 0), (2545, 0)), 1272));
-        assert!(!points_within(&old, &arc((1_001_273, 0), (0, 0)), 1272));
+        let t = tol(1272);
+        assert_eq!(point_bound(Direct, &t, Some(1)), 1272);
+        assert_eq!(point_bound(Center, &t, Some(1)), 2544);
+        assert!(points_within(&old, &arc((1_000_000, 0), (2544, -2544)), &t));
+        assert!(!points_within(&old, &arc((1_000_000, 0), (2545, 0)), &t));
+        assert!(!points_within(&old, &arc((1_001_273, 0), (0, 0)), &t));
     }
 
     #[test]
     fn stroke_matches_in_either_endpoint_order() {
         let old = direct(GeoClass::Stroke, &[(0, 5_080_000), (1200, 0)]);
         let new = direct(GeoClass::Stroke, &[(0, 0), (0, 5_080_000)]);
-        assert!(points_within(&old, &new, 1272));
+        assert!(points_within(&old, &new, &tol(1272)));
         let far = direct(GeoClass::Stroke, &[(0, 0), (0, 5_081_300)]);
-        assert!(!points_within(&old, &far, 1272));
+        assert!(!points_within(&old, &far, &tol(1272)));
     }
 
     const SQUARE: [(i64, i64); 4] = [(0, 0), (10_000, 0), (10_000, 10_000), (5, 10_000)];
@@ -792,23 +983,27 @@ mod tests {
         assert!(points_within(
             &old,
             &direct(GeoClass::Polygon, &SQUARE_PERTURBED),
-            10
+            &tol(10)
         ));
         let mut far = SQUARE_PERTURBED;
         far[1] = (11, 0);
-        assert!(!points_within(&old, &direct(GeoClass::Polygon, &far), 10));
+        assert!(!points_within(
+            &old,
+            &direct(GeoClass::Polygon, &far),
+            &tol(10)
+        ));
     }
 
     #[test]
     fn relative_outline_tries_equivalent_orders() {
         let old = direct(GeoClass::Polygon, &SQUARE);
         let new = direct(GeoClass::Polygon, &SQUARE_PERTURBED);
-        assert!(outline_within(&old, &new, 10));
+        assert!(outline_within(&old, &new, &tol(10)));
         let other = GeoKey {
             extra: vec![1],
             ..new.clone()
         };
-        assert!(!outline_within(&old, &other, 10));
+        assert!(!outline_within(&old, &other, &tol(10)));
     }
 
     #[test]
@@ -858,8 +1053,14 @@ mod tests {
             size_nm: None,
             ..SIZE_TOL
         };
-        assert_eq!(point_bound(PointKind::ApertureDerived, &exact, Some(1)), 1272);
-        assert_eq!(point_bound(PointKind::ApertureDerived, &SIZE_TOL, None), 1272);
+        assert_eq!(
+            point_bound(PointKind::ApertureDerived, &exact, Some(1)),
+            1272
+        );
+        assert_eq!(
+            point_bound(PointKind::ApertureDerived, &SIZE_TOL, None),
+            1272
+        );
 
         let old = flash(&rect(RECT));
         assert!(old

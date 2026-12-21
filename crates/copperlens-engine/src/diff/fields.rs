@@ -3,19 +3,22 @@
 //! [`classify`]（UD-09 / UD-06 / UD-05 B / UD-05a）：
 //!
 //! - 走线 / 圆弧 / region（两侧 kind 都属于 {Draw, Arc, Region}）只比较属性面。它们没有 X2 键、只在
-//!   几何轮匹配，命中即 class / size / polarity / extra 相同、各点在 tol 内、transform 为 None，
+//!   几何轮匹配，命中即 class / polarity / extra 相同、线宽与各点在容差内、transform 为 None，
 //!   故 geometry / aperture / transform / polarity 恒为 None；几何变化只体现为 removed + added 与
 //!   层 XOR（逐 net XOR 见 ISS-20261220-016），属性变化（如只改 .N）体现为只含 attributes /
 //!   inner_attributes 的 Modified；D 码不同只计 aperture_code_only；
 //! - 其余对象（flash，及两侧种类不一致的几何轮配对，例如矩形光圈 flash 与零长度走线都生成
 //!   Polygon）逐字段比较：
-//!   - geometry：class、size_nm；outline_changed = ![`outline_within`]：extra 不同，或任一等价顺序
-//!     （Stroke 两种端点顺序、Polygon 全部循环旋转，与 matcher 候选边同一判定）下点列平移到首点后
-//!     都有一点任一坐标差超过 point_bound(该点) + point_bound(首点)（矩形 / 多边形光圈的轮廓没有
-//!     size_nm，只能由相对点列看出；两侧之差直接坐标不超过 tol、圆弧圆心不超过 2·tol，相对坐标
-//!     误差不超过两点上界之和，直接点即 2·tol）；moved 只在 X2 层级判定：(new.center − align) 与
-//!     old.center 任一坐标差 > point_bound(Direct, tol) = tol（几何层级位置是键的一部分，moved 恒为
-//!     false）；
+//!   - geometry：class；size_nm 按 [`size_within`]（|Δ| ≤ S·size_tol，size_tol 或 S 不可得时精确，
+//!     DD-MAT3）；outline_changed = ![`outline_within`]：extra 的结构部分不同、Group 部件超出
+//!     2·S·size_tol，或任一等价顺序（Stroke 两种端点顺序、Polygon 全部循环旋转，与 matcher 候选边
+//!     同一判定）下点列平移到首点后都有一点任一坐标差超过 point_bound(该点) + point_bound(首点)
+//!     （矩形 / 多边形光圈的轮廓没有 size_nm，只能由相对点列看出；两侧之差直接坐标不超过 tol、
+//!     圆弧圆心不超过 2·tol、光圈派生点不超过 tol + 2·S·size_tol，相对坐标误差不超过两点上界之和：
+//!     直接点即 2·tol，派生点即 2·tol + 4·S·size_tol）；moved 只在 X2 层级判定：(new.center −
+//!     align) 与 old.center 任一坐标差 > point_bound(Direct) = tol（几何层级位置是键的一部分，moved
+//!     恒为 false）。非对称宏的 center 取包围盒中心，部件按尺寸容差放宽后包围盒中心最多再偏
+//!     S·size_tol，moved 不为此放宽（已知限制）；
 //!   - aperture：两侧都有 D 码且规范几何（class、size_nm、outline）不同 → (D<old>, D<new>)；规范几何
 //!     相同而只有 D 码不同不算修改，只计 aperture_code_only；
 //!   - transform：只对 Group 比较 geom 已规范化的 GroupKey.transform（DD-23，%LS1.0 与恒等相等），
@@ -43,9 +46,9 @@ use copperlens_model::graphics::{ApertureTransform, Mirror, Polarity};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::source::Span;
 
-use super::matcher::Tier;
+use super::matcher::{Tier, Tolerance};
 use super::objects::{
-    attribute_changes, outline_within, point_bound, AttrChange, MatchObject, PointKind,
+    attribute_changes, outline_within, point_bound, size_within, AttrChange, MatchObject, PointKind,
 };
 use crate::inspect::pii;
 use crate::x2::AttrMap;
@@ -96,13 +99,13 @@ pub enum Classified {
     },
 }
 
-/// 比较一个匹配对（规则见模块文档）。tier 为该对的匹配层级（`Matched.tier`），tol_nm 与 align
-/// 与匹配时相同。
+/// 比较一个匹配对（规则见模块文档）。tier 为该对的匹配层级（`Matched.tier`），tol（坐标与光圈
+/// 尺寸容差）与 align 与匹配时相同。
 pub fn classify(
     old: &MatchObject,
     new: &MatchObject,
     tier: Tier,
-    tol_nm: i64,
+    tol: &Tolerance,
     align: Point,
 ) -> Classified {
     let key = match tier {
@@ -131,7 +134,7 @@ pub fn classify(
         ),
     };
     if !(is_track_like(old.kind) && is_track_like(new.kind)) {
-        compare_geometry(&mut changes, old, new, tier, tol_nm, align);
+        compare_geometry(&mut changes, old, new, tier, tol, align);
     }
     if changes.is_empty() {
         let aperture_code_only =
@@ -164,14 +167,14 @@ fn compare_geometry(
     old: &MatchObject,
     new: &MatchObject,
     tier: Tier,
-    tol_nm: i64,
+    tol: &Tolerance,
     align: Point,
 ) {
     let (o, n) = (&old.geo, &new.geo);
     let class = (o.class != n.class).then(|| (old.r.shape.to_owned(), new.r.shape.to_owned()));
-    let size_nm = (o.size_nm != n.size_nm).then(|| (o.size_nm.clone(), n.size_nm.clone()));
-    let outline_changed = !outline_within(o, n, tol_nm);
-    let moved = tier == Tier::X2 && moved(old.center, new.center, align, tol_nm);
+    let size_nm = (!size_within(o, n, tol)).then(|| (o.size_nm.clone(), n.size_nm.clone()));
+    let outline_changed = !outline_within(o, n, tol);
+    let moved = tier == Tier::X2 && moved(old.center, new.center, align, tol);
     let reshaped = class.is_some() || size_nm.is_some() || outline_changed;
     if reshaped || moved {
         changes.geometry = Some(GeometryChange {
@@ -196,11 +199,11 @@ fn compare_geometry(
     }
 }
 
-/// (new − align) 与 old 任一坐标差 > point_bound(Direct, tol)（center 按直接坐标处理；i128，
-/// 不溢出）。
-fn moved(old: Point, new: Point, align: Point, tol_nm: i64) -> bool {
+/// (new − align) 与 old 任一坐标差 > point_bound(Direct) = tol.point_nm（center 按直接坐标处理；
+/// i128，不溢出）。
+fn moved(old: Point, new: Point, align: Point, tol: &Tolerance) -> bool {
     let off = |o: Nm, n: Nm, a: Nm| (i128::from(n.0) - i128::from(a.0) - i128::from(o.0)).abs();
-    let tol = point_bound(PointKind::Direct, tol_nm);
+    let tol = point_bound(PointKind::Direct, tol, None);
     off(old.x, new.x, align.x) > tol || off(old.y, new.y, align.y) > tol
 }
 

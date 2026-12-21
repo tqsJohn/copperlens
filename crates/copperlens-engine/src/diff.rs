@@ -23,8 +23,9 @@
 //!   展开（层对内先 old 后 new；未配对与 Blocked 层对的层也展开，用于行计数与 skipped 判定）；钻孔层
 //!   （Excellon、角色为 drill 的 Gerber 与未解析层）只进钻孔池，Gerber 格式钻孔层在全部层对之后按
 //!   path 字节序展开；
-//! - 两侧都展开成功的 Paired 层对：匹配（容差由两侧坐标格式得出，不可得 → 该层对记录 Blocked）、
-//!   分字段比较，未变的对计入 unchanged，其余为记录；一侧 skipped（或未解析）时另一侧的行计入
+//! - 两侧都展开成功的 Paired 层对：匹配（容差由两侧坐标格式得出，不可得 → 该层对记录 Blocked；
+//!   光圈尺寸容差由两侧 AD 小数位与 FS 小数位得出，见 [`matcher::aperture_lsb`]，不可得时尺寸精确
+//!   比较）、分字段比较，未变的对计入 unchanged，其余为记录；一侧 skipped（或未解析）时另一侧的行计入
 //!   layer_rows.blocked 并发 diff_layer_geometry_blocked；Paired 的另一侧是钻孔层时、以及 Added /
 //!   Removed 层对，本侧全部行为 added / removed 记录（geometry 层级、几何键）；Blocked 层对的行计入
 //!   blocked；
@@ -73,7 +74,9 @@ use self::drill::{classify_hole, diff_pools, pool_sides, DrillClassified, PoolIn
 use self::fields::{
     classify, detect_origin_offset, offset_diagnostic, same_coordinates_check, Classified,
 };
-use self::matcher::{gerber_lsb, match_objects, match_tolerance_nm, MatchInput, Tier};
+use self::matcher::{
+    aperture_lsb, gerber_lsb, match_objects, match_tolerance_nm, MatchInput, Tier, Tolerance,
+};
 use self::objects::{gerber_objects, key_bytes, MatchObject};
 use self::output::{
     diff_fingerprint, sort_records, DiffData, DrillPoolJson, LayerPairJson, LayerRowsJson,
@@ -679,12 +682,20 @@ impl<'a> Compare<'a> {
             return false;
         };
         out.json.match_tolerance_nm = Some(tol);
+        let size_tol = aperture_lsb(od)
+            .zip(aperture_lsb(nd))
+            .and_then(|(a, b)| match_tolerance_nm(a, b));
+        let tolerance = Tolerance {
+            point_nm: tol,
+            size_nm: size_tol,
+        };
         let old_objects = gerber_objects(Side::Old, ol, od, old_items);
         let new_objects = gerber_objects(Side::New, nl, nd, new_items);
         let outcome = match match_objects(&MatchInput {
             old: &old_objects,
             new: &new_objects,
             tol_nm: tol,
+            size_tol_nm: size_tol,
             align: self.align,
             old_path: &olabel,
             new_path: &nlabel,
@@ -707,7 +718,7 @@ impl<'a> Compare<'a> {
         let (mut unchanged, mut aperture_code_only) = (0u64, 0u64);
         for m in &outcome.matched {
             let (o, n) = (&old_objects[m.old], &new_objects[m.new]);
-            match classify(o, n, m.tier, tol, self.align) {
+            match classify(o, n, m.tier, &tolerance, self.align) {
                 Classified::Unchanged {
                     aperture_code_only: code_only,
                 } => {

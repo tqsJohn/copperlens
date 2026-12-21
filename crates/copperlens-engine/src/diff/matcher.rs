@@ -9,9 +9,11 @@
 //!    对，再消去几何键与钻孔孔径相同的对（各按 ObjRef 序配对）；剩 (1, 1) → matched，只剩一侧 →
 //!    removed / added，其余 → 歧义组 + diff_match_ambiguous；
 //! 4. 几何轮：其余对象（每个对象只参与一次）按几何键完全相同分组，同样两遍消去（钻孔孔径不进
-//!    分组键，但两遍都要求孔径相等：同孔心不同孔径的孔不按 ObjRef 序硬配）；剩余对象按
-//!    (class, size, polarity, transform, extra, 点数) 相同且每个点两坐标差都 ≤ 该点的容差上界
-//!    （[`points_within`]：直接坐标 tol，圆弧圆心 2·tol）建候选二部图，连通分量 (1, 1) → matched，
+//!    分组键，但两遍都要求孔径相等：同孔心不同孔径的孔不按 ObjRef 序硬配）；剩余对象按结构
+//!    （[`structure_bytes`]：class、size 个数、polarity、transform、extra 的结构部分与点数，不含
+//!    size 数值与 Group 部件数值）相同、且 [`geo_within`]（直接尺寸 ≤ S·size_tol、Group 部件
+//!    ≤ 2·S·size_tol、每个点两坐标差 ≤ 该点的容差上界：直接坐标 tol，圆弧圆心 2·tol，光圈派生点
+//!    tol + 2·S·size_tol）建候选二部图，连通分量 (1, 1) → matched，
 //!    只有一侧 → removed / added，其余 → 歧义组。几何键的点序规范化（Stroke 端点排序、Polygon
 //!    最小顶点旋转）在量化之后进行，tol 内扰动可能改变顺序，故候选边对等价顺序试配：Stroke 两种
 //!    端点顺序、Polygon 全部循环旋转；分桶锚点取与顺序无关的 (min x, min y)；
@@ -25,10 +27,20 @@
 //! 容差（UD-08）：tol = ½·LSB_old + ½·LSB_new + 两侧 nm 舍入各 ½，向上取整到 nm。圆弧圆心
 //! （ArcStroke 的 points[2]、region 圆弧段的 center）是推导量（量化起点 + 量化 I/J），两侧差可达
 //! LSB_o + LSB_n + 2，按 tol_center = 2·tol 比较（DD-COR4，推导见 [`super::objects::PointKind`]）。
+//!
+//! 光圈尺寸容差（DD-MAT3）：size_tolerance_nm = match_tolerance_nm(ap_lsb_o, ap_lsb_n)，ap_lsb 见
+//! [`aperture_lsb`]（AD 长度型参数打印小数位与 FS 小数位取细者）。S = ⌈max(1, |LS scale|)⌉（两侧取
+//! max，取法见 [`super::objects::SizeClass`]）。直接尺寸（Circle 直径、Stroke / ArcStroke 线宽）按
+//! S·size_tol；光圈派生点（flash 的 Polygon 顶点、长圆 flash 的 Stroke 端点、矩形笔扫出的 Polygon
+//! 顶点）按 tol + 2·S·size_tol；Group 部件的 size 与局部点按 2·S·size_tol，at 按 tol。
+//! size_tolerance_nm 不可得（单位、格式或几何 Blocked）或 S 不可得（实际 scale ≠ 1 而拿不到）时，
+//! 这些量精确比较，派生点退化为 tol。精确键（geo_bytes / key_bytes / key_digest）不变。
 
 use std::collections::BTreeMap;
 
+use copperlens_model::aperture::{ApertureDef, ApertureHole};
 use copperlens_model::decimal::nm_per_unit;
+use copperlens_model::decimal::Decimal;
 use copperlens_model::diag::{
     Candidate, CommonCode, Confidence, Diagnostic, DiffCode, DIAG_OUTPUTS_LISTED_MAX,
 };
@@ -37,8 +49,8 @@ use copperlens_model::nm::{Nm, Point};
 use copperlens_model::source::Span;
 
 use super::objects::{
-    geo_bytes, key_bytes, point_bound, points_within, same_attributes, GeoKey, MatchObject,
-    PointKind, X2Key,
+    geo_bytes, geo_within, key_bytes, pair_scale, point_bound, same_attributes, structure_bytes,
+    GeoKey, MatchObject, PointKind, X2Key,
 };
 use super::side::Side;
 use crate::x2::net_values;
@@ -101,6 +113,54 @@ pub fn gerber_lsb(doc: &GerberDoc) -> Option<Lsb> {
     })
 }
 
+/// 光圈尺寸的 LSB（DD-MAT3）：Known{单位 nm，D_ap}，D_ap = max(该层所有 AD 长度型参数打印
+/// 小数位的最大值, FS 小数位)。长度型参数：C / R / O 的尺寸、P 的外径、标准光圈的孔、宏调用的
+/// 全部实参（P 的顶点数与旋转、%AM 宏体内的常量不计）；块光圈没有长度参数。没有长度型参数时
+/// D_ap = FS 小数位（FS 下限防止导出器省略尾随零时 LSB 过粗而漏报）。format、units 或 geometry
+/// 为 Blocked 时 None。
+pub fn aperture_lsb(doc: &GerberDoc) -> Option<Lsb> {
+    let format = doc.format.known()?;
+    let unit = doc.units.known()?;
+    let stream = doc.geometry.known()?;
+    let hole = |h: &Option<ApertureHole>| -> Vec<Decimal> {
+        match h {
+            None => Vec::new(),
+            Some(ApertureHole::Round { diameter }) => vec![*diameter],
+            Some(ApertureHole::Rect { x, y }) => vec![*x, *y],
+        }
+    };
+    let digits = stream
+        .apertures
+        .values()
+        .flat_map(|entry| match &entry.def {
+            ApertureDef::Circle { diameter, hole: h } => [vec![*diameter], hole(h)].concat(),
+            ApertureDef::Rect { x, y, hole: h } | ApertureDef::Obround { x, y, hole: h } => {
+                [vec![*x, *y], hole(h)].concat()
+            }
+            ApertureDef::Polygon {
+                outer_diameter,
+                hole: h,
+                ..
+            } => [vec![*outer_diameter], hole(h)].concat(),
+            ApertureDef::Macro { params, .. } => params.clone(),
+            ApertureDef::Block { .. } => Vec::new(),
+        })
+        .map(|d| d.scale)
+        .fold(u32::from(format.dec_digits), u32::max);
+    Some(Lsb::Known {
+        unit_nm: i64::try_from(nm_per_unit(*unit)).ok()?,
+        dec_digits: u8::try_from(digits).ok()?,
+    })
+}
+
+/// 一个层对的容差：point_nm 为 match_tolerance_nm，size_nm 为 size_tolerance_nm（None → 直接
+/// 尺寸、光圈派生点的尺寸分量与 Group 部件精确比较）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tolerance {
+    pub point_nm: i64,
+    pub size_nm: Option<i64>,
+}
+
 /// 两个 LSB 中较大者：Exact 最小；Known 之间比较 u_a·10^{d_b} 与 u_b·10^{d_a}（相等取 a）。
 /// i128 运算溢出时为 None。
 pub fn lsb_max(a: Lsb, b: Lsb) -> Option<Lsb> {
@@ -116,12 +176,14 @@ pub fn lsb_max(a: Lsb, b: Lsb) -> Option<Lsb> {
     }
 }
 
-/// 一个层对的匹配输入。tol_nm ≥ 0；old_path / new_path 为带侧前缀的层 path（诊断 span 用）。
+/// 一个层对的匹配输入。tol_nm ≥ 0；size_tol_nm 为光圈尺寸容差（钻孔池为 None）；old_path /
+/// new_path 为带侧前缀的层 path（诊断 span 用）。
 #[derive(Debug, Clone, Copy)]
 pub struct MatchInput<'a> {
     pub old: &'a [MatchObject],
     pub new: &'a [MatchObject],
     pub tol_nm: i64,
+    pub size_tol_nm: Option<i64>,
     pub align: Point,
     pub old_path: &'a str,
     pub new_path: &'a str,
@@ -501,20 +563,28 @@ impl Matcher<'_> {
         }
     }
 
-    /// 容差候选二部图的连通分量（成员按输入顺序）。边：兼容类相同且 [`points_within`]（按点的
+    /// 容差候选二部图的连通分量（成员按输入顺序）。边：兼容类相同且 [`geo_within`]（按点的
     /// 容差类别、试等价顺序）；以与点顺序无关的锚点 (min x, min y) 所在网格分桶，边长 = 这些
-    /// 对象用到的最大点容差 + 1，只比较相邻 3 × 3 个桶（点集一一对应且各点差 ≤ 最大点容差时，
-    /// 两侧 min x / min y 之差也 ≤ 最大点容差）。
+    /// 对象用到的最大点容差（含光圈派生点上界，按各自的 S；一对的 S 取两侧 max，不超过两者
+    /// 中较大的上界）+ 1，只比较相邻 3 × 3 个桶（点集一一对应且各点差 ≤ 最大点容差时，两侧
+    /// min x / min y 之差也 ≤ 最大点容差）。
     fn components(&self, olds: &[usize], news: &[usize]) -> Vec<(Vec<usize>, Vec<usize>)> {
-        let tol_nm = self.input.tol_nm;
+        let t = Tolerance {
+            point_nm: self.input.tol_nm,
+            size_nm: self.input.size_tol_nm,
+        };
         let geos = || {
             let old = olds.iter().map(|&i| &self.old_obj(i).geo);
             old.chain(news.iter().map(|&j| &self.new_geo[j]))
         };
         let cell = geos()
-            .flat_map(|geo| geo.point_kinds.iter())
-            .map(|&kind| point_bound(kind, tol_nm))
-            .fold(point_bound(PointKind::Direct, tol_nm), i128::max)
+            .flat_map(|geo| {
+                let s = pair_scale(geo, geo);
+                geo.point_kinds
+                    .iter()
+                    .map(move |&kind| point_bound(kind, &t, s))
+            })
+            .fold(point_bound(PointKind::Direct, &t, None), i128::max)
             + 1;
         let anchor = |geo: &GeoKey| {
             let min = |axis: fn(&Point) -> i64| geo.points.iter().map(axis).min().unwrap_or(0);
@@ -544,7 +614,7 @@ impl Matcher<'_> {
                         continue;
                     };
                     for &a in bucket {
-                        if points_within(&self.old_obj(olds[a]).geo, geo, self.input.tol_nm) {
+                        if geo_within(&self.old_obj(olds[a]).geo, geo, &t) {
                             dsu.union(a, olds.len() + b);
                         }
                     }
@@ -568,14 +638,10 @@ impl Matcher<'_> {
     }
 }
 
-/// 兼容类的规范字节：几何键去掉点坐标、追加点数。
-fn compat_bytes(geo: &GeoKey) -> Vec<u8> {
-    let mut bytes = geo_bytes(&GeoKey {
-        points: Vec::new(),
-        ..geo.clone()
-    });
-    bytes.extend((geo.points.len() as u64).to_le_bytes());
-    bytes
+/// 兼容类的规范字节：几何键的结构字节（[`structure_bytes`]：去掉点坐标、size 数值与 Group 部件
+/// 数值，保留 class / polarity / transform / extra 的结构部分与点数）。
+pub(crate) fn compat_bytes(geo: &GeoKey) -> Vec<u8> {
+    structure_bytes(geo)
 }
 
 /// 并查集（确定：合并时较小的根作为新根）。
@@ -610,7 +676,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::diff::objects::{GeoClass, ObjRef, PointKind};
+    use crate::diff::objects::{GeoClass, ObjRef, PointKind, SizeClass};
     use crate::x2::AttrMap;
 
     const fn mm(d: u8) -> Lsb {
@@ -649,6 +715,7 @@ mod tests {
                 polarity: None,
                 transform: None,
                 extra: Vec::new(),
+                size_class: SizeClass::default(),
             },
             x2: None,
             has_object_x2: false,
@@ -684,6 +751,7 @@ mod tests {
                 old: &old,
                 new: &new,
                 tol_nm,
+                size_tol_nm: None,
                 align: Point::default(),
                 old_path: "old:top.gbr",
                 new_path: "new:top.gbr",

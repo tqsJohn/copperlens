@@ -57,7 +57,8 @@ use super::matcher::{
     gerber_lsb, lsb_max, match_objects, match_tolerance_nm, AmbiguousGroup, Lsb, MatchInput, Tier,
 };
 use super::objects::{
-    attribute_changes, gerber_objects, AttrChange, GeoClass, GeoKey, MatchObject, ObjRef, PointKind,
+    attribute_changes, gerber_objects, AttrChange, GeoClass, GeoKey, MatchObject, ObjRef,
+    PointKind, SizeClass,
 };
 use super::side::{IdMap, Side};
 use crate::x2::drill_attrs;
@@ -312,6 +313,7 @@ fn drill_geo(class: GeoClass, size_nm: Vec<i64>, points: Vec<Point>) -> GeoKey {
         polarity: None,
         transform: None,
         extra: Vec::new(),
+        size_class: SizeClass::default(),
     }
 }
 
@@ -831,6 +833,8 @@ impl Ctx<'_> {
             old: &old.objects,
             new: &new.objects,
             tol_nm: tol,
+            // 钻孔孔径比较保持现状（不在 MAT-003 范围）
+            size_tol_nm: None,
             align,
             old_path: &old_path,
             new_path: &new_path,
@@ -937,6 +941,7 @@ fn cross_pairs(
         old: &old_objects,
         new: &new_objects,
         tol_nm: tol,
+        size_tol_nm: None,
         align,
         old_path: "",
         new_path: "",
