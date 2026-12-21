@@ -187,3 +187,18 @@ jobs:
       - run: bash scripts/ci/measure-adversarial.sh target/release/copperlens
       # BP4-001、ISS-20261218-017：pkg6 / pkgp / pkg8 在包级上限 P(n) 下每层都 certified（不检查墙钟）
       - run: bash scripts/ci/measure-package.sh target/release/copperlens
+
+  # copperlens-corpus 外部语料 L1 / L2 阻断验证（pin 只在 fixtures/external/copperlens-corpus/pin.tsv 登记）。
+  # 板文件只拉到 gitignored 缓存；不缓存语料、不上传 CI 产物（share-alike 再分发风险）；wall time 只作度量
+  corpus:
+    name: corpus
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+      - run: bash scripts/fixtures/fetch-corpus.sh
+      - run: cargo clippy -p copperlens --all-targets --features corpus-validation --locked -- -D warnings
+      - run: cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture

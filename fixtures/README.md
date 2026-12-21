@@ -12,6 +12,8 @@
 | `vendored/<set>/` | 许可白名单内的第三方样例 | 原样复制，附 `NOTICE`（CC-BY 必需） |
 | `external/sources.tsv` | copyleft / 未声明许可语料的登记表（入库） | 手工登记 |
 | `external/.cache/` | opt-in 下载的外部语料（已在 `.gitignore` 中忽略，永不入库） | `scripts/fixtures/fetch-external.sh` |
+| `external/copperlens-corpus/` | copperlens-corpus 语料的 pin（`pin.tsv`，唯一 pin 来源）与已知缺陷清单（`known-defects.tsv`）（入库） | 手工登记 |
+| `external/.cache/_copperlens-corpus/<commit>/` | 按 pin 浅取的 copperlens-corpus 检出（已在 `.gitignore` 中忽略，永不入库） | `scripts/fixtures/fetch-corpus.sh` |
 
 `fixtures/` 顶层只允许本文件、`external/` 与 4 个类别目录；类别目录下只允许 set 目录。
 
@@ -171,3 +173,32 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
    测试对每个文件校验 SHA-256 与 LICENSE，再运行 `copperlens inspect <file> --json`。要求退出码为 0 或 1（101 = panic），且 stdout 是合法 JSON。登记为空或缓存缺文件时失败。
 
 默认 CI 不运行下载脚本和这个测试目标。
+
+## copperlens-corpus 外部语料验证（CI 阻断）
+
+[copperlens-corpus](https://github.com/tqsJohn/copperlens-corpus) 提供 12 块开源板（KiCad / Eagle / Altium / EasyEDA）与独立推导的真值事实（schema 2 `truth.toml`）。板文件不入库，只按固定 commit 拉到缓存。
+
+1. pin：`external/copperlens-corpus/pin.tsv`，表头 `url<TAB>commit`，恰好一行；`url` 只接受 `https://`，`commit` 为 40 位小写十六进制。拉取脚本与测试都只从这里读 pin。
+2. 拉取：
+
+   ```sh
+   bash scripts/fixtures/fetch-corpus.sh [--pin <tsv>] [--dest <dir>]
+   ```
+
+   默认检出到 `external/.cache/_copperlens-corpus/<commit>/`（git 按 commit 浅取）。缓存已在该 commit 且工作树干净时直接退出、不联网；缓存脏或 commit 不符时删除重取。
+3. 运行（release 二进制）：
+
+   ```sh
+   cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture
+   ```
+
+   - L0：缓存 `.git/HEAD` 等于 pin；`manifest.toml` 的 `[facts]` 与测试内 `FACTS` 映射表双向一致且 unit 相同；`truth.toml` 按 schema 2 严格解析；`board.zip` 的 SHA-256 等于 `meta.toml` 的 `board_zip_sha256`。L0 失败不可豁免。
+   - L1：每块板 inspect / measure / audit（`--profile jlcpcb`）/ render（`--out render.png --dpi 600`）各运行 3 次，要求退出码 0、stdout 为 `ok: true` 的 JSON 且 3 次逐字节一致；render 每次写出 PNG，3 次一致且等于 `data.sha256`；inspect 的 `status` 为 `ok`、`data.files` 非空且无未识别文件、`copper_layer_count` ≥ 1。measure / audit / render 的 `status` 与耗时只作度量（`CORPUS-METRIC` 行）。
+   - L2：truth 事实取自 inspect 第 1 次输出；无容差时整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。
+   - 输出 `CORPUS-BOARD`、`CORPUS-FACT`、`CORPUS-METRIC` 行，末尾一行 `CORPUS-SUMMARY`。
+4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason`，只用 LF，4 个字段非空，`issue` 为 `ISS-YYYYMMDD-NNN`。
+   - 只能登记 `fact:<name>`、`l1:inspect:blocked`、`l1:inspect:unrecognized_file`、`l1:inspect:no_copper`、`l1:inspect:no_files`、`l1:render:image_sha_mismatch`；超时、panic、退出码非 0、JSON 非法、`ok` 不为 true、多次输出不一致、缺 PNG 都不能豁免。
+   - 登记项失败记为 xfail（`CORPUS-XFAIL`，不失败）；登记项通过记为 xpass（`CORPUS-XPASS`，测试失败，须删除该行）；登记的板或事实已不在语料中时测试失败。
+   - `external/` 不在 `fixture_policy` 的 PII 扫描范围内，`reason` 列只写检查与现象，不写个人信息。
+
+CI 的 `corpus` 作业（ubuntu-latest）依次运行拉取、带 `corpus-validation` feature 的 clippy 和上面的测试；不缓存、不上传语料或 render 产物。
