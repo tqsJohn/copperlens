@@ -6,6 +6,8 @@
 //!   ArcStroke 的中心线：Gerber 规定 profile 的中心线就是板框，所以量到中心线，不减描边宽度或刀具
 //!   半径。宽度为 0 的描边按宽度 1 nm 构造基元（宽度不参与距离）。其余 Dark 图元（flash、region 等）
 //!   不参与距离，每个铜 scope 记 coverage_loss "profile_non_draw_items"（不能判 pass）。
+//! - Profile 层是推断的（`LayerIdentity::inferred`）时，板框未必真是板框：每个铜 scope 记 coverage_loss
+//!   "profile_inferred"（不能判 pass），fail 保留，finding 的 basis 另有 edge_source = "inferred"。
 //! - Profile 层在检查内展开，权重计入包级展开计数器（budget.expand_meter()）。
 //! - 铜侧为 prepare 的合成形状，每个形状一个岛（实体），单侧偏差 slack = [`shape_slack`]；中心线基元的
 //!   核心为线段或圆弧内接折线（偏差 dev）。区间 = 核心距离 ∓ (slack + dev)，bound_kind empirical、
@@ -70,6 +72,9 @@ const CHECK: AuditCheck = AuditCheck::CopperToEdge;
 /// Profile 层含中心线以外的 Dark 图元时各铜 scope 的 coverage_loss。
 const PROFILE_NON_DRAW_ITEMS: &str = "profile_non_draw_items";
 
+/// Profile 层是推断的（不是声明的）时各铜 scope 的 coverage_loss。
+const PROFILE_INFERRED: &str = "profile_inferred";
+
 /// 不接触板框中心线、且外轮廓有顶点在中心线核心包围盒（外扩 dev_max + slack）之外的铜岛：必在全部闭合
 /// 板框环之外（ISS-20261219-012 方案 B）。
 const COPPER_OUTSIDE_OUTLINE: &str = "copper_outside_outline";
@@ -122,6 +127,8 @@ struct Centerline<'a> {
     core_box: BBox,
     /// 有其他 Dark 图元（不参与距离）。
     non_draw: bool,
+    /// Profile 角色是推断的（见 `LayerIdentity::inferred`）。
+    inferred: bool,
 }
 
 /// 展开唯一的 Profile 层并取中心线；失败时返回 board scope 的结果（阻断诊断已推入 diags）。展开结果
@@ -145,7 +152,7 @@ fn centerline<'a>(
             return Err(ScopeResult::Blocked);
         }
     };
-    let edge = Centerline::new(path, &items);
+    let edge = Centerline::new(path, &items, layer.identity.inferred);
     budget.keep_expanded(path, ResultValue::Known(items));
     match edge {
         Ok(Some(edge)) => Ok(edge),
@@ -159,7 +166,11 @@ fn centerline<'a>(
 
 impl<'a> Centerline<'a> {
     /// 没有描边图元时为 None。
-    fn new(path: &'a str, items: &[Item]) -> Result<Option<Centerline<'a>>, Overflow> {
+    fn new(
+        path: &'a str,
+        items: &[Item],
+        inferred: bool,
+    ) -> Result<Option<Centerline<'a>>, Overflow> {
         let mut draws = Vec::new();
         let mut non_draw = false;
         for item in items.iter().filter(|i| i.polarity == Polarity::Dark) {
@@ -191,7 +202,13 @@ impl<'a> Centerline<'a> {
             core_box,
             prims,
             non_draw,
+            inferred,
         }))
+    }
+
+    /// 板框本身不足以判 pass：有不参与距离的图元，或角色是推断的。
+    fn coverage_loss(&self) -> bool {
+        self.non_draw || self.inferred
     }
 }
 
@@ -317,33 +334,40 @@ fn evaluate(
     if edge.non_draw {
         sink.coverage_loss(PROFILE_NON_DRAW_ITEMS);
     }
+    if edge.inferred {
+        sink.coverage_loss(PROFILE_INFERRED);
+    }
     // 没有候选的岛：板外的先取 judge_beyond 的原因再判 uncertain，其余照常按 judge_beyond 计数
     let beyond = cores.len().saturating_sub(trackers.len());
     let outside_beyond = (0..cores.len())
         .filter(|j| outside[*j] && !trackers.contains_key(j))
         .count();
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-    sink.count_beyond(count(beyond - outside_beyond), set, edge.non_draw);
+    sink.count_beyond(count(beyond - outside_beyond), set, edge.coverage_loss());
     sink.count_beyond_uncertain(
         count(outside_beyond),
         set,
-        edge.non_draw,
+        edge.coverage_loss(),
         COPPER_OUTSIDE_OUTLINE,
     );
     for (j, tracker) in trackers {
+        let mut basis = BTreeMap::from([
+            ("edge_basis", "profile_centerline".to_owned()),
+            ("edge_type", edge_type.to_owned()),
+        ]);
+        if edge.inferred {
+            basis.insert("edge_source", "inferred".to_owned());
+        }
         let meta = EntityMeta {
             layers: vec![copper.path.to_owned(), edge.path.to_owned()],
-            basis: BTreeMap::from([
-                ("edge_basis", "profile_centerline".to_owned()),
-                ("edge_type", edge_type.to_owned()),
-            ]),
+            basis,
         };
         let at = |c: &Candidate| locate(copper, edge, &cores, radius, c);
         // 下界 0 的岛可能接触中心线，照常按距离判
         if outside[j] && ovf(tracker.lower2())? > 0 {
-            push_outside(&mut sink, set, tracker, edge.non_draw, meta, at)?;
+            push_outside(&mut sink, set, tracker, edge.coverage_loss(), meta, at)?;
         } else {
-            push_entity(&mut sink, set, tracker, edge.non_draw, meta, at)?;
+            push_entity(&mut sink, set, tracker, edge.coverage_loss(), meta, at)?;
         }
     }
     Ok(Some(sink))
@@ -590,7 +614,7 @@ mod tests {
         assert!(items
             .iter()
             .all(|i| matches!(i.shape, Shape::Stroke { width: Nm(0), .. })));
-        let edge = Centerline::new("edge.gbr", items).unwrap().unwrap();
+        let edge = Centerline::new("edge.gbr", items, false).unwrap().unwrap();
         assert_eq!(edge.prims.len(), 4);
         assert!(!edge.non_draw);
         assert_eq!(edge.dev_max, 0);
@@ -653,7 +677,7 @@ mod tests {
             .unwrap();
         let expanded = expand_one(layer, &mut WorkMeter::new(u64::MAX)).unwrap();
         let items = expanded.items.known().unwrap();
-        let edge = Centerline::new("edge.gbr", items).unwrap().unwrap();
+        let edge = Centerline::new("edge.gbr", items, false).unwrap().unwrap();
         // 板框 x, y ∈ [-5, 0.4] mm（缩放单位，SCALE_S = 1）
         assert_eq!(
             edge.core_box,
