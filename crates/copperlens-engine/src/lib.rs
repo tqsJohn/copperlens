@@ -13,6 +13,8 @@ pub mod load;
 #[deny(clippy::float_arithmetic)]
 pub mod measure;
 #[deny(clippy::float_arithmetic)]
+pub mod outline_infer;
+#[deny(clippy::float_arithmetic)]
 pub mod query;
 #[deny(clippy::float_arithmetic)]
 pub mod x2;
