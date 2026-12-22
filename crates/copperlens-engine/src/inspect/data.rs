@@ -77,16 +77,19 @@ pub(super) struct OutlineSummary {
     pub bbox_nm: Option<BBoxJson>,
     pub width_nm: Option<Nm>,
     pub height_nm: Option<Nm>,
+    /// Profile 层是推断的（见 `LayerIdentity::inferred`）；gbrjob 尺寸为 false。
+    pub inferred: bool,
 }
 
 impl OutlineSummary {
-    pub(super) fn from_profile(path: &str, bbox: BBox) -> OutlineSummary {
+    pub(super) fn from_profile(path: &str, bbox: BBox, inferred: bool) -> OutlineSummary {
         OutlineSummary {
             source: "profile_layer",
             source_path: path.to_owned(),
             bbox_nm: Some(bbox.into()),
             width_nm: bbox.width(),
             height_nm: bbox.height(),
+            inferred,
         }
     }
 }
@@ -130,6 +133,7 @@ pub(super) struct LayerSummary {
     pub role_detail: Option<String>,
     pub confidence: Confidence,
     pub conflicted: bool,
+    pub inferred: bool,
     pub claims: Vec<ClaimSummary>,
     pub file_polarity: Option<FilePolarity>,
     pub image_polarity: Option<ImagePolarity>,
@@ -384,6 +388,7 @@ fn layer_summary(
         role_detail: identity.detail.as_deref().map(|d| redactor.text(d, None)),
         confidence: identity.confidence,
         conflicted: identity.conflicted,
+        inferred: identity.inferred,
         claims: identity
             .claims
             .iter()

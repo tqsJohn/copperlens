@@ -24,7 +24,7 @@
 //! `copperlens_naming::outline_fallback`（Altium GM1）且该层只有文件名声明时，把该层提升为
 //! Profile（weak，confidence low），并报 layer_role_conflict（chosen 为 null，resolve_with
 //! 另给拒绝推断的 Other）。此时 source / detail / confidence 取自追加在 claims 末尾的回退
-//! 声明，是“来自最高优先级来源”的例外。
+//! 声明，是“来自最高优先级来源”的例外；`LayerIdentity::inferred` 为 true，与声明的 Profile 区分。
 
 use std::collections::BTreeMap;
 
@@ -275,6 +275,7 @@ fn identify_one(
             detail: None,
             confidence: Confidence::Low,
             conflicted: false,
+            inferred: false,
             claims,
         };
     };
@@ -304,6 +305,7 @@ fn identify_one(
             detail: None,
             confidence: Confidence::Low,
             conflicted: true,
+            inferred: false,
             claims,
         };
     }
@@ -318,6 +320,7 @@ fn identify_one(
         detail: Some(first.detail.clone()),
         confidence: tier_confidence(decisive_tier),
         conflicted,
+        inferred: false,
         claims,
     }
 }
@@ -511,6 +514,7 @@ fn promote_outline_fallback(
     identity.detail = Some(detail);
     identity.confidence = Confidence::Low;
     identity.conflicted = true;
+    identity.inferred = true;
     diags.push(fallback_diag(&inputs[index].path, &identity.claims));
 }
 

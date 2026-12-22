@@ -640,6 +640,7 @@ mod tests {
                 detail: Some(detail.to_owned()),
                 confidence: Confidence::High,
                 conflicted: false,
+                inferred: false,
                 claims: Vec::new(),
             },
             content: LayerContent::Unparsed,
