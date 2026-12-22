@@ -717,6 +717,12 @@ fn duplicate_content_deduped() {
         .map(|d| d.spans[0].path.as_str())
         .collect();
     assert_eq!(dropped, ["pkg/b.gbr", "pkg2.zip!/c.gbr"]);
+    let duplicates: Vec<(&str, u32)> = ingested
+        .duplicates
+        .iter()
+        .map(|d| (d.path.as_str(), d.kept.0))
+        .collect();
+    assert_eq!(duplicates, [("pkg/b.gbr", 0), ("pkg2.zip!/c.gbr", 0)]);
     for diag in &ingested.diagnostics {
         assert!(diag.message.contains("pkg/a.gbr"), "{}", diag.message);
         assert_eq!(diag.severity, copperlens_model::diag::Severity::Info);

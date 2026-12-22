@@ -3,7 +3,10 @@
 //! 前置条件（`infer`，由 `load_board` 在各层解析之后调用），任一不满足就不展开几何：
 //!
 //! - 至少两个层文件；没有 Profile 层；没有角色被阻断的层，也没有角色未知的非钻孔层（都可能是铜）；
-//! - 每个 gbrjob 都导入无诊断，且都没有声明 Size 的 X 或 Y；
+//! - 每个 gbrjob 都导入无诊断，都没有声明 Size 的 X 或 Y，且声明为铜或板框的文件都在包内；
+//! - 没有成为层的输入文件从文件名看都不是铜、板框或 gbrjob。无法识别格式的文件与跳过的符号链接没有
+//!   读到内容；内容重复而被丢弃的文件看保留的那份：保留的是铜层时已检查过，不阻止推断（同一套文件
+//!   在两个目录里各放一份很常见）；
 //! - 角色为 Other、只有文件名声明的 GM<n>（n ≥ 1）恰好一层，且 n ≥ 2。只按文件名计数，几何不参与
 //!   挑选；用 layer_role 等声明过的层不计。GM1 另有不看几何的回退（见 [`crate::identify`]）。
 //!
@@ -49,9 +52,9 @@ use crate::load::expand_one;
 use crate::measure::config::SPACING_PAIR_EVAL_MAX;
 
 /// 满足模块文档的全部条件时，把唯一的 GM<n> 层提升为推断的 Profile，返回对应的诊断。
-/// jobs_without_size：每个 gbrjob 都导入无诊断且没有声明 Size（没有 gbrjob 时为 true）。
-pub(crate) fn infer(layers: &mut [BoardLayer], jobs_without_size: bool) -> Option<Diagnostic> {
-    if !jobs_without_size || layers.len() < 2 || !layers.iter().all(role_is_settled) {
+/// inputs_settled：关于 gbrjob 与没有成为层的文件的前置条件都满足（由 `load_board` 判断）。
+pub(crate) fn infer(layers: &mut [BoardLayer], inputs_settled: bool) -> Option<Diagnostic> {
+    if !inputs_settled || layers.len() < 2 || !layers.iter().all(role_is_settled) {
         return None;
     }
     let mut candidates = layers

@@ -63,6 +63,38 @@ fn job(specs: &str) -> String {
     )
 }
 
+/// FilesAttributes 为 files（Path, FileFunction）的 gbrjob，没有声明 Size。
+fn job_listing(files: &[(&str, &str)]) -> String {
+    let files: Vec<Value> = files
+        .iter()
+        .map(|(path, function)| json!({"Path": path, "FileFunction": function}))
+        .collect();
+    json!({
+        "Header": {"GenerationSoftware": {"Vendor": "Test"}},
+        "GeneralSpecs": {},
+        "FilesAttributes": files,
+    })
+    .to_string()
+}
+
+/// 两层板的铜层声明。
+const COPPER: [(&str, &str); 2] = [
+    ("board.GTL", "Copper,L1,Top"),
+    ("board.GBL", "Copper,L2,Bot"),
+];
+
+/// [`COPPER`] 另加一项的 gbrjob。
+fn job_with(path: &str, function: &str) -> String {
+    let mut files = COPPER.to_vec();
+    files.push((path, function));
+    job_listing(&files)
+}
+
+/// 无 BOM 的 UTF-16LE（只用于 ASCII 文本），嗅探不出格式。
+fn utf16(text: &str) -> String {
+    text.chars().flat_map(|c| [c, '\0']).collect()
+}
+
 fn layer_role(file: &str, value: &str) -> FileOverride {
     FileOverride {
         file: format!("pkg/{file}"),
@@ -84,8 +116,12 @@ fn write_pkg(dir: &Path, files: &Files) -> PathBuf {
 
 fn inspect_with(files: &Files, overrides: &[FileOverride]) -> Value {
     let dir = tempfile::tempdir().expect("temp dir");
+    inspect_pkg(write_pkg(dir.path(), files), overrides)
+}
+
+fn inspect_pkg(pkg: PathBuf, overrides: &[FileOverride]) -> Value {
     let out = inspect::run(&InspectRequest {
-        inputs: vec![write_pkg(dir.path(), files)],
+        inputs: vec![pkg],
         overrides: overrides.to_vec(),
     })
     .expect("inspect succeeds");
@@ -332,6 +368,108 @@ fn gm2_is_not_inferred_when_a_precondition_fails() {
             Missing,
             Some("layer_outline_missing"),
         ),
+        (
+            "unrecognized copper",
+            board_with("board.GTL", "board.GTL", utf16(&altium("board.GTL"))),
+            Missing,
+            Some("ingest_unrecognized_file"),
+        ),
+        (
+            "empty inner copper",
+            board_and(vec![("board.G1", String::new())]),
+            Missing,
+            Some("ingest_unrecognized_file"),
+        ),
+        (
+            "unrecognized GKO",
+            board_and(vec![("board.GKO", utf16(&outline(41)))]),
+            Missing,
+            Some("ingest_unrecognized_file"),
+        ),
+        (
+            "unrecognized job",
+            board_and(vec![("board.gbrjob", "not a job".to_owned())]),
+            Missing,
+            Some("ingest_unrecognized_file"),
+        ),
+        (
+            "copper dropped as a copy of a mask",
+            board_and(vec![
+                ("a/board.GBS", outline(39)),
+                ("board.G1", outline(39)),
+            ]),
+            Missing,
+            Some("ingest_duplicate_content"),
+        ),
+        (
+            "copper dropped as a copy of an unrecognized file",
+            board_and(vec![
+                ("a.dat", "not a gerber".to_owned()),
+                ("board.G1", "not a gerber".to_owned()),
+            ]),
+            Missing,
+            Some("ingest_duplicate_content"),
+        ),
+        (
+            "GKO dropped as a copy of GM2",
+            board_and(vec![("z.GKO", outline(40))]),
+            Missing,
+            Some("ingest_duplicate_content"),
+        ),
+        (
+            "GKO dropped as a copy of copper",
+            board_and(vec![("z.GKO", altium("board.GTL"))]),
+            Missing,
+            Some("ingest_duplicate_content"),
+        ),
+        (
+            "job dropped as a copy of an unrecognized file",
+            board_and(vec![
+                ("a.dat", "not a job".to_owned()),
+                ("board.gbrjob", "not a job".to_owned()),
+            ]),
+            Missing,
+            Some("ingest_duplicate_content"),
+        ),
+        (
+            "job lists missing copper",
+            board_and(vec![(
+                "board.gbrjob",
+                job_with("board.G1", "Copper,L3,Inr"),
+            )]),
+            Missing,
+            Some("gbrjob_path_missing"),
+        ),
+        (
+            "job lists missing copper with an invalid function",
+            board_and(vec![("board.gbrjob", job_with("inner.gbr", "Copper,Inr"))]),
+            Missing,
+            Some("gbrjob_path_missing"),
+        ),
+        (
+            "job lists a missing profile",
+            board_and(vec![("board.gbrjob", job_with("edge.gbr", "Profile,NP"))]),
+            Missing,
+            Some("gbrjob_path_missing"),
+        ),
+        (
+            "job lists a profile dropped as a copy of copper",
+            board_and(vec![
+                ("board.gbrjob", job_with("edge.gbr", "Profile,NP")),
+                ("edge.gbr", altium("board.GTL")),
+            ]),
+            Missing,
+            Some("gbrjob_path_missing"),
+        ),
+        (
+            "ignored job lists missing copper",
+            board_and(vec![
+                ("a.gbrjob", job_listing(&COPPER)),
+                ("z.gbrjob", job_with("board.G1", "Copper,L3,Inr")),
+            ]),
+            Missing,
+            Some("layer_job_multiple"),
+        ),
     ];
     for (row, files, expected, code) in rows {
         let out = inspect(&files);
@@ -362,6 +500,96 @@ fn gm2_is_not_inferred_when_a_precondition_fails() {
         if row.starts_with("NEG-02") {
             assert_eq!(layer(&out, "board.GKO")["role"], "profile", "{row}");
         }
+    }
+}
+
+/// 没有成为层的文件不可能是没检查到的铜或板框时，仍然推断。
+#[test]
+fn gm2_is_inferred_when_no_layer_is_unseen() {
+    // 同一套文件（含 gbrjob）在两个目录里各放一份：保留 a/，z/ 全部丢弃
+    let job = job_listing(&COPPER);
+    let twice: Files = vec![
+        ("a/board.GTL", altium("board.GTL")),
+        ("a/board.GBL", altium("board.GBL")),
+        ("a/board.GM2", outline(40)),
+        ("a/board.gbrjob", job.clone()),
+        ("z/board.GTL", altium("board.GTL")),
+        ("z/board.GBL", altium("board.GBL")),
+        ("z/board.GM2", outline(40)),
+        ("z/board.gbrjob", job.clone()),
+    ];
+    // gbrjob 只在 z/，它声明的铜层都是 a/ 中铜层的拷贝
+    let job_beside_copies: Files = twice
+        .iter()
+        .filter(|(name, _)| *name != "a/board.gbrjob")
+        .cloned()
+        .collect();
+    // (行名, 包, 板框, 该行应出现的诊断)
+    let rows: Vec<(&str, Files, &str, &str)> = vec![
+        (
+            "unrecognized files that are not copper",
+            board_and(vec![
+                ("board.GTO", utf16(&altium("board.GTL"))),
+                ("README.txt", "Fabrication notes".to_owned()),
+            ]),
+            "board.GM2",
+            "ingest_unrecognized_file",
+        ),
+        (
+            "same files in two directories",
+            twice,
+            "a/board.GM2",
+            "ingest_duplicate_content",
+        ),
+        (
+            "job beside dropped copies",
+            job_beside_copies,
+            "a/board.GM2",
+            "gbrjob_path_missing",
+        ),
+        (
+            "identical copper layers",
+            board_with("board.GBL", "board.GBL", altium("board.GTL")),
+            "board.GM2",
+            "ingest_duplicate_content",
+        ),
+        (
+            "job lists a missing mask",
+            board_and(vec![(
+                "board.gbrjob",
+                job_with("board.GTS", "Soldermask,Top"),
+            )]),
+            "board.GM2",
+            "gbrjob_path_missing",
+        ),
+        (
+            "ignored job lists present copper",
+            board_and(vec![
+                ("a.gbrjob", job_listing(&COPPER[..1])),
+                ("z.gbrjob", job),
+            ]),
+            "board.GM2",
+            "layer_job_multiple",
+        ),
+    ];
+    for (row, files, name, code) in rows {
+        let out = inspect(&files);
+        assert!(!diags(&out, code).is_empty(), "{row}: {out}");
+        assert_inferred(&out, name);
+    }
+}
+
+/// 不跟随的符号链接没有读到内容：文件名是铜层时不推断（Windows 创建符号链接需要特权，只在 unix 上测）。
+#[cfg(unix)]
+#[test]
+fn skipped_symlink_named_as_copper_blocks_inference() {
+    for (link, inferred) in [("board.G1", false), ("latest.txt", true)] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pkg = write_pkg(dir.path(), &board());
+        std::os::unix::fs::symlink(pkg.join("board.GTL"), pkg.join(link)).expect("symlink");
+        let out = inspect_pkg(pkg, &[]);
+        assert_eq!(diags(&out, "ingest_symlink_skipped").len(), 1, "{out}");
+        assert_eq!(layer(&out, "board.GM2")["inferred"], inferred, "{link}");
     }
 }
 
