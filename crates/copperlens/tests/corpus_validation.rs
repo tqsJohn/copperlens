@@ -14,8 +14,9 @@
 //!   与耗时只作度量。
 //! - L2：truth 事实取自 inspect 第 1 次输出；无容差时整数精确相等，有容差时
 //!   `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。
-//! - known-defects：只能登记 `fact:<name>` 与 WAIVABLE_L1；登记项失败为 xfail（不失败），登记项通过为
-//!   xpass（失败，须删除该行），登记的板或事实已不在语料中时失败。
+//! - known-defects：只能登记 `fact:<name>` 与 WAIVABLE_L1。登记的 L1 检查失败、登记的事实取不到值为
+//!   xfail（不失败）；事实取到值但与真值不符时，登记与否都失败；登记项通过为 xpass（失败，须删除该行），
+//!   登记的板或事实已不在语料中时失败。
 //!
 //! 运行：`cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture`
 
@@ -1032,7 +1033,7 @@ fn known_defects_parser_rejects_malformed_rows_and_unwaivable_checks() {
     };
     assert_eq!(parse_known_defects(&rows(&[])).map(|d| d.len()), Ok(0));
     let valid = parse_known_defects(&rows(&[
-        "kicad-a\tfact:outline_width\tISS-20261221-026\toutline off by 1 mm",
+        "kicad-a\tfact:outline_width\tISS-20261221-026\toutline is null",
         "kicad-a\tl1:inspect:blocked\tISS-20261221-027\tinspect blocked",
     ]))
     .expect("valid known-defects");
@@ -1042,7 +1043,7 @@ fn known_defects_parser_rejects_malformed_rows_and_unwaivable_checks() {
     assert_eq!(first.board, "kicad-a");
     assert_eq!(first.check, "fact:outline_width");
     assert_eq!(first.issue, "ISS-20261221-026");
-    assert_eq!(first.reason, "outline off by 1 mm");
+    assert_eq!(first.reason, "outline is null");
     assert_eq!(valid[1].line, 3);
 
     let row = |check: &str| format!("kicad-a\t{check}\tISS-20261221-026\tr");
@@ -1137,6 +1138,77 @@ fn known_defects_stale_rows_and_outcome_classification() {
     assert_eq!(classify(true, false), Outcome::Fail);
     assert_eq!(classify(true, true), Outcome::XFail);
     assert_eq!(classify(false, true), Outcome::XPass);
+}
+
+#[test]
+fn registered_facts_only_waive_missing_values() {
+    let defects = parse_known_defects(&format!(
+        "{DEFECTS_HEADER}\nunit-a\tfact:file_count\tISS-20261221-026\tr\n"
+    ))
+    .expect("valid known-defects");
+    let registered: BTreeMap<(&str, &str), &Defect> = defects
+        .iter()
+        .map(|defect| ((defect.board.as_str(), defect.check.as_str()), defect))
+        .collect();
+    let unregistered = BTreeMap::new();
+    let fact = Fact {
+        name: "file_count".to_owned(),
+        expect: Number::Int(3),
+        tol: None,
+    };
+    let missing = || Err(FactError::Missing("/data/files".to_owned()));
+    let known = |n: i64| Ok(Value::from(n));
+
+    // (登记, 取值结果, 判定, xfail, xpass, failures, 阻断行的开头)
+    let mismatch = "CORPUS-FAIL unit-a fact:file_count expected 3, got 4";
+    for (is_registered, actual, outcome, counts, blocked) in [
+        (true, missing(), Outcome::XFail, (1, 0, 0), None),
+        (true, known(4), Outcome::Fail, (0, 0, 1), Some(mismatch)),
+        (
+            true,
+            known(3),
+            Outcome::XPass,
+            (0, 1, 0),
+            Some("CORPUS-XPASS unit-a fact:file_count ISS-20261221-026"),
+        ),
+        (
+            false,
+            missing(),
+            Outcome::Fail,
+            (0, 0, 1),
+            Some("CORPUS-FAIL unit-a fact:file_count missing /data/files"),
+        ),
+        (false, known(4), Outcome::Fail, (0, 0, 1), Some(mismatch)),
+        (false, known(3), Outcome::Pass, (0, 0, 0), None),
+    ] {
+        let case = format!("registered={is_registered} {actual:?}");
+        let mut blocking = Vec::new();
+        let mut judge = Judge {
+            board: "unit-a",
+            registry: if is_registered {
+                &registered
+            } else {
+                &unregistered
+            },
+            evaluated: BTreeSet::new(),
+            blocking: &mut blocking,
+            tally: Tally::default(),
+        };
+        let waiver = is_registered && outcome == Outcome::Fail;
+        assert_eq!(judge.fact(&fact, actual), outcome, "{case}");
+        assert!(judge.evaluated.contains("fact:file_count"), "{case}");
+        let tally = &judge.tally;
+        assert_eq!((tally.xfail, tally.xpass, tally.failures), counts, "{case}");
+        assert_eq!(blocking.len(), usize::from(blocked.is_some()), "{case}");
+        if let (Some(line), Some(prefix)) = (blocking.first(), blocked) {
+            assert!(line.starts_with(prefix), "{case}: {line}");
+            assert_eq!(
+                line.contains("registered as ISS-20261221-026"),
+                waiver,
+                "{case}: {line}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1677,12 +1749,11 @@ fn check_board(
             judge.fail(&check, &format!("{}_unavailable", def.command.name()));
             continue;
         };
-        let (actual, result) = match extract(def, doc) {
-            Ok(value) => (value.to_string(), compare(fact, &value)),
-            Err(e) => ("-".to_owned(), Err(e.to_string())),
-        };
-        let failed = result.is_err();
-        let outcome = judge.report(&check, failed, &result.err().unwrap_or_default());
+        let value = extract(def, doc);
+        let actual = value
+            .as_ref()
+            .map_or_else(|_| "-".to_owned(), Value::to_string);
+        let outcome = judge.fact(fact, value);
         println!(
             "CORPUS-FACT {id} {} expect={} actual={actual} result={}",
             fact.name,
@@ -1730,6 +1801,27 @@ impl Judge<'_> {
         }
     }
 
+    /// 一条事实：known-defects 只豁免取不到值（FactError）；取到值但与真值不符时，登记与否都失败
+    fn fact(&mut self, fact: &Fact, actual: Result<Value, FactError>) -> Outcome {
+        let check = format!("fact:{}", fact.name);
+        let value = match actual {
+            Ok(value) => value,
+            Err(e) => return self.report(&check, true, &e.to_string()),
+        };
+        let Err(mut detail) = compare(fact, &value) else {
+            return self.report(&check, false, "");
+        };
+        if let Some(defect) = self.registry.get(&(self.board, check.as_str())) {
+            detail.push_str(&format!(
+                "; registered as {}, but known-defects only waives missing values",
+                defect.issue
+            ));
+        }
+        self.fail(&check, &detail);
+        self.evaluated.insert(check);
+        Outcome::Fail
+    }
+
     /// 按 known-defects 分类一项已判定的检查并输出 FAIL / XFAIL / XPASS 行
     fn report(&mut self, check: &str, failed: bool, detail: &str) -> Outcome {
         self.evaluated.insert(check.to_owned());
@@ -1739,8 +1831,11 @@ impl Judge<'_> {
             (Outcome::Fail, _) => self.fail(check, detail),
             (Outcome::XFail, Some(defect)) => {
                 println!(
-                    "CORPUS-XFAIL {} {check} {} {}",
-                    self.board, defect.issue, defect.reason
+                    "CORPUS-XFAIL {} {check} {} {} | actual: {}",
+                    self.board,
+                    defect.issue,
+                    defect.reason,
+                    one_line(detail)
                 );
                 self.tally.xfail += 1;
             }
@@ -2138,7 +2233,7 @@ fn median_ms(reps: &[Rep]) -> Option<u128> {
     Some(walls[walls.len() / 2])
 }
 
-/// 压成单行，供 CORPUS-FAIL 输出
+/// 压成单行，供 CORPUS-FAIL / XFAIL 输出
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
