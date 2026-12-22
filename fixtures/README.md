@@ -195,7 +195,10 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
 
    - L0：缓存 `.git/HEAD` 等于 pin，且缓存工作树干净（`git status --porcelain --untracked-files=all` 无输出，含未跟踪文件；与拉取脚本判断缓存命中的条件相同），否则提示先运行 `scripts/fixtures/fetch-corpus.sh` 重取；`manifest.toml` 的 `[facts]` 与测试内 `FACTS` 映射表双向一致且 unit 相同；`truth.toml` 按 schema 2 严格解析；`board.zip` 的 SHA-256 等于 `meta.toml` 的 `board_zip_sha256`。L0 失败不可豁免。
    - L1：每块板 inspect / measure / audit（`--profile jlcpcb`）/ render（`--out render.png --dpi 600`）各运行 3 次（`RAYON_NUM_THREADS` 依次为 1 / 4 / 16；单次超时 300 s，某次超时后不再重复该命令，记为不可豁免的 `l1:<cmd>:timeout`），要求退出码 0、stdout 为 `ok: true` 的 JSON 且 3 次逐字节一致；render 每次写出 PNG，3 次一致且等于 `data.sha256`；inspect 的 `status` 为 `ok`、`data.files` 非空且无未识别文件、`copper_layer_count` ≥ 1。measure / audit / render 的 `status` 与耗时只作度量（`CORPUS-METRIC` 行）。
-   - L2：truth 事实取自 inspect 第 1 次输出；无容差时整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。
+   - L2：truth 事实按 `FACTS` 映射取自 inspect 与 measure 的第 1 次输出；无容差时整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。取不到值即该事实失败，不当作 0。measure 事实的取值：
+     - `copper_area_*`、`min_spacing_*`、`min_line_width_*`：先在 inspect `data.layers` 中定层，再按 `path` 取 measure 的同一层；`top` / `bottom` 按 `role`，`inner<N>` 为 `copper_index` 等于 N+1 的内层（measure 的层按文件名排序，不能按顺序取）。面积由 mm² 换算为 um²，不是 1 um² 的整数倍时按类型错误处理。
+     - `min_annular_ring`：取 `plated` 与 `unknown_plating`（未声明镀铜按镀铜计）中较小的一个；`not_applicable` 的一类忽略，任一类为 null 即无值。
+     - 值带 `uncertain: true` 时只在 `CORPUS-FACT` 行标出 `uncertain=true`，不影响判定。
    - 输出行：L0 通过后先输出一行 `CORPUS-PIN`（pin commit、板数、事实数、known-defects 行数）；每块板每条命令一行 `CORPUS-METRIC`（status 与耗时，只作度量）；每条事实一行 `CORPUS-FACT`；阻断项 `CORPUS-FAIL`、`CORPUS-XPASS`；已登记的失败 `CORPUS-XFAIL`（行末 `| actual: ` 后是本次实际原因，用来发现登记的原因已经变化）；每块板一行 `CORPUS-BOARD`；末尾一行 `CORPUS-SUMMARY`。`CORPUS-BOARD` 与 `CORPUS-SUMMARY` 中的 `pass` 只计事实，`xfail`、`xpass`、`failures` 同时计入 L1 检查与事实。
 4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason`，只用 LF，4 个字段非空，`issue` 为 `ISS-YYYYMMDD-NNN`。
    - 只能登记 `fact:<name>`、`l1:inspect:blocked`、`l1:inspect:unrecognized_file`、`l1:inspect:no_copper`、`l1:inspect:no_files`、`l1:render:image_sha_mismatch`；超时、panic、退出码非 0、JSON 非法、`ok` 不为 true、多次输出不一致、缺 PNG 都不能豁免。

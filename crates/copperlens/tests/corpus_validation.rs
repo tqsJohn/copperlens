@@ -12,8 +12,9 @@
 //!   0、stdout 为 `ok: true` 的 JSON 且逐字节一致；render 的 PNG 3 次一致且等于 data.sha256；inspect 的
 //!   status 为 ok、files 非空且无未识别文件、copper_layer_count ≥ 1。measure / audit / render 的 status
 //!   与耗时只作度量。
-//! - L2：truth 事实取自 inspect 第 1 次输出；无容差时整数精确相等，有容差时
-//!   `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。
+//! - L2：truth 事实按 FACTS 取自 inspect / measure 第 1 次输出（取不到值即该事实失败，不当 0）；无容差时
+//!   整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。measure 的 uncertain
+//!   只在 CORPUS-FACT 行标出，不影响判定。
 //! - known-defects：只能登记 `fact:<name>` 与 WAIVABLE_L1。登记的 L1 检查失败、登记的事实取不到值为
 //!   xfail（不失败）；事实取到值但与真值不符时，登记与否都失败；登记项通过为 xpass（失败，须删除该行），
 //!   登记的板或事实已不在语料中时失败。
@@ -56,7 +57,7 @@ const WAIVABLE_L1: [&str; 5] = [
 ];
 
 /// L1 运行的 copperlens 子命令
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cmd {
     Inspect,
     Measure,
@@ -94,6 +95,7 @@ impl Cmd {
 enum Unit {
     Count,
     Nm,
+    Um2,
 }
 
 impl Unit {
@@ -101,6 +103,7 @@ impl Unit {
         match self {
             Unit::Count => "count",
             Unit::Nm => "nm",
+            Unit::Um2 => "um2",
         }
     }
 }
@@ -109,84 +112,162 @@ fn parse_unit(s: &str) -> Option<Unit> {
     match s {
         "count" => Some(Unit::Count),
         "nm" => Some(Unit::Nm),
+        "um2" => Some(Unit::Um2),
         _ => None,
     }
 }
 
-/// 从命令 JSON 中取事实值的方式（JSON Pointer）
+/// 从命令 JSON 中取事实值的方式
 enum Extract {
-    /// 指针处的值本身
+    /// docs[0] 中指针处的值本身
     Pointer(&'static str),
-    /// 指针处数组的长度
+    /// docs[0] 中指针处数组的长度
     Len(&'static str),
+    /// 一个铜层的测量值：先在 inspect 中定层，再按 path 取 measure 的同一层
+    Copper { layer: CopperLayer, metric: Metric },
+    /// 全板最小环宽：plated 与 unknown_plating（未声明镀铜按镀铜计）中较小的一个
+    AnnularRing,
 }
 
-/// 取值前必须满足的前置条件；不满足时事实判失败，不比较数值
+/// 铜层；Inner(n) 为自顶向下第 n 个内层（叠层第 n + 1 层铜）
+#[derive(Debug, Clone, Copy)]
+enum CopperLayer {
+    Top,
+    Bottom,
+    Inner(u64),
+}
+
+/// measure 的一项铜层测量
+#[derive(Debug, Clone, Copy)]
+enum Metric {
+    Area,
+    Spacing,
+    Width,
+}
+
+/// 取值前必须满足的前置条件（查 docs[0]）；不满足时事实判失败，不比较数值
 enum Guard {
     None,
     Bool(&'static str, bool),
     Str(&'static str, &'static str),
 }
 
-/// 一个 corpus 事实名到 copperlens 命令输出的映射
+/// 一个 corpus 事实名到 copperlens 命令输出的映射；docs 为取值要用的命令输出的标签
 struct FactDef {
     name: &'static str,
-    command: Cmd,
+    docs: &'static [&'static str],
     unit: Unit,
     extract: Extract,
     guard: Guard,
 }
 
+/// 标签 → 命令第 1 次输出；有不可豁免 L1 失败的命令不在其中
+type Docs = BTreeMap<&'static str, Value>;
+
+const fn copper(name: &'static str, layer: CopperLayer, metric: Metric) -> FactDef {
+    FactDef {
+        name,
+        docs: &["inspect", "measure"],
+        unit: match metric {
+            Metric::Area => Unit::Um2,
+            Metric::Spacing | Metric::Width => Unit::Nm,
+        },
+        extract: Extract::Copper { layer, metric },
+        guard: Guard::None,
+    }
+}
+
 /// corpus manifest [facts] 的全部事实名（双向一致，未映射即 L0 硬失败）
-const FACTS: [FactDef; 7] = [
+const FACTS: [FactDef; 26] = [
     FactDef {
         name: "copper_layer_count",
-        command: Cmd::Inspect,
+        docs: &["inspect"],
         unit: Unit::Count,
         extract: Extract::Pointer("/data/board/copper_layer_count"),
         guard: Guard::None,
     },
     FactDef {
         name: "file_count",
-        command: Cmd::Inspect,
+        docs: &["inspect"],
         unit: Unit::Count,
         extract: Extract::Len("/data/files"),
         guard: Guard::None,
     },
     FactDef {
         name: "total_hits",
-        command: Cmd::Inspect,
+        docs: &["inspect"],
         unit: Unit::Count,
         extract: Extract::Pointer("/data/board/holes/total_hits"),
         guard: Guard::Bool("/data/board/holes/counts_trusted", true),
     },
     FactDef {
         name: "total_slots",
-        command: Cmd::Inspect,
+        docs: &["inspect"],
         unit: Unit::Count,
         extract: Extract::Pointer("/data/board/holes/total_slots"),
         guard: Guard::Bool("/data/board/holes/counts_trusted", true),
     },
     FactDef {
         name: "job_layer_number",
-        command: Cmd::Inspect,
+        docs: &["inspect"],
         unit: Unit::Count,
         extract: Extract::Pointer("/data/board/job/layer_number"),
         guard: Guard::None,
     },
     FactDef {
         name: "outline_width",
-        command: Cmd::Inspect,
+        docs: &["inspect"],
         unit: Unit::Nm,
         extract: Extract::Pointer("/data/board/outline/width_nm"),
         guard: Guard::Str("/data/board/outline/source", "profile_layer"),
     },
     FactDef {
         name: "outline_height",
-        command: Cmd::Inspect,
+        docs: &["inspect"],
         unit: Unit::Nm,
         extract: Extract::Pointer("/data/board/outline/height_nm"),
         guard: Guard::Str("/data/board/outline/source", "profile_layer"),
+    },
+    copper("copper_area_top", CopperLayer::Top, Metric::Area),
+    copper("copper_area_bottom", CopperLayer::Bottom, Metric::Area),
+    copper("copper_area_inner1", CopperLayer::Inner(1), Metric::Area),
+    copper("copper_area_inner2", CopperLayer::Inner(2), Metric::Area),
+    copper("copper_area_inner3", CopperLayer::Inner(3), Metric::Area),
+    copper("copper_area_inner4", CopperLayer::Inner(4), Metric::Area),
+    copper("min_spacing_top", CopperLayer::Top, Metric::Spacing),
+    copper("min_spacing_bottom", CopperLayer::Bottom, Metric::Spacing),
+    copper("min_spacing_inner1", CopperLayer::Inner(1), Metric::Spacing),
+    copper("min_spacing_inner2", CopperLayer::Inner(2), Metric::Spacing),
+    copper("min_spacing_inner3", CopperLayer::Inner(3), Metric::Spacing),
+    copper("min_spacing_inner4", CopperLayer::Inner(4), Metric::Spacing),
+    copper("min_line_width_top", CopperLayer::Top, Metric::Width),
+    copper("min_line_width_bottom", CopperLayer::Bottom, Metric::Width),
+    copper(
+        "min_line_width_inner1",
+        CopperLayer::Inner(1),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner2",
+        CopperLayer::Inner(2),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner3",
+        CopperLayer::Inner(3),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner4",
+        CopperLayer::Inner(4),
+        Metric::Width,
+    ),
+    FactDef {
+        name: "min_annular_ring",
+        docs: &["measure"],
+        unit: Unit::Nm,
+        extract: Extract::AnnularRing,
+        guard: Guard::None,
     },
 ];
 
@@ -295,8 +376,16 @@ struct Defect {
 enum FactError {
     Missing(String),
     Blocked(String),
+    NotApplicable(String),
     Type(String),
     Guard(String),
+}
+
+/// 取到的事实值；uncertain 为 measure 对该值的标记
+#[derive(Debug, PartialEq)]
+struct Known {
+    value: Value,
+    uncertain: bool,
 }
 
 impl fmt::Display for FactError {
@@ -304,6 +393,7 @@ impl fmt::Display for FactError {
         match self {
             FactError::Missing(pointer) => write!(f, "missing {pointer}"),
             FactError::Blocked(pointer) => write!(f, "blocked (null) {pointer}"),
+            FactError::NotApplicable(detail) => write!(f, "not_applicable {detail}"),
             FactError::Type(detail) => write!(f, "type {detail}"),
             FactError::Guard(detail) => write!(f, "guard {detail}"),
         }
@@ -674,12 +764,31 @@ fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
         ("job_layer_number", "count"),
         ("outline_width", "nm"),
         ("outline_height", "nm"),
+        ("copper_area_top", "um2"),
+        ("copper_area_bottom", "um2"),
+        ("copper_area_inner1", "um2"),
+        ("copper_area_inner2", "um2"),
+        ("copper_area_inner3", "um2"),
+        ("copper_area_inner4", "um2"),
+        ("min_spacing_top", "nm"),
+        ("min_spacing_bottom", "nm"),
+        ("min_spacing_inner1", "nm"),
+        ("min_spacing_inner2", "nm"),
+        ("min_spacing_inner3", "nm"),
+        ("min_spacing_inner4", "nm"),
+        ("min_line_width_top", "nm"),
+        ("min_line_width_bottom", "nm"),
+        ("min_line_width_inner1", "nm"),
+        ("min_line_width_inner2", "nm"),
+        ("min_line_width_inner3", "nm"),
+        ("min_line_width_inner4", "nm"),
+        ("min_annular_ring", "nm"),
     ];
     assert_eq!(check_mapping(&manifest(&all).facts), Vec::<String>::new());
 
-    let stale = check_mapping(&manifest(&all[..6]).facts);
+    let stale = check_mapping(&manifest(&all[..25]).facts);
     assert!(
-        stale.len() == 1 && stale[0].contains("outline_height") && stale[0].contains("(stale)"),
+        stale.len() == 1 && stale[0].contains("min_annular_ring") && stale[0].contains("(stale)"),
         "{stale:?}"
     );
 
@@ -701,12 +810,15 @@ fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
         "{unit:?}"
     );
 
-    assert_eq!(FACTS.len(), 7);
+    assert_eq!(FACTS.len(), 26);
     let mut names: Vec<&str> = FACTS.iter().map(|def| def.name).collect();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), FACTS.len(), "FACTS names must be unique");
-    assert!(FACTS.iter().all(|def| def.command == Cmd::Inspect));
+    let labels = Cmd::ALL.map(Cmd::name);
+    assert!(FACTS
+        .iter()
+        .all(|def| !def.docs.is_empty() && def.docs.iter().all(|doc| labels.contains(doc))));
     assert_eq!(
         [Cmd::Inspect, Cmd::Measure, Cmd::Audit, Cmd::Render].map(Cmd::name),
         ["inspect", "measure", "audit", "render"]
@@ -886,82 +998,327 @@ fn meta_parser_reads_board_zip_sha256() {
     }
 }
 
+/// 6 层板的 inspect / measure 输出：每个 FACTS 事实都能取到值（单元测试用）
+fn six_layer_docs() -> Docs {
+    let copper = [
+        ("top.gbr", "copper_top", 1),
+        ("in1.gbr", "copper_inner", 2),
+        ("in2.gbr", "copper_inner", 3),
+        ("in3.gbr", "copper_inner", 4),
+        ("in4.gbr", "copper_inner", 5),
+        ("bottom.gbr", "copper_bottom", 6),
+    ];
+    let inspected: Vec<Value> = copper
+        .iter()
+        .map(|(path, role, index)| {
+            serde_json::json!({"path": path, "role": role, "copper_index": index})
+        })
+        .collect();
+    let measured: Vec<Value> = copper
+        .iter()
+        .map(|(path, role, index)| {
+            serde_json::json!({
+                "path": path,
+                "role": role,
+                "copper_area": {"area_mm2": {"value": f64::from(*index)}, "uncertain": false},
+                "min_spacing": {"value": 1000 * index, "uncertain": false},
+                "min_width": {"value": 100 * index, "uncertain": false}
+            })
+        })
+        .collect();
+    let inspect = serde_json::json!({
+        "ok": true,
+        "data": {
+            "files": [{"path": "a.gbr"}, {"path": "b.gbr"}, {"path": "c.drl"}],
+            "layers": inspected,
+            "board": {
+                "copper_layer_count": 6,
+                "outline": {"source": "profile_layer", "width_nm": 1000, "height_nm": 2000},
+                "job": {"layer_number": 6},
+                "holes": {"total_hits": 10, "total_slots": 1, "counts_trusted": true}
+            }
+        }
+    });
+    let measure = serde_json::json!({
+        "ok": true,
+        "data": {
+            "layers": measured,
+            "annular_ring": {
+                "plated": {"value": 150_000, "uncertain": false},
+                "unknown_plating": {"not_applicable": "no_measured_holes"}
+            }
+        }
+    });
+    Docs::from([("inspect", inspect), ("measure", measure)])
+}
+
+fn extract_fact(name: &str, docs: &Docs) -> Result<Known, FactError> {
+    extract(fact_def(name).expect("mapped fact"), docs)
+}
+
 #[test]
 fn fact_extraction_reports_missing_blocked_type_and_guard() {
-    let doc = || {
-        serde_json::json!({
-            "ok": true,
-            "data": {
-                "files": [{"path": "a.gbr"}, {"path": "b.gbr"}, {"path": "c.drl"}],
-                "board": {
-                    "copper_layer_count": 2,
-                    "outline": {"source": "profile_layer", "width_nm": 1000, "height_nm": 2000},
-                    "job": {"layer_number": 2},
-                    "holes": {"total_hits": 10, "total_slots": 1, "counts_trusted": true}
-                }
-            }
-        })
-    };
-    let get = |name: &str, doc: &Value| extract(fact_def(name).expect("mapped fact"), doc);
-    let good = doc();
+    let value = |name: &str, docs: &Docs| extract_fact(name, docs).map(|known| known.value).ok();
+    let good = six_layer_docs();
     for def in &FACTS {
         assert!(extract(def, &good).is_ok(), "{}", def.name);
     }
-    assert_eq!(get("file_count", &good).ok(), Some(Value::from(3)));
-    assert_eq!(get("outline_height", &good).ok(), Some(Value::from(2000)));
+    assert_eq!(value("file_count", &good), Some(Value::from(3)));
+    assert_eq!(value("outline_height", &good), Some(Value::from(2000)));
+    assert_eq!(
+        value("copper_area_inner4", &good),
+        Some(Value::from(5_000_000))
+    );
+    assert_eq!(value("min_spacing_bottom", &good), Some(Value::from(6000)));
+    assert_eq!(
+        value("min_line_width_inner1", &good),
+        Some(Value::from(200))
+    );
+    assert_eq!(value("min_annular_ring", &good), Some(Value::from(150_000)));
 
-    let mut blocked = doc();
-    blocked["data"]["board"]["copper_layer_count"] = Value::Null;
-    let mut missing = doc();
-    missing["data"]["board"]
-        .as_object_mut()
-        .expect("board object")
-        .remove("job");
-    let mut not_array = doc();
-    not_array["data"]["files"] = serde_json::json!({"path": "a.gbr"});
-    let mut gbrjob = doc();
-    gbrjob["data"]["board"]["outline"]["source"] = Value::from("gbrjob");
-    let mut untrusted = doc();
-    untrusted["data"]["board"]["holes"]["counts_trusted"] = Value::Bool(false);
-
-    let error = |name: &str, doc: &Value| get(name, doc).expect_err("extraction must fail");
-    assert!(matches!(
-        error("copper_layer_count", &blocked),
-        FactError::Blocked(_)
-    ));
-    assert!(matches!(
-        error("job_layer_number", &missing),
-        FactError::Missing(_)
-    ));
-    assert!(matches!(
-        error("file_count", &not_array),
-        FactError::Type(_)
-    ));
-    assert!(matches!(
-        error("outline_width", &gbrjob),
-        FactError::Guard(_)
-    ));
-    assert!(matches!(
-        error("total_hits", &untrusted),
-        FactError::Guard(_)
-    ));
-    assert!(matches!(
-        error("total_slots", &untrusted),
-        FactError::Guard(_)
-    ));
-
-    for (err, prefix) in [
-        (error("job_layer_number", &missing), "missing "),
-        (error("copper_layer_count", &blocked), "blocked (null) "),
-        (error("file_count", &not_array), "type "),
-        (error("outline_width", &gbrjob), "guard "),
+    let edit = |label: &'static str, pointer: &str, value: Value| {
+        let mut docs = six_layer_docs();
+        *docs
+            .get_mut(label)
+            .and_then(|doc| doc.pointer_mut(pointer))
+            .expect("existing pointer") = value;
+        docs
+    };
+    let not_applicable = serde_json::json!({"not_applicable": "no_measured_holes"});
+    let no_field = serde_json::json!({});
+    for (name, docs, expected) in [
+        (
+            "copper_layer_count",
+            edit("inspect", "/data/board/copper_layer_count", Value::Null),
+            "blocked (null) /data/board/copper_layer_count",
+        ),
+        (
+            "job_layer_number",
+            edit("inspect", "/data/board/job", Value::Null),
+            "missing /data/board/job/layer_number",
+        ),
+        (
+            "file_count",
+            edit("inspect", "/data/files", no_field.clone()),
+            "type /data/files is {}, expected an array",
+        ),
+        (
+            "outline_width",
+            edit(
+                "inspect",
+                "/data/board/outline/source",
+                Value::from("gbrjob"),
+            ),
+            "guard /data/board/outline/source is \"gbrjob\", expected \"profile_layer\"",
+        ),
+        (
+            "outline_width",
+            edit("inspect", "/data/board/outline", Value::Null),
+            "guard /data/board/outline/source missing",
+        ),
+        (
+            "total_hits",
+            edit(
+                "inspect",
+                "/data/board/holes/counts_trusted",
+                Value::from(false),
+            ),
+            "guard /data/board/holes/counts_trusted is false, expected true",
+        ),
+        (
+            "total_slots",
+            edit(
+                "inspect",
+                "/data/board/holes/counts_trusted",
+                Value::from(false),
+            ),
+            "guard /data/board/holes/counts_trusted is false, expected true",
+        ),
+        (
+            "copper_area_top",
+            edit("measure", "/data/layers/0/copper_area", Value::Null),
+            "blocked (null) measure layer \"top.gbr\" /copper_area",
+        ),
+        (
+            "min_spacing_top",
+            edit(
+                "measure",
+                "/data/layers/0/min_spacing",
+                not_applicable.clone(),
+            ),
+            "not_applicable no_measured_holes measure layer \"top.gbr\" /min_spacing",
+        ),
+        (
+            "min_line_width_top",
+            edit("measure", "/data/layers/0/min_width", no_field),
+            "missing measure layer \"top.gbr\" /min_width/value",
+        ),
+        (
+            "min_annular_ring",
+            edit("measure", "/data/annular_ring", Value::Null),
+            "blocked (null) /data/annular_ring",
+        ),
+        (
+            "min_annular_ring",
+            edit("measure", "/data/annular_ring/plated", not_applicable),
+            "not_applicable no_measured_holes /data/annular_ring/plated",
+        ),
     ] {
-        let text = err.to_string();
+        let error = extract_fact(name, &docs).expect_err("extraction must fail");
+        assert_eq!(error.to_string(), expected, "{name}");
+    }
+}
+
+#[test]
+fn copper_facts_pick_the_layer_by_role_and_copper_index() {
+    let value = |name: &str, docs: &Docs| extract_fact(name, docs).map(|known| known.value).ok();
+    // measure 按 path 排序：in10 排在 in9 之前，与叠层顺序相反
+    let docs = |inspect_layers: Value| {
+        Docs::from([
+            (
+                "inspect",
+                serde_json::json!({"data": {"layers": inspect_layers}}),
+            ),
+            (
+                "measure",
+                serde_json::json!({"data": {"layers": [
+                    {"path": "bottom.gbr", "role": "copper_bottom", "min_width": {"value": 4}},
+                    {"path": "in10.gbr", "role": "copper_inner", "min_width": {"value": 3}},
+                    {"path": "in9.gbr", "role": "copper_inner", "min_width": {"value": 2}},
+                    {"path": "top.gbr", "role": "copper_top", "min_width": {"value": 1}}
+                ]}}),
+            ),
+        ])
+    };
+    let layer = |path: &str, role: &str, index: Value| serde_json::json!({"path": path, "role": role, "copper_index": index});
+    let good = docs(Value::from(vec![
+        layer("top.gbr", "copper_top", Value::from(1)),
+        layer("in9.gbr", "copper_inner", Value::from(2)),
+        layer("in10.gbr", "copper_inner", Value::from(3)),
+        layer("bottom.gbr", "copper_bottom", Value::Null),
+    ]));
+    for (name, expected) in [
+        ("min_line_width_top", 1),
+        ("min_line_width_inner1", 2),
+        ("min_line_width_inner2", 3),
+        ("min_line_width_bottom", 4),
+    ] {
+        assert_eq!(value(name, &good), Some(Value::from(expected)), "{name}");
+    }
+
+    let error = |name: &str, docs: &Docs| {
+        extract_fact(name, docs)
+            .expect_err("extraction must fail")
+            .to_string()
+    };
+    assert_eq!(
+        error("min_line_width_inner3", &good),
+        "guard expected exactly one inspect layer with role copper_inner and copper_index 4, found 0"
+    );
+    let duplicate = docs(Value::from(vec![
+        layer("top.gbr", "copper_top", Value::from(1)),
+        layer("in9.gbr", "copper_top", Value::from(1)),
+        layer("gone.gbr", "copper_bottom", Value::from(2)),
+    ]));
+    assert_eq!(
+        error("min_line_width_top", &duplicate),
+        "guard expected exactly one inspect layer with role copper_top, found 2"
+    );
+    assert_eq!(
+        error("min_line_width_bottom", &duplicate),
+        "guard expected exactly one measure layer with path \"gone.gbr\", found 0"
+    );
+}
+
+#[test]
+fn annular_ring_takes_the_smaller_plating_class() {
+    let ring = |plated: Value, unknown: Value| {
+        annular_ring(&serde_json::json!({
+            "data": {"annular_ring": {"plated": plated, "unknown_plating": unknown}}
+        }))
+        .map(|known| known.value)
+        .map_err(|e| e.to_string())
+    };
+    let nm = |value: i64| serde_json::json!({"value": value});
+    let none = || serde_json::json!({"not_applicable": "no_measured_holes"});
+    assert_eq!(ring(nm(200), nm(150)), Ok(Value::from(150)));
+    assert_eq!(ring(nm(150), nm(200)), Ok(Value::from(150)));
+    assert_eq!(ring(nm(200), none()), Ok(Value::from(200)));
+    assert_eq!(ring(none(), nm(150)), Ok(Value::from(150)));
+    for (plated, unknown, error) in [
+        (
+            nm(200),
+            Value::Null,
+            "blocked (null) /data/annular_ring/unknown_plating",
+        ),
+        (
+            Value::Null,
+            nm(150),
+            "blocked (null) /data/annular_ring/plated",
+        ),
+        (
+            none(),
+            Value::Null,
+            "blocked (null) /data/annular_ring/unknown_plating",
+        ),
+        (
+            none(),
+            none(),
+            "not_applicable no_measured_holes /data/annular_ring/plated",
+        ),
+        (
+            serde_json::json!({"value": 1.5}),
+            none(),
+            "type 1.5 is not an integer",
+        ),
+    ] {
+        assert_eq!(ring(plated, unknown), Err(error.to_owned()));
+    }
+}
+
+#[test]
+fn mm2_converts_to_um2_only_on_whole_quanta() {
+    let um2 = |mm2: Value| mm2_to_um2(&mm2).map_err(|e| e.to_string());
+    assert_eq!(
+        um2(Value::from(1323.790181)),
+        Ok(Value::from(1_323_790_181))
+    );
+    assert_eq!(um2(Value::from(0.000001)), Ok(Value::from(1)));
+    assert_eq!(um2(Value::from(0)), Ok(Value::from(0)));
+    for mm2 in [Value::from(1.0000005), Value::from("1.5"), Value::Null] {
         assert!(
-            text.starts_with(prefix),
-            "{text:?} must start with {prefix:?}"
+            um2(mm2.clone()).is_err_and(|e| e.starts_with("type ")),
+            "{mm2}"
         );
     }
+}
+
+#[test]
+fn uncertain_values_are_compared_and_flagged() {
+    let mut docs = six_layer_docs();
+    let measure = docs.get_mut("measure").expect("measure doc");
+    measure["data"]["layers"][0]["min_spacing"]["uncertain"] = Value::Bool(true);
+    let fact = |expect: i64| Fact {
+        name: "min_spacing_top".to_owned(),
+        expect: Number::Int(expect),
+        tol: None,
+    };
+    let known = extract_fact("min_spacing_top", &docs).expect("known value");
+    assert_eq!(compare(&fact(1000), &known.value), Ok(()));
+    assert!(compare(&fact(1001), &known.value).is_err());
+    assert_eq!(
+        fact_line("unit-a", &fact(1000), Some(&known), &Outcome::Pass),
+        "CORPUS-FACT unit-a min_spacing_top expect=1000 actual=1000 uncertain=true result=pass"
+    );
+    let certain = extract_fact("min_spacing_bottom", &docs).expect("known value");
+    assert_eq!(
+        fact_line("unit-a", &fact(1000), Some(&certain), &Outcome::Fail),
+        "CORPUS-FACT unit-a min_spacing_top expect=1000 actual=6000 result=fail"
+    );
+    assert_eq!(
+        fact_line("unit-a", &fact(1000), None, &Outcome::XFail),
+        "CORPUS-FACT unit-a min_spacing_top expect=1000 actual=- result=xfail"
+    );
 }
 
 #[test]
@@ -1016,6 +1373,17 @@ fn tolerance_comparison_follows_the_corpus_contract() {
         }),
     );
     assert_eq!(compare(&negative, &Value::from(-1010)), Ok(()));
+
+    // um2：rel_tol 0.0005
+    let area = fact(
+        Number::Int(1_323_790_181),
+        Some(Tol {
+            abs: 0.0,
+            rel: 0.0005,
+        }),
+    );
+    assert_eq!(compare(&area, &Value::from(1_324_452_076)), Ok(()));
+    assert!(compare(&area, &Value::from(1_324_452_077)).is_err());
 
     let float = fact(Number::Float(1.5), Some(Tol { abs: 0.5, rel: 0.0 }));
     assert_eq!(compare(&float, &Value::from(2)), Ok(()));
@@ -1157,7 +1525,12 @@ fn registered_facts_only_waive_missing_values() {
         tol: None,
     };
     let missing = || Err(FactError::Missing("/data/files".to_owned()));
-    let known = |n: i64| Ok(Value::from(n));
+    let known = |n: i64| {
+        Ok(Known {
+            value: Value::from(n),
+            uncertain: false,
+        })
+    };
 
     // (登记, 取值结果, 判定, xfail, xpass, failures, 阻断行的开头)
     let mismatch = "CORPUS-FAIL unit-a fact:file_count expected 3, got 4";
@@ -1195,7 +1568,7 @@ fn registered_facts_only_waive_missing_values() {
             tally: Tally::default(),
         };
         let waiver = is_registered && outcome == Outcome::Fail;
-        assert_eq!(judge.fact(&fact, actual), outcome, "{case}");
+        assert_eq!(judge.fact(&fact, &actual), outcome, "{case}");
         assert!(judge.evaluated.contains("fact:file_count"), "{case}");
         let tally = &judge.tally;
         assert_eq!((tally.xfail, tally.xpass, tally.failures), counts, "{case}");
@@ -1248,7 +1621,7 @@ fn worktree_changes_lists_untracked_and_changed_paths() {
     assert!(err.contains("git status"), "{err}");
 }
 
-/// 7 个事实名与 unit 的词表（单元测试用）
+/// FACTS 的事实名与 unit 组成的词表（单元测试用）
 fn test_vocab() -> BTreeMap<String, ManifestFact> {
     FACTS
         .iter()
@@ -1493,41 +1866,157 @@ fn fact_def(name: &str) -> Option<&'static FactDef> {
     TABLE.iter().find(|def| def.name == name)
 }
 
-/// 按 FactDef 从命令 JSON 中取事实值：先查前置守卫，再取指针处的值（或数组长度）
-fn extract(def: &FactDef, doc: &Value) -> Result<Value, FactError> {
-    match def.guard {
-        Guard::None => {}
-        Guard::Bool(pointer, want) => match doc.pointer(pointer) {
-            None => return Err(FactError::Guard(format!("{pointer} missing"))),
-            Some(Value::Bool(b)) if *b == want => {}
-            Some(other) => {
-                return Err(FactError::Guard(format!(
-                    "{pointer} is {other}, expected {want}"
-                )))
-            }
-        },
-        Guard::Str(pointer, want) => match doc.pointer(pointer) {
-            None => return Err(FactError::Guard(format!("{pointer} missing"))),
-            Some(Value::String(s)) if s == want => {}
-            Some(other) => {
-                return Err(FactError::Guard(format!(
-                    "{pointer} is {other}, expected {want:?}"
-                )))
-            }
-        },
-    }
-    let (Extract::Pointer(pointer) | Extract::Len(pointer)) = def.extract;
-    let value = match doc.pointer(pointer) {
-        None => return Err(FactError::Missing(pointer.to_owned())),
-        Some(Value::Null) => return Err(FactError::Blocked(pointer.to_owned())),
-        Some(value) => value,
+/// 按 FactDef 从命令输出中取事实值：先查前置守卫，再取值。调用前须确认 def.docs 都在 docs 中
+fn extract(def: &FactDef, docs: &Docs) -> Result<Known, FactError> {
+    let doc = &docs[def.docs[0]];
+    check_guard(&def.guard, doc)?;
+    let exact = |value: Value| Known {
+        value,
+        uncertain: false,
     };
-    match (&def.extract, value) {
-        (Extract::Pointer(_), value) => Ok(value.clone()),
-        (Extract::Len(_), Value::Array(items)) => Ok(Value::from(items.len())),
-        (Extract::Len(_), other) => Err(FactError::Type(format!(
+    match def.extract {
+        Extract::Pointer(pointer) => Ok(exact(present(doc, "", pointer)?.clone())),
+        Extract::Len(pointer) => Ok(exact(Value::from(array(doc, pointer)?.len()))),
+        Extract::Copper { layer, metric } => copper_metric(docs, layer, metric),
+        Extract::AnnularRing => annular_ring(&docs["measure"]),
+    }
+}
+
+fn check_guard(guard: &Guard, doc: &Value) -> Result<(), FactError> {
+    let (pointer, want) = match *guard {
+        Guard::None => return Ok(()),
+        Guard::Bool(pointer, want) => (pointer, Value::from(want)),
+        Guard::Str(pointer, want) => (pointer, Value::from(want)),
+    };
+    match doc.pointer(pointer) {
+        None => Err(FactError::Guard(format!("{pointer} missing"))),
+        Some(actual) if *actual == want => Ok(()),
+        Some(actual) => Err(FactError::Guard(format!(
+            "{pointer} is {actual}, expected {want}"
+        ))),
+    }
+}
+
+/// 指针处的非 null 值；at 是消息中指针前的位置说明
+fn present<'a>(doc: &'a Value, at: &str, pointer: &str) -> Result<&'a Value, FactError> {
+    match doc.pointer(pointer) {
+        None => Err(FactError::Missing(format!("{at}{pointer}"))),
+        Some(Value::Null) => Err(FactError::Blocked(format!("{at}{pointer}"))),
+        Some(value) => Ok(value),
+    }
+}
+
+fn array<'a>(doc: &'a Value, pointer: &str) -> Result<&'a Vec<Value>, FactError> {
+    match present(doc, "", pointer)? {
+        Value::Array(items) => Ok(items),
+        other => Err(FactError::Type(format!(
             "{pointer} is {other}, expected an array"
         ))),
+    }
+}
+
+/// 恰好一项时返回该项；what 说明找的是什么
+fn only<'a>(
+    items: &'a [Value],
+    what: &str,
+    want: impl Fn(&Value) -> bool,
+) -> Result<&'a Value, FactError> {
+    let found: Vec<&Value> = items.iter().filter(|item| want(item)).collect();
+    match found.as_slice() {
+        [item] => Ok(*item),
+        _ => Err(FactError::Guard(format!(
+            "expected exactly one {what}, found {}",
+            found.len()
+        ))),
+    }
+}
+
+/// 测量对象（object 指针处）中 value 指针处的值；对象为 null 或 {"not_applicable": <原因>} 时无值
+fn measured(doc: &Value, at: &str, object: &str, value: &str) -> Result<Known, FactError> {
+    let measurement = present(doc, at, object)?;
+    if let Some(reason) = measurement.get("not_applicable") {
+        let reason = reason
+            .as_str()
+            .map_or_else(|| reason.to_string(), str::to_owned);
+        return Err(FactError::NotApplicable(format!("{reason} {at}{object}")));
+    }
+    Ok(Known {
+        value: present(measurement, &format!("{at}{object}"), value)?.clone(),
+        uncertain: measurement.get("uncertain") == Some(&Value::Bool(true)),
+    })
+}
+
+/// 面积测量对象的 area_mm2.value，换算为 um2
+fn measured_area(doc: &Value, at: &str, object: &str) -> Result<Known, FactError> {
+    let area = measured(doc, at, object, "/area_mm2/value")?;
+    Ok(Known {
+        value: mm2_to_um2(&area.value)?,
+        ..area
+    })
+}
+
+/// mm² → 整数 um²。copperlens 的面积是 1 um² 的整数倍（6 位小数），残差超过 1e-3 um² 即不是这种输出
+fn mm2_to_um2(mm2: &Value) -> Result<Value, FactError> {
+    let um2 = mm2.as_f64().map(|v| v * 1e6);
+    match um2 {
+        Some(um2) if (um2 - um2.round()).abs() <= 1e-3 => Ok(Value::from(um2.round() as i64)),
+        _ => Err(FactError::Type(format!(
+            "{mm2} mm2 is not a whole number of um2"
+        ))),
+    }
+}
+
+/// 一个铜层的测量值。measure 的层按 path 排序且没有 copper_index，所以先在 inspect 的 layers 中定层。
+/// Top / Bottom 只看 role（2 层板 copper_bottom 的 copper_index 可以为 null）
+fn copper_metric(docs: &Docs, layer: CopperLayer, metric: Metric) -> Result<Known, FactError> {
+    let (role, index) = match layer {
+        CopperLayer::Top => ("copper_top", None),
+        CopperLayer::Bottom => ("copper_bottom", None),
+        CopperLayer::Inner(n) => ("copper_inner", Some(n + 1)),
+    };
+    let what = index.map_or_else(
+        || format!("inspect layer with role {role}"),
+        |index| format!("inspect layer with role {role} and copper_index {index}"),
+    );
+    let inspected = only(array(&docs["inspect"], "/data/layers")?, &what, |layer| {
+        layer["role"] == role && index.is_none_or(|index| layer["copper_index"] == index)
+    })?;
+    let path = present(inspected, "inspect layer ", "/path")?;
+    let what = format!("measure layer with path {path}");
+    let layers = array(&docs["measure"], "/data/layers")?;
+    let measured_layer = only(layers, &what, |layer| layer["path"] == *path)?;
+    let at = format!("measure layer {path} ");
+    match metric {
+        Metric::Area => measured_area(measured_layer, &at, "/copper_area"),
+        Metric::Spacing => measured(measured_layer, &at, "/min_spacing", "/value"),
+        Metric::Width => measured(measured_layer, &at, "/min_width", "/value"),
+    }
+}
+
+/// plated 与 unknown_plating 的较小值；任一类为 null 即无值，不能用另一类代替
+fn annular_ring(doc: &Value) -> Result<Known, FactError> {
+    let ring = present(doc, "", "/data/annular_ring")?;
+    let class = |pointer: &str| {
+        let known = match measured(ring, "/data/annular_ring", pointer, "/value") {
+            Err(e @ FactError::NotApplicable(_)) => return Ok(Err(e)),
+            other => other?,
+        };
+        match known.value.as_i64() {
+            Some(nm) => Ok(Ok((nm, known))),
+            None => Err(FactError::Type(format!(
+                "{} is not an integer",
+                known.value
+            ))),
+        }
+    };
+    match (class("/plated")?, class("/unknown_plating")?) {
+        (Ok(plated), Ok(unknown)) => Ok(if unknown.0 < plated.0 {
+            unknown.1
+        } else {
+            plated.1
+        }),
+        (Ok((_, known)), Err(_)) | (Err(_), Ok((_, known))) => Ok(known),
+        (Err(e), Err(_)) => Err(e),
     }
 }
 
@@ -1695,7 +2184,7 @@ fn check_board(
         tally: Tally::default(),
     };
 
-    let mut docs: BTreeMap<Cmd, Option<Value>> = BTreeMap::new();
+    let mut docs = Docs::new();
     for cmd in Cmd::ALL {
         let mut reps = Vec::with_capacity(REPEAT);
         for threads in RAYON_THREADS {
@@ -1733,33 +2222,24 @@ fn check_board(
                 }
             }
         }
-        docs.insert(cmd, if clean { doc } else { None });
+        if let (true, Some(doc)) = (clean, doc) {
+            docs.insert(cmd.name(), doc);
+        }
     }
 
     for fact in &board.facts {
         let def = fact_def(&fact.name).expect("L0 checked the FACTS mapping");
         let check = format!("fact:{}", fact.name);
-        let Some(doc) = docs.get(&def.command).and_then(Option::as_ref) else {
+        if let Some(label) = def.docs.iter().find(|label| !docs.contains_key(*label)) {
             // 命令输出因不可豁免的 L1 失败不可用：即使登记也不算 xfail
-            println!(
-                "CORPUS-FACT {id} {} expect={} actual=- result=fail",
-                fact.name, fact.expect
-            );
+            println!("{}", fact_line(id, fact, None, &Outcome::Fail));
             judge.evaluated.insert(check.clone());
-            judge.fail(&check, &format!("{}_unavailable", def.command.name()));
+            judge.fail(&check, &format!("{label}_unavailable"));
             continue;
-        };
-        let value = extract(def, doc);
-        let actual = value
-            .as_ref()
-            .map_or_else(|_| "-".to_owned(), Value::to_string);
-        let outcome = judge.fact(fact, value);
-        println!(
-            "CORPUS-FACT {id} {} expect={} actual={actual} result={}",
-            fact.name,
-            fact.expect,
-            outcome.name()
-        );
+        }
+        let actual = extract(def, &docs);
+        let outcome = judge.fact(fact, &actual);
+        println!("{}", fact_line(id, fact, actual.as_ref().ok(), &outcome));
         if outcome == Outcome::Pass {
             judge.tally.facts_pass += 1;
         }
@@ -1783,6 +2263,22 @@ fn check_board(
     judge.tally
 }
 
+/// CORPUS-FACT 行；known 为 None 即没有取到值
+fn fact_line(id: &str, fact: &Fact, known: Option<&Known>, outcome: &Outcome) -> String {
+    let actual = known.map_or_else(|| "-".to_owned(), |known| known.value.to_string());
+    let uncertain = if known.is_some_and(|known| known.uncertain) {
+        " uncertain=true"
+    } else {
+        ""
+    };
+    format!(
+        "CORPUS-FACT {id} {} expect={} actual={actual}{uncertain} result={}",
+        fact.name,
+        fact.expect,
+        outcome.name()
+    )
+}
+
 /// 一块板上各检查的分类、输出与计数
 struct Judge<'a> {
     board: &'a str,
@@ -1802,13 +2298,13 @@ impl Judge<'_> {
     }
 
     /// 一条事实：known-defects 只豁免取不到值（FactError）；取到值但与真值不符时，登记与否都失败
-    fn fact(&mut self, fact: &Fact, actual: Result<Value, FactError>) -> Outcome {
+    fn fact(&mut self, fact: &Fact, actual: &Result<Known, FactError>) -> Outcome {
         let check = format!("fact:{}", fact.name);
         let value = match actual {
-            Ok(value) => value,
+            Ok(known) => &known.value,
             Err(e) => return self.report(&check, true, &e.to_string()),
         };
-        let Err(mut detail) = compare(fact, &value) else {
+        let Err(mut detail) = compare(fact, value) else {
             return self.report(&check, false, "");
         };
         if let Some(defect) = self.registry.get(&(self.board, check.as_str())) {
