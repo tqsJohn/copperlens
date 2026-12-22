@@ -2,11 +2,14 @@
 //!
 //! 前置条件（`infer`，由 `load_board` 在各层解析之后调用），任一不满足就不展开几何：
 //!
-//! - 至少两个层文件；没有 Profile 层；没有角色被阻断的层，也没有角色未知的非钻孔层（都可能是铜）；
-//! - 每个 gbrjob 都导入无诊断，都没有声明 Size 的 X 或 Y，且声明为铜或板框的文件都在包内；
-//! - 没有成为层的输入文件从文件名看都不是铜、板框或 gbrjob。无法识别格式的文件与跳过的符号链接没有
-//!   读到内容；内容重复而被丢弃的文件看保留的那份：保留的是铜层时已检查过，不阻止推断（同一套文件
-//!   在两个目录里各放一份很常见）；
+//! - 至少两个层文件；没有 Profile 层；没有角色被阻断的层，也没有角色未知的层（都可能是铜），文件名不是
+//!   铜或板框的钻孔内容层除外；
+//! - 每个 gbrjob 都导入无诊断，都没有声明 Size 的 X 或 Y，声明为铜或板框的文件都在包内，声明的
+//!   LayerNumber 与识别出的铜层数相同；
+//! - 没有成为层的输入文件从文件名看都不是铜、板框、GM<n>（n ≥ 1）或 gbrjob。无法识别格式的文件与
+//!   跳过的符号链接没有读到内容；内容重复而被丢弃的文件看保留的那份：铜的保留的是铜层、GM<n> 的保留
+//!   的是候选层时已检查过，不阻止推断（同一套文件在两个目录里各放一份很常见）；
+//! - 候选层与铜层都有结束标记（没有 gerber_end_missing）：缺少时内容可能被截断；
 //! - 角色为 Other、只有文件名声明的 GM<n>（n ≥ 1）恰好一层，且 n ≥ 2。只按文件名计数，几何不参与
 //!   挑选；用 layer_role 等声明过的层不计。GM1 另有不看几何的回退（见 [`crate::identify`]）。
 //!
@@ -27,7 +30,7 @@
 //! 都在包围盒内。不用全部线段的总奇偶：板框外再套两层图框时，铜外有三个环，总奇偶仍为奇数。
 //!
 //! 已知限制：层上只有一个包住全部铜的图框、拼板外框、布线边界，或小于板框的装配框、禁布框时，几何上
-//! 与板框无法区分，会被接受。
+//! 与板框无法区分，会被接受。板框顶点上另有零长度线段时，该坐标的端点数为 4，会被拒绝。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,16 +47,21 @@ use copperlens_model::graphics::{BBox, FilePolarity, ImagePolarity, Polarity, Re
 use copperlens_model::layer::LayerRole;
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
-use copperlens_model::source::Source;
-use copperlens_naming::mechanical_layer;
+use copperlens_model::source::{Source, SourceFileId};
+use copperlens_naming::{classify, mechanical_layer};
 
 use crate::identify::infer_mechanical_outline;
 use crate::load::expand_one;
 use crate::measure::config::SPACING_PAIR_EVAL_MAX;
 
 /// 满足模块文档的全部条件时，把唯一的 GM<n> 层提升为推断的 Profile，返回对应的诊断。
-/// inputs_settled：关于 gbrjob 与没有成为层的文件的前置条件都满足（由 `load_board` 判断）。
-pub(crate) fn infer(layers: &mut [BoardLayer], inputs_settled: bool) -> Option<Diagnostic> {
+/// inputs_settled：关于 gbrjob 与没有成为层的文件的前置条件都满足（由 `load_board` 判断）；
+/// truncated：没有结束标记的 Gerber 层。
+pub(crate) fn infer(
+    layers: &mut [BoardLayer],
+    inputs_settled: bool,
+    truncated: &BTreeSet<SourceFileId>,
+) -> Option<Diagnostic> {
     if !inputs_settled || layers.len() < 2 || !layers.iter().all(role_is_settled) {
         return None;
     }
@@ -68,6 +76,10 @@ pub(crate) fn infer(layers: &mut [BoardLayer], inputs_settled: bool) -> Option<D
         .iter()
         .filter(|l| l.identity.role.known().is_some_and(|r| r.is_copper()))
         .collect();
+    let is_truncated = |layer: &BoardLayer| truncated.contains(&layer.file);
+    if is_truncated(&layers[index]) || copper.iter().any(|l| is_truncated(l)) {
+        return None;
+    }
     encloses_copper(&layers[index], &copper).ok()?;
     let layer = &mut layers[index];
     Some(infer_mechanical_outline(&layer.path, &mut layer.identity))
@@ -77,13 +89,27 @@ pub(crate) fn infer(layers: &mut [BoardLayer], inputs_settled: bool) -> Option<D
 fn role_is_settled(layer: &BoardLayer) -> bool {
     match layer.identity.role.known() {
         None | Some(LayerRole::Profile) => false,
-        Some(LayerRole::Unknown) => matches!(layer.content, LayerContent::Drill(_)),
+        Some(LayerRole::Unknown) => {
+            matches!(layer.content, LayerContent::Drill(_))
+                && !names_copper(&layer.path)
+                && !names_outline(&layer.path)
+        }
         Some(_) => true,
     }
 }
 
+/// 文件名规则把 path 当作铜层。
+pub(crate) fn names_copper(path: &str) -> bool {
+    classify(path).iter().any(|m| m.role.is_copper())
+}
+
+/// 文件名规则把 path 当作板框。
+pub(crate) fn names_outline(path: &str) -> bool {
+    classify(path).iter().any(|m| m.role == LayerRole::Profile)
+}
+
 /// 只由文件名识别为 Other 的 GM<n> 层的编号 n。
-fn undeclared_mechanical(layer: &BoardLayer) -> Option<u32> {
+pub(crate) fn undeclared_mechanical(layer: &BoardLayer) -> Option<u32> {
     let identity = &layer.identity;
     let by_name_only = identity
         .claims

@@ -18,7 +18,7 @@
 //!    格式候选追加证据、调整 confidence，chosen 与 Blocked 字段不变（D4 + C3）；
 //! 8. 仍没有 Profile 层时，唯一的 Altium GM<n>（n ≥ 2）经几何证明闭合并包住全部铜后推断为板框
 //!    （[`crate::outline_infer`]；晚于步骤 7，推断的板框不作钻孔格式的证据；没有成为层的文件与 job
-//!    声明的文件可能是没检查到的铜或板框时不推断），然后求叠层顺序；
+//!    的声明表明可能有没检查到的铜或板框时不推断），然后求叠层顺序；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -43,7 +43,7 @@ use copperlens_geom::expand::{
 use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
-    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, IngestCode, LayerCode,
+    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, GerberCode, IngestCode, LayerCode,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{BBox, ObjectKind, Polarity, Segment, SrcPos};
@@ -52,14 +52,14 @@ use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRol
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, SourceFile, SourceFileId, Span};
-use copperlens_naming::classify;
+use copperlens_naming::mechanical_layer;
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
 
 use crate::identify::{self, IdentifyInput};
 use crate::ingest::{ingest_paths, Duplicate, IngestError, DEFAULT_LIMITS};
 use crate::inspect::pii;
-use crate::outline_infer;
+use crate::outline_infer::{self, names_copper, names_outline};
 use crate::x2::{collect_layer_x2, LayerX2};
 
 /// 层角色覆盖参数（Gerber 与 Excellon 都适用）。
@@ -222,7 +222,21 @@ pub fn load_board(
             &layer_paths,
             &layers,
         );
-    diagnostics.extend(outline_infer::infer(&mut layers, inputs_settled));
+    let truncated: BTreeSet<SourceFileId> = layers
+        .iter()
+        .zip(&layer_diags)
+        .filter(|(_, diags)| {
+            diags
+                .iter()
+                .any(|d| d.code == GerberCode::EndMissing.into())
+        })
+        .map(|(layer, _)| layer.file)
+        .collect();
+    diagnostics.extend(outline_infer::infer(
+        &mut layers,
+        inputs_settled,
+        &truncated,
+    ));
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (stack_order, stack_diags) =
@@ -557,8 +571,9 @@ fn claims_from_job(
     (claims, diags, redacted)
 }
 
-/// 输入中没有未检查到的铜、板框或 gbrjob：没有成为层的文件（无法识别、内容重复、跳过的符号链接）
-/// 从文件名看都不是，每个 job（包括步骤 4 忽略的）声明为铜或板框的文件也都在。
+/// 输入中没有未检查到的铜、板框、GM<n> 或 gbrjob：没有成为层的文件（无法识别、内容重复、跳过的符号
+/// 链接）从文件名看都不是，每个 job（包括步骤 4 忽略的）声明为铜或板框的文件也都在，声明的铜层数与
+/// 识别出的相同。
 fn no_unseen_layer(
     files: &[SourceFile],
     duplicates: &[Duplicate],
@@ -578,6 +593,11 @@ fn no_unseen_layer(
         .filter(|d| copper.contains(&d.kept))
         .map(|d| d.path.as_str())
         .collect();
+    let candidates: BTreeSet<SourceFileId> = layers
+        .iter()
+        .filter(|l| outline_infer::undeclared_mechanical(l).is_some())
+        .map(|l| l.file)
+        .collect();
     let job_files: BTreeSet<SourceFileId> = jobs.iter().map(|(file, _)| file.id).collect();
 
     files
@@ -585,26 +605,27 @@ fn no_unseen_layer(
         .filter(|f| f.format.is_none())
         .map(|f| &f.path)
         .chain(skipped_links)
-        .all(|path| !names_copper(path) && !names_outline(path) && !names_job(path))
+        .all(|path| {
+            !names_copper(path)
+                && !names_outline(path)
+                && !names_job(path)
+                && mechanical_layer(path).is_none()
+        })
         && duplicates.iter().all(|d| {
             !names_outline(&d.path)
                 && (!names_copper(&d.path) || copper.contains(&d.kept))
                 && (!names_job(&d.path) || job_files.contains(&d.kept))
+                && (mechanical_layer(&d.path).is_none() || candidates.contains(&d.kept))
         })
         && jobs
             .iter()
             .filter_map(|(file, doc)| Some((file, doc.as_ref()?)))
             .all(|(file, doc)| {
                 declared_layers_present(&file.path, doc, layer_paths, &copper_copies)
+                    && doc
+                        .layer_number
+                        .is_none_or(|n| usize::try_from(n) == Ok(copper.len()))
             })
-}
-
-fn names_copper(path: &str) -> bool {
-    classify(path).iter().any(|m| m.role.is_copper())
-}
-
-fn names_outline(path: &str) -> bool {
-    classify(path).iter().any(|m| m.role == LayerRole::Profile)
 }
 
 fn names_job(path: &str) -> bool {

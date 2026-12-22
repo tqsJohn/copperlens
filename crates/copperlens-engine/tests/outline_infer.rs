@@ -90,6 +90,16 @@ fn job_with(path: &str, function: &str) -> String {
     job_listing(&files)
 }
 
+/// 去掉文件末尾的 M02，内容可能被截断。
+fn without_end(text: &str) -> String {
+    text.trim_end()
+        .strip_suffix("M02*")
+        .expect("ends with M02")
+        .to_owned()
+}
+
+const DRILL: &str = "M48\nMETRIC,TZ\nT1C0.800\n%\nT1\nX5.000Y5.000\nM30\n";
+
 /// 无 BOM 的 UTF-16LE（只用于 ASCII 文本），嗅探不出格式。
 fn utf16(text: &str) -> String {
     text.chars().flat_map(|c| [c, '\0']).collect()
@@ -470,6 +480,66 @@ fn gm2_is_not_inferred_when_a_precondition_fails() {
             Missing,
             Some("layer_job_multiple"),
         ),
+        (
+            "unrecognized GM1",
+            board_and(vec![("board.GM1", utf16(&outline(41)))]),
+            Missing,
+            Some("ingest_unrecognized_file"),
+        ),
+        (
+            "unrecognized GM3",
+            board_and(vec![("board.GM3", String::new())]),
+            Missing,
+            Some("ingest_unrecognized_file"),
+        ),
+        (
+            "GM3 dropped as a copy of a mask",
+            board_and(vec![
+                ("a/board.GBS", outline(39)),
+                ("board.GM3", outline(39)),
+            ]),
+            Missing,
+            Some("ingest_duplicate_content"),
+        ),
+        (
+            "drill content named as copper",
+            board_and(vec![("board.G1", DRILL.to_owned())]),
+            Missing,
+            Some("layer_role_unknown"),
+        ),
+        (
+            "drill content named as GKO",
+            board_and(vec![("board.GKO", DRILL.to_owned())]),
+            Missing,
+            Some("layer_role_unknown"),
+        ),
+        (
+            "truncated copper",
+            board_with("board.GTL", "board.GTL", without_end(&altium("board.GTL"))),
+            Missing,
+            Some("gerber_end_missing"),
+        ),
+        (
+            "truncated GM2",
+            board_with("board.GM2", "board.GM2", without_end(&outline(40))),
+            Missing,
+            Some("gerber_end_missing"),
+        ),
+        (
+            "job declares four copper layers",
+            board_and(vec![("board.gbrjob", job("{\"LayerNumber\": 4}"))]),
+            Missing,
+            Some("layer_job_layer_count_mismatch"),
+        ),
+        (
+            "ignored job declares four copper layers",
+            board_and(vec![
+                ("a.gbrjob", job("{\"LayerNumber\": 2}")),
+                ("z.gbrjob", job("{\"LayerNumber\": 4}")),
+            ]),
+            Missing,
+            Some("layer_job_multiple"),
+        ),
     ];
     for (row, files, expected, code) in rows {
         let out = inspect(&files);
@@ -503,20 +573,20 @@ fn gm2_is_not_inferred_when_a_precondition_fails() {
     }
 }
 
-/// 没有成为层的文件不可能是没检查到的铜或板框时，仍然推断。
+/// 没有成为层的文件不可能是没检查到的铜或板框，且各前置条件都满足时，仍然推断。
 #[test]
 fn gm2_is_inferred_when_no_layer_is_unseen() {
     // 同一套文件（含 gbrjob）在两个目录里各放一份：保留 a/，z/ 全部丢弃
-    let job = job_listing(&COPPER);
+    let listing = job_listing(&COPPER);
     let twice: Files = vec![
         ("a/board.GTL", altium("board.GTL")),
         ("a/board.GBL", altium("board.GBL")),
         ("a/board.GM2", outline(40)),
-        ("a/board.gbrjob", job.clone()),
+        ("a/board.gbrjob", listing.clone()),
         ("z/board.GTL", altium("board.GTL")),
         ("z/board.GBL", altium("board.GBL")),
         ("z/board.GM2", outline(40)),
-        ("z/board.gbrjob", job.clone()),
+        ("z/board.gbrjob", listing.clone()),
     ];
     // gbrjob 只在 z/，它声明的铜层都是 a/ 中铜层的拷贝
     let job_beside_copies: Files = twice
@@ -566,7 +636,37 @@ fn gm2_is_inferred_when_no_layer_is_unseen() {
             "ignored job lists present copper",
             board_and(vec![
                 ("a.gbrjob", job_listing(&COPPER[..1])),
-                ("z.gbrjob", job),
+                ("z.gbrjob", listing),
+            ]),
+            "board.GM2",
+            "layer_job_multiple",
+        ),
+        (
+            "GM3 dropped as a copy of the candidate",
+            board_and(vec![("board.GM3", outline(40))]),
+            "board.GM2",
+            "ingest_duplicate_content",
+        ),
+        (
+            "unknown drill layer",
+            board_and(vec![("holes.dat", DRILL.to_owned())]),
+            "board.GM2",
+            "layer_role_unknown",
+        ),
+        (
+            "truncated mask",
+            board_and(vec![("board.GTS", without_end(&outline(39)))]),
+            "board.GM2",
+            "gerber_end_missing",
+        ),
+        (
+            "every job declares two copper layers",
+            board_and(vec![
+                ("a.gbrjob", job("{\"LayerNumber\": 2}")),
+                (
+                    "z.gbrjob",
+                    job("{\"LayerNumber\": 2, \"Castellated\": false}"),
+                ),
             ]),
             "board.GM2",
             "layer_job_multiple",
@@ -579,11 +679,16 @@ fn gm2_is_inferred_when_no_layer_is_unseen() {
     }
 }
 
-/// 不跟随的符号链接没有读到内容：文件名是铜层时不推断（Windows 创建符号链接需要特权，只在 unix 上测）。
+/// 不跟随的符号链接没有读到内容：文件名是铜层或 GM<n> 时不推断（Windows 创建符号链接需要特权，只在
+/// unix 上测）。
 #[cfg(unix)]
 #[test]
-fn skipped_symlink_named_as_copper_blocks_inference() {
-    for (link, inferred) in [("board.G1", false), ("latest.txt", true)] {
+fn skipped_symlink_named_as_layer_blocks_inference() {
+    for (link, inferred) in [
+        ("board.G1", false),
+        ("board.GM3", false),
+        ("latest.txt", true),
+    ] {
         let dir = tempfile::tempdir().expect("temp dir");
         let pkg = write_pkg(dir.path(), &board());
         std::os::unix::fs::symlink(pkg.join("board.GTL"), pkg.join(link)).expect("symlink");
