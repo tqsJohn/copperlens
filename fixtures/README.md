@@ -200,13 +200,14 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
      - `copper_area_*`、`min_spacing_*`、`min_line_width_*`：先在 inspect `data.layers` 中定层，再按 `path` 取 measure 的同一层；`top` / `bottom` 按 `role`，`inner<N>` 为 `copper_index` 等于 N+1 的内层（measure 的层按文件名排序，不能按顺序取）。面积由 mm² 换算为 um²，不是 1 um² 的整数倍时按类型错误处理。
      - `min_annular_ring`：取 `plated` 与 `unknown_plating`（未声明镀铜按镀铜计）中较小的一个；`not_applicable` 的一类忽略，任一类为 null 即无值。
      - `drill_hits_unchanged`：diff 各钻孔池 `unchanged` 之和；`drill_hits_removed` / `drill_hits_added`：旧版 / 新版各钻孔层 `total − unchanged` 之和。要求两版 inspect 的 `counts_trusted` 为 true、没有槽孔，钻孔层没有 `blocked`，且各层 `total` 之和等于 inspect 的 `total_hits`，否则无值。
+       这三项以 diff 的判定为准，与 manifest 的定义（孔位、孔径相差 1 um 以内即 unchanged，不比较镀铜）不完全一致，主要有两处不同：同位同径但镀铜标注（或功能、属性）变化的孔，diff 记为 modified，不计入 unchanged，而同时计入 removed 与 added；diff 的匹配容差取自坐标打印精度，可以大于 1 um（`kicad-kvm-opto-harness` 的 NPTH 池为 55001 nm），移动量在此以内的孔仍计为 unchanged。现有 3 组版本对的取值不受影响；以后的版本对若含这类孔，会取到与真值不符的值而误报 `CORPUS-FAIL`，且不能登记豁免（ISS-20261222-017）。
      - `copper_xor_area_*`：diff 中该层唯一一对已配对铜层的 XOR 面积，换算同上。
      - `outline_width_delta` / `outline_height_delta`：两版 inspect 板框尺寸之差（new − old，可为负），两版板框都必须来自 Profile 层。
      - 值带 `uncertain: true` 时只在 `CORPUS-FACT` 行标出 `uncertain=true`，不影响判定。
    - 输出行：L0 通过后先输出一行 `CORPUS-PIN`（pin commit、板数、版本对数、事实数、known-defects 行数）；每块板每条命令一行 `CORPUS-METRIC`（status 与耗时，只作度量；版本对的命令名为 `diff`、`inspect-old`、`inspect-new`）；每条事实一行 `CORPUS-FACT`；阻断项 `CORPUS-FAIL`、`CORPUS-XPASS`；已登记的失败 `CORPUS-XFAIL`（行末 `| actual: ` 后是本次实际原因，用来发现登记的原因已经变化）；每块板一行 `CORPUS-BOARD`，每组版本对一行 `CORPUS-PAIR`；末尾一行 `CORPUS-SUMMARY`。`CORPUS-BOARD`、`CORPUS-PAIR` 与 `CORPUS-SUMMARY` 中的 `pass` 只计事实，`xfail`、`xpass`、`failures` 同时计入 L1 检查与事实。
 4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason`，只用 LF，4 个字段非空，`board` 列可写板 id 或版本对 id，`issue` 为 `ISS-YYYYMMDD-NNN`。
    - 只能登记 `fact:<name>`、`l1:inspect:blocked`、`l1:inspect:unrecognized_file`、`l1:inspect:no_copper`、`l1:inspect:no_files`、`l1:render:image_sha_mismatch`；超时、panic、退出码非 0、JSON 非法、`ok` 不为 true、多次输出不一致、缺 PNG 都不能豁免。
-   - `fact:<name>` 只豁免取不到值（字段缺失、null、`not_applicable`、类型或前置条件不符），此时记为 xfail（`CORPUS-XFAIL`，不失败）；取到值但与真值不符时，登记与否都记 `CORPUS-FAIL`。登记的 L1 检查失败仍记为 xfail；版本对的 `l1:inspect:*` 登记后，只剩一版失败时仍为 xfail，靠 `| actual: ` 中的 `old: ` / `new: ` 发现。
+   - `fact:<name>` 只豁免取不到值（字段缺失、null、`not_applicable`、前置条件不符，或在定层、计数、求和、求差、面积换算与 `min_annular_ring` 取较小值时遇到类型不符），此时记为 xfail（`CORPUS-XFAIL`，不失败）；取到值但与真值不符时，登记与否都记 `CORPUS-FAIL`；直接取字段的事实（`copper_layer_count`、`total_hits`、`total_slots`、`job_layer_number`、`outline_width` / `outline_height`、`min_spacing_*`、`min_line_width_*`）不在取值时检查类型，字段值类型不符也按此处理，不能豁免。登记的 L1 检查失败仍记为 xfail；版本对的 `l1:inspect:*` 登记后，只剩一版失败时仍为 xfail，靠 `| actual: ` 中的 `old: ` / `new: ` 发现。
    - 登记项通过记为 xpass（`CORPUS-XPASS`，测试失败，须删除该行）；登记的板、版本对或事实已不在语料中时测试失败。
    - 某条命令出现不可豁免的 L1 失败时，该命令的可登记检查不再判定，其输出也不供 L2 使用：依赖它的事实（不论是否登记）记为 `CORPUS-FAIL <board> fact:<name> <cmd>_unavailable`；该板已登记、却因此未判定的行记为 `CORPUS-FAIL <board> <check> unevaluated: known-defects.tsv:<行号> could not be checked`。两者都阻断、不算 xfail，登记 known-defects 不能让这类失败不阻断。
    - `external/` 不在 `fixture_policy` 的 PII 扫描范围内，`reason` 列只写检查与现象，不写个人信息。

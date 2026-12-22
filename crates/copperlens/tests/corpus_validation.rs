@@ -889,6 +889,44 @@ fn inspect_structure_flags_waivable_codes() {
 }
 
 #[test]
+fn inspect_blocked_detail_lists_blocking_codes() {
+    let detail = |diagnostics: &[(&str, &str)]| {
+        let diagnostics: Vec<Value> = diagnostics
+            .iter()
+            .map(|(code, severity)| serde_json::json!({"code": code, "severity": severity}))
+            .collect();
+        let failures = inspect_structure(&serde_json::json!({
+            "status": "blocked",
+            "data": {
+                "files": [{"path": "board.zip!/a.gbr", "format": "gerber"}],
+                "board": {"copper_layer_count": 2}
+            },
+            "diagnostics": diagnostics
+        }));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].check, "l1:inspect:blocked");
+        assert!(failures[0].waivable);
+        failures[0].detail.clone()
+    };
+    let outline = ("layer_outline_missing", "degraded");
+    let fs_missing = ("gerber_fs_missing", "error");
+    let base = detail(&[
+        ("gerber_deprecated_command", "info"),
+        outline,
+        ("gerber_unknown_command", "warning"),
+    ]);
+    assert_eq!(base, "status is \"blocked\" [layer_outline_missing]");
+    // 新增阻断 code 时消息变化；去重，且与诊断顺序无关
+    let changed = "status is \"blocked\" [gerber_fs_missing layer_outline_missing]";
+    assert_eq!(detail(&[outline, fs_missing, outline]), changed);
+    assert_eq!(detail(&[fs_missing, outline]), changed);
+    // 没有阻断诊断或没有 diagnostics 字段时只写 status
+    assert_eq!(detail(&[("a", "info")]), "status is \"blocked\"");
+    let bare = inspect_structure(&serde_json::json!({"status": "blocked"}));
+    assert_eq!(bare[0].detail, "status is \"blocked\"");
+}
+
+#[test]
 fn pin_parser_accepts_one_https_row_and_rejects_malformed_ones() {
     let sha = "0123456789abcdef0123456789abcdef01234567";
     let pin = parse_pin(&format!(
@@ -3543,7 +3581,8 @@ fn l1_failures(cmd: Cmd, reps: &[Rep]) -> (Vec<Failure>, Option<Value>) {
 }
 
 /// inspect 结构检查（均可登记豁免）：status 为 ok；data.files 为非空数组且无 format 为 null 的文件；
-/// data.board.copper_layer_count 为 ≥ 1 的整数
+/// data.board.copper_layer_count 为 ≥ 1 的整数。status 失败的消息附上阻断诊断的 code，使已登记的 blocked
+/// 换了原因时 CORPUS-XFAIL 行随之变化
 fn inspect_structure(doc: &Value) -> Vec<Failure> {
     let mut failures = Vec::new();
     let mut fail = |code: &str, detail: String| {
@@ -3556,10 +3595,13 @@ fn inspect_structure(doc: &Value) -> Vec<Failure> {
     };
     let status = doc.get("status");
     if status.and_then(Value::as_str) != Some("ok") {
-        fail(
-            "blocked",
-            format!("status is {}", status.unwrap_or(&Value::Null)),
-        );
+        let mut detail = format!("status is {}", status.unwrap_or(&Value::Null));
+        let codes = blocking_codes(doc);
+        if !codes.is_empty() {
+            let codes = codes.into_iter().collect::<Vec<_>>().join(" ");
+            detail.push_str(&format!(" [{codes}]"));
+        }
+        fail("blocked", detail);
     }
     match doc.pointer("/data/files").and_then(Value::as_array) {
         Some(files) if !files.is_empty() => {
@@ -3591,6 +3633,17 @@ fn inspect_structure(doc: &Value) -> Vec<Failure> {
         );
     }
     failures
+}
+
+/// diagnostics 中 severity 不为 warning / info 的 code，去重升序；只列 code，同一 code 新增的位置不体现
+fn blocking_codes(doc: &Value) -> BTreeSet<&str> {
+    doc.get("diagnostics")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|diag| !matches!(diag["severity"].as_str(), Some("warning" | "info")))
+        .map(|diag| diag["code"].as_str().unwrap_or("?"))
+        .collect()
 }
 
 /// stderr 的最后一个非空行：连续空白压成单个空格，至多 200 字节（落在字符边界）；为空时为 `-`
