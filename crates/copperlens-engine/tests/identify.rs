@@ -101,6 +101,7 @@ fn layer(role: LayerRole, copper_index: Option<u32>) -> LayerIdentity {
         detail: None,
         confidence: Confidence::High,
         conflicted: false,
+        inferred: false,
         claims: Vec::new(),
     }
 }
@@ -1300,6 +1301,8 @@ fn gm1_outline_fallback_promotes_without_profile() {
     assert_eq!(gm1.detail.as_deref(), Some("altium:GM1"));
     assert_eq!(gm1.confidence, Confidence::Low);
     assert!(gm1.conflicted);
+    assert!(gm1.inferred);
+    assert!(!layers[0].inferred && !layers[1].inferred);
     // 按优先级排列：tier 3 的 GM<n> 在前，tier 4 的回退声明在后
     assert_eq!(
         gm1.claims,
@@ -1337,6 +1340,16 @@ fn gm1_outline_fallback_promotes_without_profile() {
     );
 }
 
+/// layer_role 确认 GM1 是板框后为用户声明，不再是推断。
+#[test]
+fn gm1_confirmed_by_layer_role_is_not_inferred() {
+    let overrides = [layer_role("board.GM1", "Profile:NP")];
+    let (layers, _) = identify_layers_with_job(&gm1_board(), &overrides, false);
+    assert_eq!(layers[2].role, ResultValue::Known(LayerRole::Profile));
+    assert_eq!(layers[2].source, Some(Source::UserOverride));
+    assert!(layers.iter().all(|l| !l.inferred));
+}
+
 /// 只输入一个 GM1 文件时不是整板（同 inspect 板框的单文件豁免）：不回退，保持 Other、无诊断。
 #[test]
 fn gm1_outline_fallback_skipped_for_single_file() {
@@ -1346,6 +1359,7 @@ fn gm1_outline_fallback_skipped_for_single_file() {
     assert_eq!(layers[0].detail.as_deref(), Some("altium:GM<n>"));
     assert_eq!(layers[0].confidence, Confidence::Medium);
     assert!(!layers[0].conflicted);
+    assert!(!layers[0].inferred);
     assert!(layers[0].claims.iter().all(|c| c.detail != "altium:GM1"));
     assert!(diags.is_empty(), "{diags:?}");
 }
@@ -1360,6 +1374,7 @@ fn gm1_outline_fallback_skipped_when_role_blocked() {
     let (layers, diags) = identify_layers_with_job(&inputs, &[], false);
     let gm1 = &layers[1];
     assert!(gm1.role.is_blocked(), "{:?}", gm1.role);
+    assert!(layers.iter().all(|l| !l.inferred));
     assert!(gm1.claims.iter().all(|c| c.detail != "altium:GM1"));
     assert_eq!(codes(&diags), ["layer_role_ambiguous"]);
 }
@@ -1371,6 +1386,7 @@ fn gm1_outline_fallback_skipped_when_job_has_size() {
     assert_eq!(layers[2].detail.as_deref(), Some("altium:GM<n>"));
     assert_eq!(layers[2].confidence, Confidence::Medium);
     assert!(!layers[2].conflicted);
+    assert!(layers.iter().all(|l| !l.inferred));
     assert!(diags.is_empty());
     // 旧入口 = job_has_size true，不回退
     assert_eq!(
@@ -1392,6 +1408,7 @@ fn gm1_outline_fallback_skipped_with_gko_profile() {
     assert_eq!(layers[2].detail.as_deref(), Some("altium:GKO"));
     assert_eq!(layers[3].role, ResultValue::Known(LayerRole::Other));
     assert!(!layers[3].conflicted);
+    assert!(layers.iter().all(|l| !l.inferred));
     assert!(diags.is_empty());
 }
 
@@ -1405,6 +1422,7 @@ fn gm1_outline_fallback_skipped_with_two_gm1() {
     let (layers, diags) = identify_layers_with_job(&inputs, &[], false);
     assert_eq!(layers[1].role, ResultValue::Known(LayerRole::Other));
     assert_eq!(layers[2].role, ResultValue::Known(LayerRole::Other));
+    assert!(layers.iter().all(|l| !l.inferred));
     assert!(diags.is_empty());
 }
 
@@ -1440,6 +1458,7 @@ fn gm1_outline_fallback_skipped_with_declared_claims() {
         let (layers, diags) = identify_layers_with_job(inputs, overrides, false);
         let gm1 = &layers[2];
         assert_eq!(gm1.role, ResultValue::Known(LayerRole::Other), "{name}");
+        assert!(layers.iter().all(|l| !l.inferred), "{name}");
         assert!(
             gm1.claims.iter().all(|c| c.detail != "altium:GM1"),
             "{name}"

@@ -63,7 +63,14 @@ fn single(
         LayerContent::Drill(_) | LayerContent::Unparsed => Vec::new(),
     };
     match geometry.centerline {
-        Some(bbox) => (Some(OutlineSummary::from_profile(&layer.path, bbox)), diags),
+        Some(bbox) => (
+            Some(OutlineSummary::from_profile(
+                &layer.path,
+                bbox,
+                layer.identity.inferred,
+            )),
+            diags,
+        ),
         None => {
             let (outline, missing) = fallback(board);
             diags.extend(missing);
@@ -82,6 +89,7 @@ fn fallback(board: &BoardModel) -> (Option<OutlineSummary>, Vec<Diagnostic>) {
                 bbox_nm: None,
                 width_nm: Some(width),
                 height_nm: Some(height),
+                inferred: false,
             };
             return (Some(outline), Vec::new());
         }

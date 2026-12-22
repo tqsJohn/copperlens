@@ -50,6 +50,13 @@ fn diags<'a>(out: &'a Value, code: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+/// 板框与全部层都不是推断的。
+fn assert_nothing_inferred(out: &Value) {
+    assert_eq!(out["data"]["board"]["outline"]["inferred"], false, "{out}");
+    let layers = out["data"]["layers"].as_array().expect("layers");
+    assert!(layers.iter().all(|l| l["inferred"] == false), "{out}");
+}
+
 /// 最小的 Gerber：给定的 X2 属性行 + 从 (0, 0) 起依次连到各点的一条 D10 折线。
 fn gerber(attrs: &[&str], points: &[(i64, i64)]) -> String {
     let mut text: String = attrs.iter().map(|a| format!("{a}\n")).collect();
@@ -98,6 +105,7 @@ fn inspect_kicad_style_board_facts() {
         board["outline"]["source_path"],
         "kicad-style.zip!/board-Edge_Cuts.gbr"
     );
+    assert_nothing_inferred(&out);
     assert_eq!(board["outline"]["width_nm"], 100_000_000);
     assert_eq!(board["outline"]["height_nm"], 80_000_000);
     assert_eq!(board["job"]["layer_number"], 2);
@@ -560,7 +568,11 @@ fn inspect_layer_recognition_altium_gm1_outline_fallback() {
     assert_eq!(board["outline"]["width_nm"], 40_000_000);
     assert_eq!(board["outline"]["height_nm"], 30_000_000);
 
+    assert_eq!(board["outline"]["inferred"], true);
+
     let gm1 = layer(&out, "altium-gm1/board.GM1");
+    assert_eq!(gm1["inferred"], true);
+    assert_eq!(layer(&out, "altium-gm1/board.GTL")["inferred"], false);
     assert_eq!(gm1["role"], "profile");
     assert_eq!(gm1["role_source"], "naming_rule");
     assert_eq!(gm1["role_detail"], "altium:GM1");
@@ -602,6 +614,7 @@ fn inspect_layer_recognition_altium_gko_keeps_gm1_other() {
     assert_eq!(out["status"], "ok", "{out}");
     let outline = &out["data"]["board"]["outline"];
     assert_eq!(outline["source_path"], "altium-gko-gm1/board.GKO");
+    assert_nothing_inferred(&out);
     assert_eq!(outline["width_nm"], 30_000_000);
     assert_eq!(outline["height_nm"], 20_000_000);
 
@@ -749,6 +762,7 @@ fn inspect_layer_recognition_gm1_job_size_keeps_gbrjob_outline() {
     assert_eq!(out["status"], "ok", "{out}");
     let outline = &out["data"]["board"]["outline"];
     assert_eq!(outline["source"], "gbrjob");
+    assert_nothing_inferred(&out);
     assert_eq!(outline["width_nm"], 50_000_000);
     assert_eq!(outline["height_nm"], 40_000_000);
     assert_eq!(layer(&out, "pkg/board.GM1")["role"], "other");

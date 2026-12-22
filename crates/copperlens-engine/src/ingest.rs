@@ -59,10 +59,20 @@ pub const DEFAULT_LIMITS: IngestLimits = IngestLimits {
     max_zip_depth: 2,
 };
 
-/// ingest 的结果：按 path 字节序排列、已去重并嗅探格式的文件，与 ingest 诊断（已排序并分配 id）。
+/// 因内容（SHA-256）重复而丢弃的文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Duplicate {
+    pub path: String,
+    /// 保留的那份。
+    pub kept: SourceFileId,
+}
+
+/// ingest 的结果：按 path 字节序排列、已去重并嗅探格式的文件，丢弃的重复文件，与 ingest 诊断（已
+/// 排序并分配 id）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ingested {
     pub files: Vec<SourceFile>,
+    pub duplicates: Vec<Duplicate>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -350,6 +360,7 @@ fn finish(mut leaves: Vec<Leaf>, mut diags: Vec<Diagnostic>) -> Result<Ingested,
 
     let mut first_by_hash: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut files: Vec<SourceFile> = Vec::with_capacity(leaves.len());
+    let mut duplicates = Vec::new();
     for leaf in leaves {
         let sha256: [u8; 32] = Sha256::digest(&leaf.bytes).into();
         if let Some(&kept) = first_by_hash.get(&sha256) {
@@ -362,6 +373,10 @@ fn finish(mut leaves: Vec<Leaf>, mut diags: Vec<Diagnostic>) -> Result<Ingested,
                 &leaf.path,
                 message,
             ));
+            duplicates.push(Duplicate {
+                path: leaf.path,
+                kept: files[kept].id,
+            });
             continue;
         }
         let id = u32::try_from(files.len()).map_err(|_| {
@@ -394,6 +409,7 @@ fn finish(mut leaves: Vec<Leaf>, mut diags: Vec<Diagnostic>) -> Result<Ingested,
     assign_ids(&mut diags);
     Ok(Ingested {
         files,
+        duplicates,
         diagnostics: diags,
     })
 }

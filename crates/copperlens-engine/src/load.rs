@@ -11,12 +11,15 @@
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
 //! 5. X2 / XNC 属性 + job 声明 + 文件名规则交给 `identify_layers_with_job`（附 gbrjob 是否声明了
-//!    Size，决定是否允许板框回退），再求叠层顺序；
+//!    Size，决定是否允许板框回退）；
 //! 6. 钻孔镀铜合并：仍为 Unknown 的 tool 采用层识别给出的 plating，此后仍为 Unknown 的 tool
 //!    每个文件出一条 excellon_plating_unknown；
 //! 7. 同目录 nc_param.txt 的提示与几何印证（唯一 Profile 层的中心线 bbox、铜层 flash 点）只给
 //!    格式候选追加证据、调整 confidence，chosen 与 Blocked 字段不变（D4 + C3）；
-//! 8. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
+//! 8. 仍没有 Profile 层时，唯一的 Altium GM<n>（n ≥ 2）经几何证明闭合并包住全部铜后推断为板框
+//!    （[`crate::outline_infer`]；晚于步骤 7，推断的板框不作钻孔格式的证据；没有成为层的文件与 job
+//!    的声明表明可能有没检查到的铜或板框时不推断），然后求叠层顺序；
+//! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
 //! 计数器展开（[`expand_one`]、[`summarize_layers`]）、L2→L3 边界的 JSON 整数界检查（G2）、
@@ -40,21 +43,23 @@ use copperlens_geom::expand::{
 use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
-    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, LayerCode,
+    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, GerberCode, IngestCode, LayerCode,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{BBox, ObjectKind, Polarity, Segment, SrcPos};
 use copperlens_model::json::coord_in_json_range as json_coord_ok;
-use copperlens_model::layer::{parse_layer_role_override, LayerRole, RoleClaim};
+use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
-use copperlens_model::source::{FileOverride, FormatKind, SourceFile, Span};
+use copperlens_model::source::{FileOverride, FormatKind, SourceFile, SourceFileId, Span};
+use copperlens_naming::mechanical_layer;
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
 
 use crate::identify::{self, IdentifyInput};
-use crate::ingest::{ingest_paths, IngestError, DEFAULT_LIMITS};
+use crate::ingest::{ingest_paths, Duplicate, IngestError, DEFAULT_LIMITS};
 use crate::inspect::pii;
+use crate::outline_infer::{self, names_copper, names_outline};
 use crate::x2::{collect_layer_x2, LayerX2};
 
 /// 层角色覆盖参数（Gerber 与 Excellon 都适用）。
@@ -95,11 +100,20 @@ pub fn load_board(
 ) -> Result<LoadedBoard, CommandError> {
     let ingested = ingest_paths(inputs, &DEFAULT_LIMITS)?;
     let files = ingested.files;
+    let duplicates = ingested.duplicates;
     validate_overrides(&files, overrides)?;
     let mut diagnostics = ingested.diagnostics;
+    let skipped_links: Vec<String> = diagnostics
+        .iter()
+        .filter(|d| d.code == IngestCode::SymlinkSkipped.into())
+        .flat_map(|d| &d.spans)
+        .map(|span| span.path.clone())
+        .collect();
 
     let mut parsed: Vec<Parsed> = Vec::new();
     let mut jobs: Vec<(&SourceFile, Option<GbrJobDoc>)> = Vec::new();
+    // 每个 job 都导入无诊断且没有声明 Size（包括步骤 4 忽略的 job）
+    let mut jobs_without_size = true;
     for file in &files {
         let own: Vec<FileOverride> = overrides
             .iter()
@@ -127,6 +141,10 @@ pub fn load_board(
             }
             Some(FormatKind::GbrJob) => {
                 let (doc, diags) = GbrJobImporter::import(file, &own);
+                jobs_without_size &= diags.is_empty()
+                    && doc
+                        .as_ref()
+                        .is_some_and(|d| d.size_x.is_none() && d.size_y.is_none());
                 diagnostics.extend(diags);
                 jobs.push((file, doc));
             }
@@ -151,7 +169,7 @@ pub fn load_board(
         job = Some(facts);
     }
 
-    // 层识别与叠层顺序
+    // 层识别
     let mut identify_inputs = Vec::with_capacity(parsed.len());
     for p in &parsed {
         let (mut claims, diags) =
@@ -170,10 +188,6 @@ pub fn load_board(
     let (identities, identify_diags) =
         identify::identify_layers_with_job(&identify_inputs, overrides, job_has_size);
     diagnostics.extend(identify_diags);
-    let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
-    let (stack_order, stack_diags) =
-        identify::stack_order(&identities, &layer_paths, job_layer_number);
-    diagnostics.extend(stack_diags);
 
     let mut layers = Vec::with_capacity(parsed.len());
     let mut layer_files = Vec::with_capacity(parsed.len());
@@ -198,6 +212,36 @@ pub fn load_board(
         overrides,
     );
     guard_drill_json_range(&mut layers, &mut layer_diags);
+
+    let inputs_settled = jobs_without_size
+        && no_unseen_layer(
+            &files,
+            &duplicates,
+            &skipped_links,
+            &jobs,
+            &layer_paths,
+            &layers,
+        );
+    let truncated: BTreeSet<SourceFileId> = layers
+        .iter()
+        .zip(&layer_diags)
+        .filter(|(_, diags)| {
+            diags
+                .iter()
+                .any(|d| d.code == GerberCode::EndMissing.into())
+        })
+        .map(|(layer, _)| layer.file)
+        .collect();
+    diagnostics.extend(outline_infer::infer(
+        &mut layers,
+        inputs_settled,
+        &truncated,
+    ));
+    let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
+    let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
+    let (stack_order, stack_diags) =
+        identify::stack_order(&identities, &layer_paths, job_layer_number);
+    diagnostics.extend(stack_diags);
 
     diagnostics.extend(layer_diags.into_iter().flatten());
     sort_diagnostics(&mut diagnostics);
@@ -525,6 +569,89 @@ fn claims_from_job(
         }
     }
     (claims, diags, redacted)
+}
+
+/// 输入中没有未检查到的铜、板框、GM<n> 或 gbrjob：没有成为层的文件（无法识别、内容重复、跳过的符号
+/// 链接）从文件名看都不是，每个 job（包括步骤 4 忽略的）声明为铜或板框的文件也都在，声明的铜层数与
+/// 识别出的相同。
+fn no_unseen_layer(
+    files: &[SourceFile],
+    duplicates: &[Duplicate],
+    skipped_links: &[String],
+    jobs: &[(&SourceFile, Option<GbrJobDoc>)],
+    layer_paths: &[&str],
+    layers: &[BoardLayer],
+) -> bool {
+    let copper: BTreeSet<SourceFileId> = layers
+        .iter()
+        .filter(|l| l.identity.role.known().is_some_and(|r| r.is_copper()))
+        .map(|l| l.file)
+        .collect();
+    // 铜层的重复拷贝：内容已由保留的那份检查
+    let copper_copies: Vec<&str> = duplicates
+        .iter()
+        .filter(|d| copper.contains(&d.kept))
+        .map(|d| d.path.as_str())
+        .collect();
+    let candidates: BTreeSet<SourceFileId> = layers
+        .iter()
+        .filter(|l| outline_infer::undeclared_mechanical(l).is_some())
+        .map(|l| l.file)
+        .collect();
+    let job_files: BTreeSet<SourceFileId> = jobs.iter().map(|(file, _)| file.id).collect();
+
+    files
+        .iter()
+        .filter(|f| f.format.is_none())
+        .map(|f| &f.path)
+        .chain(skipped_links)
+        .all(|path| {
+            !names_copper(path)
+                && !names_outline(path)
+                && !names_job(path)
+                && mechanical_layer(path).is_none()
+        })
+        && duplicates.iter().all(|d| {
+            !names_outline(&d.path)
+                && (!names_copper(&d.path) || copper.contains(&d.kept))
+                && (!names_job(&d.path) || job_files.contains(&d.kept))
+                && (mechanical_layer(&d.path).is_none() || candidates.contains(&d.kept))
+        })
+        && jobs
+            .iter()
+            .filter_map(|(file, doc)| Some((file, doc.as_ref()?)))
+            .all(|(file, doc)| {
+                declared_layers_present(&file.path, doc, layer_paths, &copper_copies)
+                    && doc
+                        .layer_number
+                        .is_none_or(|n| usize::try_from(n) == Ok(copper.len()))
+            })
+}
+
+fn names_job(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gbrjob"))
+}
+
+/// job 声明为铜或板框的文件都在：已成为层，或（铜）是某个铜层的重复拷贝。只看 FileFunction 的首个
+/// 字段，其余字段不合法时同样算声明。
+fn declared_layers_present(
+    job_path: &str,
+    doc: &GbrJobDoc,
+    layer_paths: &[&str],
+    copper_copies: &[&str],
+) -> bool {
+    let present = [layer_paths, copper_copies].concat();
+    let (matches, _) = match_paths(job_path, &doc.files, &present);
+    doc.files.iter().zip(&matches).all(|(entry, matched)| {
+        let path = matched.resolved.as_deref();
+        let function = entry.file_function.as_deref().unwrap_or_default();
+        match function.split(',').next() {
+            Some("Copper") => path.is_some(),
+            Some("Profile") => path.is_some_and(|p| layer_paths.contains(&p)),
+            _ => true,
+        }
+    })
 }
 
 /// job 条目的 Path 原文可能含用户目录（PITFALLS J5）：在以该条目为位置的诊断消息中替换为

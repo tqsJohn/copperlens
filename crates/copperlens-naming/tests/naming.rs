@@ -3,7 +3,9 @@
 
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::LayerRole;
-use copperlens_naming::{classify, outline_fallback, NamingMatch, Strength, Vendor};
+use copperlens_naming::{
+    classify, mechanical_layer, outline_fallback, NamingMatch, Strength, Vendor,
+};
 
 fn found(
     vendor: Vendor,
@@ -533,4 +535,22 @@ fn altium_gm1_outline_fallback() {
         classify("board.GM1"),
         [altium("GM<n>", LayerRole::Other, None)]
     );
+}
+
+#[test]
+fn altium_mechanical_layer_number() {
+    for (name, number) in [
+        ("board.GM1", Some(1)),
+        ("board.gm2", Some(2)),
+        ("board.GM10", Some(10)),
+        ("board.GM01", Some(1)),
+        ("pkg.zip!/x.GM2", Some(2)),
+        ("board.GM", None),
+        ("board.GM0", None),
+        ("board.GM2.bak", None),
+        ("board.GKO", None),
+        ("GM2", None),
+    ] {
+        assert_eq!(mechanical_layer(name), number, "{name}");
+    }
 }

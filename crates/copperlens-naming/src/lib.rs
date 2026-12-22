@@ -3,7 +3,8 @@
 //! 按文件名推断层角色：KiCad（`<stem>-<层名>.<ext>`）、Altium（Protel 扩展名）与 Eagle
 //! （CAM 扩展名与 Eagle 9 文件名）。只看 path 中最后一个 "/" 之后的 basename，扩展名与层名按
 //! ASCII 大小写不敏感比较。文件名只是线索，层识别把结果当作最低优先级的来源，并标注
-//! `"<vendor>:<rule>"`。另提供 [`outline_fallback`]，给出仅在全板缺少板框时才采用的回退线索。
+//! `"<vendor>:<rule>"`。另提供 [`outline_fallback`] 与 [`mechanical_layer`]，给出仅在全板缺少
+//! 板框时才采用的线索。
 
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::LayerRole;
@@ -70,6 +71,11 @@ pub fn classify(path: &str) -> Vec<NamingMatch> {
 /// 层时才使用。
 pub fn outline_fallback(path: &str) -> Option<NamingMatch> {
     altium::outline_fallback(basename(path))
+}
+
+/// Altium 机械层文件（扩展名 GM<n>，n ≥ 1）的编号 n：层识别据此找出可能是板框的机械层。
+pub fn mechanical_layer(path: &str) -> Option<u32> {
+    altium::mechanical_layer(basename(path))
 }
 
 /// path 中最后一个 "/" 之后的部分。

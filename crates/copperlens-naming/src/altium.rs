@@ -48,6 +48,12 @@ pub(crate) fn outline_fallback(name: &str) -> Option<NamingMatch> {
     })
 }
 
+/// 机械层扩展名 GM<n>（n ≥ 1，ASCII 大小写不敏感）的编号；写成 GM01 的编号也是 1。
+pub(crate) fn mechanical_layer(name: &str) -> Option<u32> {
+    let (_, ext) = name.rsplit_once('.')?;
+    numbered(ext, "GM", "").filter(|&n| n >= 1)
+}
+
 /// G<n>（n = 1..=30，X2 序号 n + 1）、GP<n>（平面层，无序号，Weak）与 [`NUMBERED_OTHER`]。
 fn numbered_extension(ext: &str) -> Option<NamingMatch> {
     let matched = |rule, role, copper_index, strength| NamingMatch {

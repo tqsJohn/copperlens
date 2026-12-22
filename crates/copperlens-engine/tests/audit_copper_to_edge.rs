@@ -1,12 +1,13 @@
 //! audit copper_to_edge 端到端（locked D11）：量到 Profile 中心线（不减描边半宽）、routed / vcut 双阈值、
 //! 未声明 edge_type 时集合比较、铜跨板框为 0、圆角圆弧区间含解析真值、Profile 层缺失 / 多个、Profile
-//! 非描边图元的 coverage_loss、同输入输出逐字节一致。Gerber 与 profile 都在测试内生成（tempdir）；
+//! 非描边图元与推断板框的 coverage_loss、同输入输出逐字节一致。Gerber 与 profile 都在测试内生成（tempdir）；
 //! 辅助函数照抄 tests/audit_copper_spacing.rs。所有者：TASK-014
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use copperlens_engine::audit::run;
+use copperlens_model::source::FileOverride;
 use copperlens_spec::envelope::success_json;
 use copperlens_spec::request::{AuditCheck, AuditParams, AuditRequest, EdgeType};
 use serde_json::{json, Value};
@@ -64,10 +65,20 @@ fn profile(dir: &Path) -> PathBuf {
 
 /// audit --profile-file <profile> --checks copper_to_edge [--edge-type] 的紧凑 JSON 文本。
 fn audit_text(inputs: &[PathBuf], profile_file: &Path, edge_type: Option<EdgeType>) -> String {
+    audit_text_with(inputs, &[], profile_file, edge_type)
+}
+
+/// 同 [`audit_text`]，附按文件覆盖参数。
+fn audit_text_with(
+    inputs: &[PathBuf],
+    overrides: &[FileOverride],
+    profile_file: &Path,
+    edge_type: Option<EdgeType>,
+) -> String {
     let req = AuditRequest {
         params: AuditParams {
             inputs: inputs.to_vec(),
-            overrides: Vec::new(),
+            overrides: overrides.to_vec(),
             profile: None,
             profile_file: Some(profile_file.to_path_buf()),
             copper_weight: None,
@@ -161,9 +172,11 @@ fn copper_near_routed_edge_fails() {
     assert!(e["scope"].as_str().unwrap().ends_with("l1.gbr"), "{e}");
     assert_eq!(e["verdict"], "fail", "{out}");
     assert_eq!(e["counts"], json!({"pass": 0, "fail": 1, "uncertain": 0}));
+    assert_eq!(e["coverage_loss"], json!([]), "{out}");
     let f = only_finding(&out);
     assert_eq!(f["verdict"], "fail");
     assert_eq!(f["basis"]["edge_basis"], "profile_centerline");
+    assert!(f["basis"].get("edge_source").is_none(), "{f}");
     assert_eq!(f["basis"]["edge_type"], "routed");
     let layers = texts(&f["layers"]);
     assert_eq!(layers.len(), 2);
@@ -552,4 +565,112 @@ fn notch_copper_inside_outline_box_is_judged_by_distance() {
     let e = entry(&out);
     assert_eq!(e["verdict"], "pass", "{out}");
     assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+}
+
+// ---------------------------------------------------------------------------
+// 推断的板框（Altium GM1 回退）：pass 降为 uncertain(profile_inferred)，fail 保留并在 basis 标记
+
+/// 铜层 l1.gbr（X2 声明为顶层铜）与没有 X2 声明的 board.GM1（正文 body）的 audit 输出（routed）；
+/// confirmed 为 true 时用 layer_role 确认 GM1 是板框。
+fn audit_gm1(copper: String, body: &str, confirmed: bool) -> Value {
+    let dir = scratch();
+    let gm1 = profile_layer(body).replace("%TF.FileFunction,Profile,NP*%\n", "");
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper),
+        write(dir.path(), "board.GM1", &gm1),
+    ];
+    let overrides: Vec<FileOverride> = confirmed
+        .then(|| FileOverride {
+            file: "board.GM1".to_owned(),
+            arg: "layer_role".to_owned(),
+            value: "Profile:NP".to_owned(),
+        })
+        .into_iter()
+        .collect();
+    let text = audit_text_with(
+        &inputs,
+        &overrides,
+        &profile(dir.path()),
+        Some(EdgeType::Routed),
+    );
+    serde_json::from_str(&text).unwrap()
+}
+
+/// 焊盘到 SQUARE 左边中心线 gap 时 [`audit_gm1`] 的输出。
+fn audit_gm1_gap(gap: i64, confirmed: bool) -> Value {
+    let (x, y) = near_left(gap);
+    audit_gm1(copper(x, y), SQUARE, confirmed)
+}
+
+#[test]
+fn inferred_outline_pass_becomes_uncertain() {
+    // 0.5 mm 在搜索半径外，0.205 mm 在搜索半径内：声明板框时都判 pass
+    for gap in [500_000, 205_000] {
+        let out = audit_gm1_gap(gap, false);
+        let e = entry(&out);
+        assert_eq!(e["verdict"], "uncertain", "{gap}: {out}");
+        assert_eq!(
+            e["counts"],
+            json!({"pass": 0, "fail": 0, "uncertain": 1}),
+            "{gap}"
+        );
+        assert_eq!(e["coverage_loss"], json!(["profile_inferred"]), "{gap}");
+    }
+    let out = audit_gm1_gap(500_000, false);
+    assert_eq!(entry(&out)["reasons"], json!(["coverage_loss"]), "{out}");
+    assert!(findings(&out).is_empty(), "{out}");
+}
+
+#[test]
+fn inferred_outline_fail_is_kept_and_marked() {
+    let out = audit_gm1_gap(150_000, false);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "fail", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 1, "uncertain": 0}));
+    assert_eq!(e["coverage_loss"], json!(["profile_inferred"]));
+    let f = only_finding(&out);
+    assert_eq!(f["verdict"], "fail");
+    assert_eq!(f["basis"]["edge_source"], "inferred", "{f}");
+}
+
+#[test]
+fn inferred_and_non_draw_losses_are_sorted() {
+    let (x, y) = near_left(500_000);
+    let body = format!("{SQUARE}X5000000Y5000000D03*\n");
+    let out = audit_gm1(copper(x, y), &body, false);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "uncertain", "{out}");
+    assert_eq!(
+        e["coverage_loss"],
+        json!(["profile_inferred", "profile_non_draw_items"])
+    );
+}
+
+#[test]
+fn inferred_outline_keeps_outside_reason() {
+    // 焊盘在板框右边外 5 mm
+    let out = audit_gm1(copper(15_000_000, 5_000_000), SQUARE, false);
+    let e = entry(&out);
+    assert_eq!(e["counts"], json!({"pass": 0, "fail": 0, "uncertain": 1}));
+    assert_eq!(
+        e["reasons"],
+        json!(["copper_outside_outline", "coverage_loss"]),
+        "{out}"
+    );
+}
+
+#[test]
+fn confirmed_outline_has_no_profile_inferred() {
+    let out = audit_gm1_gap(500_000, true);
+    let e = entry(&out);
+    assert_eq!(e["verdict"], "pass", "{out}");
+    assert_eq!(e["counts"], json!({"pass": 1, "fail": 0, "uncertain": 0}));
+    assert_eq!(e["coverage_loss"], json!([]));
+
+    let out = audit_gm1_gap(150_000, true);
+    assert_eq!(entry(&out)["verdict"], "fail", "{out}");
+    assert!(
+        only_finding(&out)["basis"].get("edge_source").is_none(),
+        "{out}"
+    );
 }
