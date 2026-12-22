@@ -69,7 +69,7 @@ path	origin	license	sha256	generator	notes
 ## 许可与来源（PITFALLS L1–L6）
 
 - 只 vendor 白名单许可的样例。CC-BY-SA、GPL、CERN-OHL 以及未声明许可的样例一律不入库，只能登记到 `external/sources.tsv`，走 opt-in 下载（L1）。
-- 例外：copperlens-corpus 外部语料是第二条通道，不登记到 `external/sources.tsv`。它只在 `external/copperlens-corpus/pin.tsv` 按 40 位 commit 固定，由 `scripts/fixtures/fetch-corpus.sh` 浅取到 gitignored 的 `external/.cache/_copperlens-corpus/<commit>/`，CI 的 `corpus` 作业默认拉取；板文件与 render 产物不入库，也不作为 CI 缓存或 artifact 上传。许可证据不在本仓库登记，以该 commit 下语料仓的 `boards/<id>/meta.toml`（`license`、`license_url`、`license_evidence`、`attribution`）、`boards/<id>/LICENSE` 与需要时的 `NOTICE` 为准；许可白名单与核对由语料仓 `manifest.toml` 的 `[policy]` 与 `python3 runner/corpus_runner.py verify` 负责，本仓库的测试不检查许可。
+- 例外：copperlens-corpus 外部语料是第二条通道，不登记到 `external/sources.tsv`。它只在 `external/copperlens-corpus/pin.tsv` 按 40 位 commit 固定，由 `scripts/fixtures/fetch-corpus.sh` 浅取到 gitignored 的 `external/.cache/_copperlens-corpus/<commit>/`，CI 的 `corpus` 作业默认拉取；板文件与 render 产物不入库，也不作为 CI 缓存或 artifact 上传。许可证据不在本仓库登记，以该 commit 下语料仓的 `boards/<id>/meta.toml`（`license`、`license_url`、`license_evidence`、`attribution`）、`boards/<id>/LICENSE` 与需要时的 `NOTICE` 为准，版本对则以 `pairs/<id>/meta.toml`（`license`、`license_evidence`、`attribution` 在顶层，`license_url` 在 `[old]` / `[new]`）、`pairs/<id>/LICENSE` 与需要时的 `NOTICE` 为准；许可白名单与核对由语料仓 `manifest.toml` 的 `[policy]` 与 `python3 runner/corpus_runner.py verify` 负责，本仓库的测试不检查许可。
 - 禁止提交客户文件。
 - 手写样例按语义重写，不逐字复制 Ucamco 规范中的示例；规范 PDF 不入库（L4）。
 - gerbv 只作为外部可执行 oracle 运行，不复制它的测试文件或代码（L3）。
@@ -177,7 +177,7 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
 
 ## copperlens-corpus 外部语料验证（CI 阻断）
 
-[copperlens-corpus](https://github.com/tqsJohn/copperlens-corpus) 提供 12 块开源板（KiCad / Eagle / Altium / EasyEDA）与独立推导的真值事实（schema 2 `truth.toml`）。板文件不入库，只按固定 commit 拉到缓存。
+[copperlens-corpus](https://github.com/tqsJohn/copperlens-corpus) 提供 12 块开源板（KiCad / Eagle / Altium / EasyEDA）、3 组新旧版本对（`pairs/<id>/` 的 `old.zip` 与 `new.zip`）与独立推导的真值事实（`truth.toml`：单板 schema 2，版本对 schema 1）。板文件不入库，只按固定 commit 拉到缓存。
 
 1. pin：`external/copperlens-corpus/pin.tsv`，表头 `url<TAB>commit`，恰好一行；`url` 只接受 `https://`，`commit` 为 40 位小写十六进制。拉取脚本与测试都只从这里读 pin。
 2. 拉取：
@@ -193,17 +193,21 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
    cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture
    ```
 
-   - L0：缓存 `.git/HEAD` 等于 pin，且缓存工作树干净（`git status --porcelain --untracked-files=all` 无输出，含未跟踪文件；与拉取脚本判断缓存命中的条件相同），否则提示先运行 `scripts/fixtures/fetch-corpus.sh` 重取；`manifest.toml` 的 `[facts]` 与测试内 `FACTS` 映射表双向一致且 unit 相同；`truth.toml` 按 schema 2 严格解析；`board.zip` 的 SHA-256 等于 `meta.toml` 的 `board_zip_sha256`。L0 失败不可豁免。
+   - L0：缓存 `.git/HEAD` 等于 pin，且缓存工作树干净（`git status --porcelain --untracked-files=all` 无输出，含未跟踪文件；与拉取脚本判断缓存命中的条件相同），否则提示先运行 `scripts/fixtures/fetch-corpus.sh` 重取；`manifest.toml` 的 `[facts]`、`[pair_facts]` 分别与测试内 `FACTS`、`PAIR_FACTS` 映射表双向一致且 unit 相同；`[[boards]]` 与 `[[pairs]]` 都非空，id 不重名；`truth.toml` 严格解析（单板 schema 2，版本对 schema 1）；`board.zip` 的 SHA-256 等于 `meta.toml` 的 `board_zip_sha256`，`old.zip`、`new.zip` 的 SHA-256 等于 `[old]`、`[new]` 的 `zip_sha256`。L0 失败不可豁免。
    - L1：每块板 inspect / measure / audit（`--profile jlcpcb`）/ render（`--out render.png --dpi 600`）各运行 3 次（`RAYON_NUM_THREADS` 依次为 1 / 4 / 16；单次超时 300 s，某次超时后不再重复该命令，记为不可豁免的 `l1:<cmd>:timeout`），要求退出码 0、stdout 为 `ok: true` 的 JSON 且 3 次逐字节一致；render 每次写出 PNG，3 次一致且等于 `data.sha256`；inspect 的 `status` 为 `ok`、`data.files` 非空且无未识别文件、`copper_layer_count` ≥ 1。measure / audit / render 的 `status` 与耗时只作度量（`CORPUS-METRIC` 行）。
-   - L2：truth 事实按 `FACTS` 映射取自 inspect 与 measure 的第 1 次输出；无容差时整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。取不到值即该事实失败，不当作 0。measure 事实的取值：
+     每组版本对运行 `diff --old old.zip --new new.zip` 与两版各自的 inspect，同样各 3 次、同样判定；`diff` 的 `status` 只作度量。两版 inspect 的同名检查合并为一项 `l1:inspect:<code>`：任一版失败即失败，消息用 `old: ` / `new: ` 注明是哪一版；两版都通过才算通过。
+   - L2：truth 事实按 `FACTS`、`PAIR_FACTS` 映射取自上述命令的第 1 次输出；无容差时整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。取不到值即该事实失败，不当作 0。measure 与版本对事实的取值：
      - `copper_area_*`、`min_spacing_*`、`min_line_width_*`：先在 inspect `data.layers` 中定层，再按 `path` 取 measure 的同一层；`top` / `bottom` 按 `role`，`inner<N>` 为 `copper_index` 等于 N+1 的内层（measure 的层按文件名排序，不能按顺序取）。面积由 mm² 换算为 um²，不是 1 um² 的整数倍时按类型错误处理。
      - `min_annular_ring`：取 `plated` 与 `unknown_plating`（未声明镀铜按镀铜计）中较小的一个；`not_applicable` 的一类忽略，任一类为 null 即无值。
+     - `drill_hits_unchanged`：diff 各钻孔池 `unchanged` 之和；`drill_hits_removed` / `drill_hits_added`：旧版 / 新版各钻孔层 `total − unchanged` 之和。要求两版 inspect 的 `counts_trusted` 为 true、没有槽孔，钻孔层没有 `blocked`，且各层 `total` 之和等于 inspect 的 `total_hits`，否则无值。
+     - `copper_xor_area_*`：diff 中该层唯一一对已配对铜层的 XOR 面积，换算同上。
+     - `outline_width_delta` / `outline_height_delta`：两版 inspect 板框尺寸之差（new − old，可为负），两版板框都必须来自 Profile 层。
      - 值带 `uncertain: true` 时只在 `CORPUS-FACT` 行标出 `uncertain=true`，不影响判定。
-   - 输出行：L0 通过后先输出一行 `CORPUS-PIN`（pin commit、板数、事实数、known-defects 行数）；每块板每条命令一行 `CORPUS-METRIC`（status 与耗时，只作度量）；每条事实一行 `CORPUS-FACT`；阻断项 `CORPUS-FAIL`、`CORPUS-XPASS`；已登记的失败 `CORPUS-XFAIL`（行末 `| actual: ` 后是本次实际原因，用来发现登记的原因已经变化）；每块板一行 `CORPUS-BOARD`；末尾一行 `CORPUS-SUMMARY`。`CORPUS-BOARD` 与 `CORPUS-SUMMARY` 中的 `pass` 只计事实，`xfail`、`xpass`、`failures` 同时计入 L1 检查与事实。
-4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason`，只用 LF，4 个字段非空，`issue` 为 `ISS-YYYYMMDD-NNN`。
+   - 输出行：L0 通过后先输出一行 `CORPUS-PIN`（pin commit、板数、版本对数、事实数、known-defects 行数）；每块板每条命令一行 `CORPUS-METRIC`（status 与耗时，只作度量；版本对的命令名为 `diff`、`inspect-old`、`inspect-new`）；每条事实一行 `CORPUS-FACT`；阻断项 `CORPUS-FAIL`、`CORPUS-XPASS`；已登记的失败 `CORPUS-XFAIL`（行末 `| actual: ` 后是本次实际原因，用来发现登记的原因已经变化）；每块板一行 `CORPUS-BOARD`，每组版本对一行 `CORPUS-PAIR`；末尾一行 `CORPUS-SUMMARY`。`CORPUS-BOARD`、`CORPUS-PAIR` 与 `CORPUS-SUMMARY` 中的 `pass` 只计事实，`xfail`、`xpass`、`failures` 同时计入 L1 检查与事实。
+4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason`，只用 LF，4 个字段非空，`board` 列可写板 id 或版本对 id，`issue` 为 `ISS-YYYYMMDD-NNN`。
    - 只能登记 `fact:<name>`、`l1:inspect:blocked`、`l1:inspect:unrecognized_file`、`l1:inspect:no_copper`、`l1:inspect:no_files`、`l1:render:image_sha_mismatch`；超时、panic、退出码非 0、JSON 非法、`ok` 不为 true、多次输出不一致、缺 PNG 都不能豁免。
-   - `fact:<name>` 只豁免取不到值（字段缺失、null、`not_applicable`、类型或前置条件不符），此时记为 xfail（`CORPUS-XFAIL`，不失败）；取到值但与真值不符时，登记与否都记 `CORPUS-FAIL`。登记的 L1 检查失败仍记为 xfail。
-   - 登记项通过记为 xpass（`CORPUS-XPASS`，测试失败，须删除该行）；登记的板或事实已不在语料中时测试失败。
+   - `fact:<name>` 只豁免取不到值（字段缺失、null、`not_applicable`、类型或前置条件不符），此时记为 xfail（`CORPUS-XFAIL`，不失败）；取到值但与真值不符时，登记与否都记 `CORPUS-FAIL`。登记的 L1 检查失败仍记为 xfail；版本对的 `l1:inspect:*` 登记后，只剩一版失败时仍为 xfail，靠 `| actual: ` 中的 `old: ` / `new: ` 发现。
+   - 登记项通过记为 xpass（`CORPUS-XPASS`，测试失败，须删除该行）；登记的板、版本对或事实已不在语料中时测试失败。
    - 某条命令出现不可豁免的 L1 失败时，该命令的可登记检查不再判定，其输出也不供 L2 使用：依赖它的事实（不论是否登记）记为 `CORPUS-FAIL <board> fact:<name> <cmd>_unavailable`；该板已登记、却因此未判定的行记为 `CORPUS-FAIL <board> <check> unevaluated: known-defects.tsv:<行号> could not be checked`。两者都阻断、不算 xfail，登记 known-defects 不能让这类失败不阻断。
    - `external/` 不在 `fixture_policy` 的 PII 扫描范围内，`reason` 列只写检查与现象，不写个人信息。
 

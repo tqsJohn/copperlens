@@ -8,3 +8,6 @@ easyeda-dagor-brushless-controller	fact:min_spacing_top	ISS-20261222-014	铜层 
 easyeda-dagor-brushless-controller	fact:min_spacing_inner1	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null
 easyeda-dagor-brushless-controller	fact:min_spacing_inner2	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null
 easyeda-dagor-brushless-controller	fact:min_spacing_bottom	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null
+altium-as5600-sensor	fact:outline_width_delta	ISS-20261222-015	板框在 GM2，未识别为 Profile，两版 outline 为 null
+altium-as5600-sensor	fact:outline_height_delta	ISS-20261222-015	板框在 GM2，未识别为 Profile，两版 outline 为 null
+altium-as5600-sensor	l1:inspect:blocked	ISS-20261222-015	板框在 GM2，两版 inspect 均 layer_outline_missing

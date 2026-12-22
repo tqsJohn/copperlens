@@ -5,14 +5,16 @@
 //! 浅取到 fixtures/external/.cache/_copperlens-corpus/<commit>/（gitignored，板文件永不入库）。
 //!
 //! - L0：缓存 .git/HEAD 等于 pin 且工作树干净（git status --porcelain --untracked-files=all 无输出，
-//!   含未跟踪文件）；manifest.toml 的 [facts] 与本文件的 FACTS 映射表双向一致且 unit 相同
-//!   （未映射即硬失败）；truth.toml 按 schema 2 严格解析（serde deny_unknown_fields）；board.zip 的
-//!   SHA-256 等于 meta.toml 的 board_zip_sha256；known-defects.tsv 合法且不陈旧。L0 失败不可豁免。
+//!   含未跟踪文件）；manifest.toml 的 [facts] / [pair_facts] 与本文件的 FACTS / PAIR_FACTS 映射表双向一致
+//!   且 unit 相同（未映射即硬失败），[[boards]] 与 [[pairs]] 都非空且 id 不相交；truth.toml 严格解析
+//!   （serde deny_unknown_fields；单板 schema 2，版本对 schema 1）；board.zip、old.zip、new.zip 的
+//!   SHA-256 等于 meta.toml 的登记值；known-defects.tsv 合法且不陈旧。L0 失败不可豁免。
 //! - L1：每块板 inspect / measure / audit / render 各运行 3 次（RAYON_NUM_THREADS 1 / 4 / 16），要求退出码
 //!   0、stdout 为 `ok: true` 的 JSON 且逐字节一致；render 的 PNG 3 次一致且等于 data.sha256；inspect 的
 //!   status 为 ok、files 非空且无未识别文件、copper_layer_count ≥ 1。measure / audit / render 的 status
-//!   与耗时只作度量。
-//! - L2：truth 事实按 FACTS 取自 inspect / measure 第 1 次输出（取不到值即该事实失败，不当 0）；无容差时
+//!   与耗时只作度量。每组版本对运行 diff 与两版各自的 inspect（同样各 3 次、同样判定），diff 的 status
+//!   只作度量；两版 inspect 的同名检查合并判定一次，任一版失败即失败。
+//! - L2：truth 事实按 FACTS / PAIR_FACTS 取自上述命令第 1 次输出（取不到值即该事实失败，不当 0）；无容差时
 //!   整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。measure 的 uncertain
 //!   只在 CORPUS-FACT 行标出，不影响判定。
 //! - known-defects：只能登记 `fact:<name>` 与 WAIVABLE_L1。登记的 L1 检查失败、登记的事实取不到值为
@@ -63,19 +65,30 @@ enum Cmd {
     Measure,
     Audit,
     Render,
+    Diff,
 }
 
 impl Cmd {
-    const ALL: [Cmd; 4] = [Cmd::Inspect, Cmd::Measure, Cmd::Audit, Cmd::Render];
+    /// 单板运行的命令；版本对运行 Diff 与两次 Inspect
+    const BOARD: [Cmd; 4] = [Cmd::Inspect, Cmd::Measure, Cmd::Audit, Cmd::Render];
 
-    /// 子命令参数；zip 为绝对路径，render 的 --out 相对子进程工作目录（临时目录）
-    fn argv(self, zip: &Path) -> Vec<OsString> {
+    /// 子命令参数；zips 为绝对路径，Diff 依次为 old、new，其余命令恰 1 个。render 的 --out 相对子进程
+    /// 工作目录（临时目录）
+    fn argv(self, zips: &[&Path]) -> Vec<OsString> {
+        let inputs: &[&str] = match self {
+            Cmd::Diff => &["--old", "--new"],
+            Cmd::Inspect | Cmd::Measure | Cmd::Audit | Cmd::Render => &[],
+        };
         let tail: &[&str] = match self {
-            Cmd::Inspect | Cmd::Measure => &["--json"],
+            Cmd::Inspect | Cmd::Measure | Cmd::Diff => &["--json"],
             Cmd::Audit => &["--profile", "jlcpcb", "--json"],
             Cmd::Render => &["--out", "render.png", "--dpi", "600", "--json"],
         };
-        let mut argv = vec![OsString::from(self.name()), zip.as_os_str().to_owned()];
+        let mut argv = vec![OsString::from(self.name())];
+        for (index, zip) in zips.iter().enumerate() {
+            argv.extend(inputs.get(index).map(OsString::from));
+            argv.push(zip.as_os_str().to_owned());
+        }
         argv.extend(tail.iter().map(OsString::from));
         argv
     }
@@ -86,11 +99,12 @@ impl Cmd {
             Cmd::Measure => "measure",
             Cmd::Audit => "audit",
             Cmd::Render => "render",
+            Cmd::Diff => "diff",
         }
     }
 }
 
-/// manifest [facts] 的 unit
+/// manifest [facts] / [pair_facts] 的 unit
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unit {
     Count,
@@ -127,6 +141,19 @@ enum Extract {
     Copper { layer: CopperLayer, metric: Metric },
     /// 全板最小环宽：plated 与 unknown_plating（未声明镀铜按镀铜计）中较小的一个
     AnnularRing,
+    /// 版本对的钻孔数
+    DrillHits(DrillHits),
+    /// 版本对中该 role 铜层的 XOR 面积
+    XorArea(&'static str),
+    /// 版本对的板框尺寸差（new − old）；值为 outline 下的字段指针
+    OutlineDelta(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DrillHits {
+    Unchanged,
+    Removed,
+    Added,
 }
 
 /// 铜层；Inner(n) 为自顶向下第 n 个内层（叠层第 n + 1 层铜）
@@ -149,6 +176,7 @@ enum Metric {
 enum Guard {
     None,
     Bool(&'static str, bool),
+    Int(&'static str, i64),
     Str(&'static str, &'static str),
 }
 
@@ -161,7 +189,7 @@ struct FactDef {
     guard: Guard,
 }
 
-/// 标签 → 命令第 1 次输出；有不可豁免 L1 失败的命令不在其中
+/// 标签（单板为命令名；版本对为 diff / inspect-old / inspect-new）→ 命令第 1 次输出；有不可豁免 L1 失败的命令不在其中
 type Docs = BTreeMap<&'static str, Value>;
 
 const fn copper(name: &'static str, layer: CopperLayer, metric: Metric) -> FactDef {
@@ -271,6 +299,72 @@ const FACTS: [FactDef; 26] = [
     },
 ];
 
+const fn pair_fact(
+    name: &'static str,
+    docs: &'static [&'static str],
+    unit: Unit,
+    extract: Extract,
+) -> FactDef {
+    FactDef {
+        name,
+        docs,
+        unit,
+        extract,
+        guard: Guard::None,
+    }
+}
+
+/// 版本对两版的说明与 inspect 标签
+const VERSIONS: [(&str, &str); 2] = [("old", "inspect-old"), ("new", "inspect-new")];
+const DRILL_DOCS: &[&str] = &["diff", "inspect-old", "inspect-new"];
+const OUTLINE_DOCS: &[&str] = &["inspect-old", "inspect-new"];
+
+/// corpus manifest [pair_facts] 的全部事实名（双向一致，未映射即 L0 硬失败）
+const PAIR_FACTS: [FactDef; 7] = [
+    pair_fact(
+        "drill_hits_unchanged",
+        DRILL_DOCS,
+        Unit::Count,
+        Extract::DrillHits(DrillHits::Unchanged),
+    ),
+    pair_fact(
+        "drill_hits_removed",
+        DRILL_DOCS,
+        Unit::Count,
+        Extract::DrillHits(DrillHits::Removed),
+    ),
+    pair_fact(
+        "drill_hits_added",
+        DRILL_DOCS,
+        Unit::Count,
+        Extract::DrillHits(DrillHits::Added),
+    ),
+    pair_fact(
+        "copper_xor_area_top",
+        &["diff"],
+        Unit::Um2,
+        Extract::XorArea("copper_top"),
+    ),
+    pair_fact(
+        "copper_xor_area_bottom",
+        &["diff"],
+        Unit::Um2,
+        Extract::XorArea("copper_bottom"),
+    ),
+    pair_fact(
+        "outline_width_delta",
+        OUTLINE_DOCS,
+        Unit::Nm,
+        Extract::OutlineDelta("/width_nm"),
+    ),
+    pair_fact(
+        "outline_height_delta",
+        OUTLINE_DOCS,
+        Unit::Nm,
+        Extract::OutlineDelta("/height_nm"),
+    ),
+];
+
 /// pin.tsv 的唯一数据行
 #[derive(Debug)]
 struct Pin {
@@ -282,7 +376,9 @@ struct Pin {
 #[derive(Deserialize)]
 struct Manifest {
     facts: BTreeMap<String, ManifestFact>,
-    boards: Vec<ManifestBoard>,
+    pair_facts: BTreeMap<String, ManifestFact>,
+    boards: Vec<ManifestEntry>,
+    pairs: Vec<ManifestEntry>,
 }
 
 #[derive(Deserialize)]
@@ -290,8 +386,9 @@ struct ManifestFact {
     unit: String,
 }
 
+/// 一条 [[boards]] 或 [[pairs]]
 #[derive(Deserialize)]
-struct ManifestBoard {
+struct ManifestEntry {
     id: String,
     path: String,
 }
@@ -302,12 +399,33 @@ struct Meta {
     board_zip_sha256: String,
 }
 
-/// truth.toml（schema 2）
+/// 版本对 meta.toml 中本测试用到的字段
+#[derive(Deserialize)]
+struct PairMeta {
+    old: VersionMeta,
+    new: VersionMeta,
+}
+
+#[derive(Deserialize)]
+struct VersionMeta {
+    zip_sha256: String,
+}
+
+/// boards/<id>/truth.toml（schema 2）
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TruthFile {
     schema_version: i64,
     board: String,
+    facts: Vec<TruthFact>,
+}
+
+/// pairs/<id>/truth.toml（schema 1）
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairTruth {
+    schema_version: i64,
+    pair: String,
     facts: Vec<TruthFact>,
 }
 
@@ -361,7 +479,7 @@ struct Fact {
     tol: Option<Tol>,
 }
 
-/// known-defects.tsv 的一行；line 为文件物理行号（表头为第 1 行）
+/// known-defects.tsv 的一行；board 为板 id 或版本对 id（L0 保证两者不重名）；line 为文件物理行号（表头为第 1 行）
 #[derive(Debug)]
 struct Defect {
     line: usize,
@@ -424,6 +542,7 @@ impl Outcome {
 struct Corpus {
     commit: String,
     boards: Vec<Board>,
+    pairs: Vec<Pair>,
     defects: Vec<Defect>,
 }
 
@@ -431,6 +550,14 @@ struct Corpus {
 struct Board {
     id: String,
     zip: PathBuf,
+    facts: Vec<Fact>,
+}
+
+/// 一组版本对：两版 zip 的绝对路径与校验后的 truth 事实
+struct Pair {
+    id: String,
+    old: PathBuf,
+    new: PathBuf,
     facts: Vec<Fact>,
 }
 
@@ -454,7 +581,7 @@ struct Failure {
     waivable: bool,
 }
 
-/// 一块板的判定汇总
+/// 一块板或一组版本对的判定汇总
 #[derive(Default)]
 struct Tally {
     facts_pass: usize,
@@ -469,11 +596,21 @@ fn corpus_validation() {
     let corpus = load_corpus(&repo_root()).unwrap_or_else(|problems| {
         panic!("{} L0 problem(s):\n{}", problems.len(), problems.join("\n"))
     });
-    let facts_total: usize = corpus.boards.iter().map(|board| board.facts.len()).sum();
+    let facts_total: usize = corpus
+        .boards
+        .iter()
+        .map(|board| board.facts.len())
+        .sum::<usize>()
+        + corpus
+            .pairs
+            .iter()
+            .map(|pair| pair.facts.len())
+            .sum::<usize>();
     println!(
-        "CORPUS-PIN commit={} boards={} facts={facts_total} known_defects={}",
+        "CORPUS-PIN commit={} boards={} pairs={} facts={facts_total} known_defects={}",
         corpus.commit,
         corpus.boards.len(),
+        corpus.pairs.len(),
         corpus.defects.len()
     );
     let registry: BTreeMap<(&str, &str), &Defect> = corpus
@@ -484,13 +621,10 @@ fn corpus_validation() {
 
     let mut total = Tally::default();
     let mut blocking = Vec::new();
-    for board in &corpus.boards {
-        let tally = check_board(board, &registry, &mut blocking);
+    let mut finish = |kind: &str, id: &str, facts: usize, tally: &Tally| {
         println!(
-            "CORPUS-BOARD {} l1={} facts={} pass={} xfail={} xpass={} failures={}",
-            board.id,
+            "CORPUS-{kind} {id} l1={} facts={facts} pass={} xfail={} xpass={} failures={}",
             if tally.l1_failed { "fail" } else { "pass" },
-            board.facts.len(),
             tally.facts_pass,
             tally.xfail,
             tally.xpass,
@@ -500,10 +634,19 @@ fn corpus_validation() {
         total.xfail += tally.xfail;
         total.xpass += tally.xpass;
         total.failures += tally.failures;
+    };
+    for board in &corpus.boards {
+        let tally = check_board(board, &registry, &mut blocking);
+        finish("BOARD", &board.id, board.facts.len(), &tally);
+    }
+    for pair in &corpus.pairs {
+        let tally = check_pair(pair, &registry, &mut blocking);
+        finish("PAIR", &pair.id, pair.facts.len(), &tally);
     }
     println!(
-        "CORPUS-SUMMARY boards={} facts={facts_total} pass={} xfail={} xpass={} failures={}",
+        "CORPUS-SUMMARY boards={} pairs={} facts={facts_total} pass={} xfail={} xpass={} failures={}",
         corpus.boards.len(),
+        corpus.pairs.len(),
         total.facts_pass,
         total.xfail,
         total.xpass,
@@ -608,6 +751,41 @@ fn l1_failures_classify_exit_json_ok_and_determinism() {
             &[rep(Some(0), ok), rep(Some(0), br#"{"ok":true}"#)]
         ),
         ["l1:measure:nondeterministic_stdout"]
+    );
+
+    // diff 的 status 只作度量，失败都不可豁免
+    let blocked = br#"{"ok":true,"status":"blocked","data":{}}"#;
+    assert_eq!(
+        checks(Cmd::Diff, &[rep(Some(0), blocked), rep(Some(0), blocked)]),
+        Vec::<String>::new()
+    );
+    let (failures, _) = l1_failures(Cmd::Diff, &[rep(Some(0), ok), rep(Some(1), blocked)]);
+    let found: Vec<(&str, bool)> = failures
+        .iter()
+        .map(|failure| (failure.check.as_str(), failure.waivable))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("l1:diff:exit_nonzero", false),
+            ("l1:diff:nondeterministic_stdout", false),
+        ]
+    );
+    let (old, new) = (Path::new("/v/old.zip"), Path::new("/v/new.zip"));
+    assert_eq!(
+        Cmd::Diff.argv(&[old, new]),
+        [
+            "diff",
+            "--old",
+            "/v/old.zip",
+            "--new",
+            "/v/new.zip",
+            "--json"
+        ]
+    );
+    assert_eq!(
+        Cmd::Inspect.argv(&[old]),
+        ["inspect", "/v/old.zip", "--json"]
     );
 
     let png = b"png".to_vec();
@@ -749,12 +927,26 @@ fn pin_parser_accepts_one_https_row_and_rejects_malformed_ones() {
 
 #[test]
 fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
-    let manifest = |facts: &[(&str, &str)]| {
-        let mut text = String::from("[[boards]]\nid = \"b\"\npath = \"boards/b\"\n");
-        for (name, unit) in facts {
-            text.push_str(&format!("[facts.{name}]\nunit = \"{unit}\"\n"));
+    let pair_all = [
+        ("drill_hits_unchanged", "count"),
+        ("drill_hits_removed", "count"),
+        ("drill_hits_added", "count"),
+        ("copper_xor_area_top", "um2"),
+        ("copper_xor_area_bottom", "um2"),
+        ("outline_width_delta", "nm"),
+        ("outline_height_delta", "nm"),
+    ];
+    let mapping = |facts: &[(&str, &str)], pair_facts: &[(&str, &str)]| {
+        let mut text = String::from(
+            "[[boards]]\nid = \"b\"\npath = \"boards/b\"\n\
+             [[pairs]]\nid = \"p\"\npath = \"pairs/p\"\n",
+        );
+        for (section, facts) in [("facts", facts), ("pair_facts", pair_facts)] {
+            for (name, unit) in facts {
+                text.push_str(&format!("[{section}.{name}]\nunit = \"{unit}\"\n"));
+            }
         }
-        parse_manifest(&text).expect("valid manifest")
+        check_mappings(&parse_manifest(&text).expect("valid manifest"))
     };
     let all = [
         ("copper_layer_count", "count"),
@@ -784,9 +976,9 @@ fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
         ("min_line_width_inner4", "nm"),
         ("min_annular_ring", "nm"),
     ];
-    assert_eq!(check_mapping(&manifest(&all).facts), Vec::<String>::new());
+    assert_eq!(mapping(&all, &pair_all), Vec::<String>::new());
 
-    let stale = check_mapping(&manifest(&all[..25]).facts);
+    let stale = mapping(&all[..25], &pair_all);
     assert!(
         stale.len() == 1 && stale[0].contains("min_annular_ring") && stale[0].contains("(stale)"),
         "{stale:?}"
@@ -794,7 +986,7 @@ fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
 
     let mut extra = all.to_vec();
     extra.push(("board_thickness", "nm"));
-    let unmapped = check_mapping(&manifest(&extra).facts);
+    let unmapped = mapping(&extra, &pair_all);
     assert!(
         unmapped.len() == 1
             && unmapped[0].contains("board_thickness")
@@ -804,67 +996,121 @@ fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
 
     let mut wrong_unit = all.to_vec();
     wrong_unit[1] = ("file_count", "nm");
-    let unit = check_mapping(&manifest(&wrong_unit).facts);
+    let unit = mapping(&wrong_unit, &pair_all);
     assert!(
         unit.len() == 1 && unit[0].contains("file_count") && unit[0].contains("unit"),
         "{unit:?}"
     );
 
+    // 两张表互不通用；[pair_facts] 的消息写明自己的节与表
+    let mut swapped = pair_all[1..].to_vec();
+    swapped.push(("file_count", "count"));
+    swapped[1].1 = "nm";
+    assert_eq!(
+        mapping(&all, &swapped),
+        [
+            "fact \"drill_hits_added\": manifest unit \"nm\" != PAIR_FACTS unit \"count\"",
+            "fact \"file_count\" is in manifest [pair_facts] but not in PAIR_FACTS (unmapped)",
+            "fact \"drill_hits_unchanged\" is in PAIR_FACTS but not in manifest [pair_facts] (stale)",
+        ]
+    );
+
+    assert_eq!(PAIR_FACTS.len(), 7);
     assert_eq!(FACTS.len(), 26);
     let mut names: Vec<&str> = FACTS.iter().map(|def| def.name).collect();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), FACTS.len(), "FACTS names must be unique");
-    let labels = Cmd::ALL.map(Cmd::name);
-    assert!(FACTS
-        .iter()
-        .all(|def| !def.docs.is_empty() && def.docs.iter().all(|doc| labels.contains(doc))));
+    let known_docs = |defs: &[FactDef], labels: &[&str]| {
+        defs.iter()
+            .all(|def| !def.docs.is_empty() && def.docs.iter().all(|doc| labels.contains(doc)))
+    };
+    assert!(known_docs(&FACTS, &Cmd::BOARD.map(Cmd::name)));
+    assert!(known_docs(
+        &PAIR_FACTS,
+        &["diff", "inspect-old", "inspect-new"]
+    ));
     assert_eq!(
-        [Cmd::Inspect, Cmd::Measure, Cmd::Audit, Cmd::Render].map(Cmd::name),
-        ["inspect", "measure", "audit", "render"]
+        [
+            Cmd::Inspect,
+            Cmd::Measure,
+            Cmd::Audit,
+            Cmd::Render,
+            Cmd::Diff
+        ]
+        .map(Cmd::name),
+        ["inspect", "measure", "audit", "render", "diff"]
     );
     assert_eq!(
-        fact_def("file_count").map(|def| def.unit),
+        fact_def(&FACTS, "file_count").map(|def| def.unit),
         Some(Unit::Count)
     );
-    assert!(fact_def("nope").is_none());
+    assert!(fact_def(&FACTS, "nope").is_none());
 }
 
 #[test]
 fn manifest_parser_reads_boards_and_rejects_bad_paths() {
     let facts = "[facts.file_count]\nunit = \"count\"\ndescription = \"members\"\n";
+    let pair_facts = "[pair_facts.drill_hits_added]\nunit = \"count\"\n";
+    let vocab = format!("{facts}{pair_facts}");
     let board = |id: &str, path: &str| {
         format!(
             "[[boards]]\nid = \"{id}\"\neda = \"kicad\"\ncategory = \"kicad\"\npath = \"{path}\"\n"
         )
     };
+    let pair = |id: &str, path: &str| {
+        format!("[[pairs]]\nid = \"{id}\"\neda = \"kicad\"\npath = \"{path}\"\n")
+    };
+    let a = board("a", "boards/a");
+    let p = pair("p", "pairs/p");
     let valid = format!(
-        "schema_version = 1\n[policy]\nmin_boards_total = 2\n{facts}{}{}",
+        "schema_version = 1\n[policy]\nmin_boards_total = 2\n{vocab}{}{}{p}",
         board("kicad-a", "boards/kicad-a"),
         board("eagle-b", "boards/eagle-b")
     );
     let manifest = parse_manifest(&valid).expect("valid manifest");
     let ids: Vec<&str> = manifest.boards.iter().map(|b| b.id.as_str()).collect();
     assert_eq!(ids, ["kicad-a", "eagle-b"]);
+    assert_eq!(manifest.pairs[0].id, "p");
     assert_eq!(manifest.facts["file_count"].unit, "count");
+    assert_eq!(manifest.pair_facts["drill_hits_added"].unit, "count");
 
     for (text, error) in [
+        (format!("{vocab}{a}{a}{p}"), "boards[1]: duplicate"),
         (
-            format!(
-                "{facts}{}{}",
-                board("a", "boards/a"),
-                board("a", "boards/a")
-            ),
-            "duplicate",
+            format!("{vocab}{}{p}", board("a", "boards/other")),
+            "boards[0]: path",
         ),
-        (format!("{facts}{}", board("a", "boards/other")), "path"),
-        (format!("{facts}{}", board("..", "boards/..")), "id"),
         (
-            format!("{facts}{}", board("Kicad-a", "boards/Kicad-a")),
-            "id",
+            format!("{vocab}{}{p}", board("..", "boards/..")),
+            "boards[0]: id",
         ),
-        (format!("boards = []\n{facts}"), "[[boards]]"),
-        (board("a", "boards/a"), "facts"),
+        (
+            format!("{vocab}{}{p}", board("Kicad-a", "boards/Kicad-a")),
+            "boards[0]: id",
+        ),
+        (format!("boards = []\n{vocab}{p}"), "no [[boards]]"),
+        (format!("{pair_facts}{a}{p}"), "missing field `facts`"),
+        (format!("{facts}{a}{p}"), "missing field `pair_facts`"),
+        (
+            format!("pair_facts = {{}}\n{facts}{a}{p}"),
+            "[pair_facts] is empty",
+        ),
+        (format!("{vocab}{a}"), "missing field `pairs`"),
+        (format!("pairs = []\n{vocab}{a}"), "no [[pairs]]"),
+        (
+            format!("{vocab}{a}{}", pair("p", "boards/p")),
+            "pairs[0]: path",
+        ),
+        (
+            format!("{vocab}{a}{}", pair("P", "pairs/P")),
+            "pairs[0]: id",
+        ),
+        (format!("{vocab}{a}{p}{p}"), "pairs[1]: duplicate"),
+        (
+            format!("{vocab}{a}{p}{}", pair("a", "pairs/a")),
+            "pairs[1]: id \"a\" is also a board id",
+        ),
     ] {
         let result = parse_manifest(&text).map(|_| ());
         assert!(
@@ -878,7 +1124,7 @@ fn manifest_parser_reads_boards_and_rejects_bad_paths() {
 
 #[test]
 fn truth_parser_accepts_schema_2_and_rejects_invalid_facts() {
-    let vocab = test_vocab();
+    let vocab = test_vocab(&FACTS);
     let truth = |facts: &str| format!("schema_version = 2\nboard = \"b\"\n{facts}");
     let fact = |body: &str| format!("[[facts]]\n{body}\nsource = \"s\"\n");
     let valid = truth(&format!(
@@ -975,6 +1221,53 @@ fn truth_parser_accepts_schema_2_and_rejects_invalid_facts() {
 }
 
 #[test]
+fn pair_truth_parser_accepts_schema_1_and_rejects_mismatches() {
+    let vocab = test_vocab(&PAIR_FACTS);
+    let fact = |name: &str| {
+        format!("[[facts]]\nname = \"{name}\"\nexpect = -5\nrel_tol = 0.5\nsource = \"s\"\n")
+    };
+    let truth = |schema: i64, pair: &str, facts: &str| {
+        format!("schema_version = {schema}\npair = \"{pair}\"\n{facts}")
+    };
+    let delta = fact("outline_width_delta");
+    assert_eq!(
+        parse_pair_truth(&truth(1, "unit-pair", &delta), "unit-pair", &vocab),
+        Ok(vec![Fact {
+            name: "outline_width_delta".to_owned(),
+            expect: Number::Int(-5),
+            tol: Some(Tol { abs: 0.0, rel: 0.5 }),
+        }])
+    );
+    for (text, error) in [
+        (
+            truth(2, "unit-pair", &delta),
+            "schema_version is 2, expected 1",
+        ),
+        (
+            truth(1, "other", &delta),
+            "pair \"other\" != directory id \"unit-pair\"",
+        ),
+        (
+            truth(1, "unit-pair", &format!("board = \"b\"\n{delta}")),
+            "unknown field",
+        ),
+        (
+            truth(1, "unit-pair", &fact("outline_width")),
+            "name is not in manifest [pair_facts]",
+        ),
+        (truth(1, "unit-pair", "facts = []\n"), "at least one fact"),
+    ] {
+        let result = parse_pair_truth(&text, "unit-pair", &vocab);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.iter().any(|p| p.contains(error))),
+            "{text:?}: expected an error containing {error:?}, got {result:?}"
+        );
+    }
+}
+
+#[test]
 fn meta_parser_reads_board_zip_sha256() {
     let sha = "0123456789abcdef".repeat(4);
     assert_eq!(
@@ -994,6 +1287,32 @@ fn meta_parser_reads_board_zip_sha256() {
                 .as_ref()
                 .is_err_and(|e| e.contains("board_zip_sha256")),
             "{text:?}: expected a board_zip_sha256 error, got {result:?}"
+        );
+    }
+
+    let new_sha = "fedcba9876543210".repeat(4);
+    let pair = |old: &str, new: &str| {
+        format!(
+            "license = \"MIT\"\n[old]\nzip_sha256 = \"{old}\"\n[[old.files]]\nmember = \"a\"\n\
+             [new]\nzip_sha256 = \"{new}\"\n"
+        )
+    };
+    assert_eq!(
+        parse_pair_meta_shas(&pair(&sha, &new_sha)),
+        Ok([sha.clone(), new_sha.clone()])
+    );
+    for (text, error) in [
+        (pair("00", &new_sha), "[old].zip_sha256"),
+        (pair(&sha, "00"), "[new].zip_sha256"),
+        (
+            format!("[old]\nzip_sha256 = \"{sha}\"\n"),
+            "missing field `new`",
+        ),
+    ] {
+        let result = parse_pair_meta_shas(&text);
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains(error)),
+            "{text:?}: expected an error containing {error:?}, got {result:?}"
         );
     }
 }
@@ -1053,7 +1372,8 @@ fn six_layer_docs() -> Docs {
 }
 
 fn extract_fact(name: &str, docs: &Docs) -> Result<Known, FactError> {
-    extract(fact_def(name).expect("mapped fact"), docs)
+    let def = fact_def(&FACTS, name).or_else(|| fact_def(&PAIR_FACTS, name));
+    extract(def.expect("mapped fact"), docs)
 }
 
 #[test]
@@ -1483,22 +1803,28 @@ fn known_defects_stale_rows_and_outcome_classification() {
          board-b\tfact:file_count\tISS-20261221-001\tr\n\
          board-a\tfact:total_hits\tISS-20261221-002\tr\n\
          board-a\tfact:file_count\tISS-20261221-003\tr\n\
-         board-a\tl1:inspect:blocked\tISS-20261221-004\tr\n"
+         board-a\tl1:inspect:blocked\tISS-20261221-004\tr\n\
+         unit-pair\tfact:drill_hits_added\tISS-20261221-005\tr\n\
+         unit-pair\tfact:file_count\tISS-20261221-006\tr\n"
     ))
     .expect("valid known-defects");
-    let truths = BTreeMap::from([(
-        "board-a".to_owned(),
+    let facts = |name: &str| {
         vec![Fact {
-            name: "file_count".to_owned(),
+            name: name.to_owned(),
             expect: Number::Int(3),
             tol: None,
-        }],
-    )]);
+        }]
+    };
+    let truths = BTreeMap::from([
+        ("board-a".to_owned(), facts("file_count")),
+        ("unit-pair".to_owned(), facts("drill_hits_added")),
+    ]);
     assert_eq!(
         stale_defects(&defects, &truths),
         [
             "known-defects.tsv:2: board \"board-b\" is not in manifest",
             "known-defects.tsv:3: fact \"total_hits\" is not in board-a/truth.toml",
+            "known-defects.tsv:7: fact \"file_count\" is not in unit-pair/truth.toml",
         ]
     );
 
@@ -1556,17 +1882,12 @@ fn registered_facts_only_waive_missing_values() {
     ] {
         let case = format!("registered={is_registered} {actual:?}");
         let mut blocking = Vec::new();
-        let mut judge = Judge {
-            board: "unit-a",
-            registry: if is_registered {
-                &registered
-            } else {
-                &unregistered
-            },
-            evaluated: BTreeSet::new(),
-            blocking: &mut blocking,
-            tally: Tally::default(),
+        let registry = if is_registered {
+            &registered
+        } else {
+            &unregistered
         };
+        let mut judge = Judge::new("unit-a", registry, &mut blocking);
         let waiver = is_registered && outcome == Outcome::Fail;
         assert_eq!(judge.fact(&fact, &actual), outcome, "{case}");
         assert!(judge.evaluated.contains("fact:file_count"), "{case}");
@@ -1582,6 +1903,281 @@ fn registered_facts_only_waive_missing_values() {
             );
         }
     }
+}
+
+#[test]
+fn pair_inspect_failures_merge_into_one_verdict() {
+    let defects = parse_known_defects(&format!(
+        "{DEFECTS_HEADER}\nunit-pair\tl1:inspect:blocked\tISS-20261221-026\tr\n"
+    ))
+    .expect("valid known-defects");
+    let registered: BTreeMap<(&str, &str), &Defect> = defects
+        .iter()
+        .map(|defect| ((defect.board.as_str(), defect.check.as_str()), defect))
+        .collect();
+    let unregistered = BTreeMap::new();
+    let failure = |code: &str, detail: &str| {
+        let check = format!("l1:inspect:{code}");
+        Failure {
+            waivable: WAIVABLE_L1.contains(&check.as_str()),
+            check,
+            detail: detail.to_owned(),
+        }
+    };
+    let blocked = || vec![failure("blocked", "status is \"blocked\"")];
+    let timeout = || vec![failure("timeout", "run 1")];
+
+    let merged = merge_versions(blocked(), blocked());
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    assert_eq!(
+        merged[0].detail,
+        "old: status is \"blocked\"; new: status is \"blocked\""
+    );
+    let merged = merge_versions(Vec::new(), blocked());
+    assert_eq!(merged[0].detail, "new: status is \"blocked\"");
+
+    // (登记, old, new, (xfail, xpass, failures), 阻断行的开头)
+    let xpass = "CORPUS-XPASS unit-pair l1:inspect:blocked ISS-20261221-026";
+    for (is_registered, old, new, counts, blocked_lines) in [
+        (true, blocked(), Vec::new(), (1, 0, 0), vec![]),
+        (true, Vec::new(), blocked(), (1, 0, 0), vec![]),
+        (true, blocked(), blocked(), (1, 0, 0), vec![]),
+        (
+            false,
+            blocked(),
+            Vec::new(),
+            (0, 0, 1),
+            vec!["CORPUS-FAIL unit-pair l1:inspect:blocked old: status"],
+        ),
+        (true, Vec::new(), Vec::new(), (0, 1, 0), vec![xpass]),
+        (false, Vec::new(), Vec::new(), (0, 0, 0), vec![]),
+        // 一版超时：不判 blocked 通过，登记行按未判定失败
+        (
+            true,
+            timeout(),
+            Vec::new(),
+            (0, 0, 2),
+            vec![
+                "CORPUS-FAIL unit-pair l1:inspect:timeout old: run 1",
+                "CORPUS-FAIL unit-pair l1:inspect:blocked unevaluated",
+            ],
+        ),
+    ] {
+        let case = format!("registered={is_registered} old={old:?} new={new:?}");
+        let registry = if is_registered {
+            &registered
+        } else {
+            &unregistered
+        };
+        let mut blocking = Vec::new();
+        let mut judge = Judge::new("unit-pair", registry, &mut blocking);
+        judge.l1_command(Cmd::Inspect, &merge_versions(old, new));
+        let tally = judge.finish();
+        assert_eq!((tally.xfail, tally.xpass, tally.failures), counts, "{case}");
+        assert_eq!(tally.l1_failed, !blocked_lines.is_empty(), "{case}");
+        assert_eq!(blocking.len(), blocked_lines.len(), "{case}: {blocking:?}");
+        for (line, prefix) in blocking.iter().zip(blocked_lines) {
+            assert!(line.starts_with(prefix), "{case}: {line}");
+        }
+    }
+}
+
+/// 版本对的 diff / inspect-old / inspect-new 输出：旧版 7 孔、新版 8 孔，5 孔不变（单元测试用）
+fn pair_docs() -> Docs {
+    let inspect = |hits: i64, width: i64| {
+        serde_json::json!({"data": {"board": {
+            "outline": {"source": "profile_layer", "width_nm": width, "height_nm": 2000},
+            "holes": {"total_hits": hits, "total_slots": 0, "counts_trusted": true}
+        }}})
+    };
+    let diff = serde_json::json!({"data": {
+        "drill_pools": [
+            {"old_layers": ["old:p.drl"], "new_layers": ["new:p.drl"], "unchanged": 4},
+            {"old_layers": ["old:n.drl"], "new_layers": ["new:n.drl", "new:p.drl"], "unchanged": 1}
+        ],
+        "layer_rows": [
+            {"path": "old:top.gbr", "total": 100, "unchanged": 0, "blocked": 0},
+            {"path": "old:p.drl", "total": 5, "unchanged": 4, "blocked": 0},
+            {"path": "new:p.drl", "total": 6, "unchanged": 4, "blocked": 0},
+            {"path": "old:n.drl", "total": 2, "unchanged": 1, "blocked": 0},
+            {"path": "new:n.drl", "total": 2, "unchanged": 1, "blocked": 0}
+        ],
+        "layer_pairs": [
+            {
+                "status": "paired",
+                "key": {"role": "copper_top"},
+                "xor": {"area_mm2": {"value": 11.062842}, "uncertain": false}
+            },
+            {
+                "status": "paired",
+                "key": {"role": "copper_bottom"},
+                "xor": {"area_mm2": {"value": 0.0}, "uncertain": true}
+            }
+        ]
+    }});
+    Docs::from([
+        ("diff", diff),
+        ("inspect-old", inspect(7, 1000)),
+        ("inspect-new", inspect(8, 400)),
+    ])
+}
+
+/// pair_docs 中一处改为 value 后，取 name 的值或错误消息
+fn pair_value(name: &str, label: &str, pointer: &str, value: Value) -> Result<Known, String> {
+    let mut docs = pair_docs();
+    *docs
+        .get_mut(label)
+        .and_then(|doc| doc.pointer_mut(pointer))
+        .expect("existing pointer") = value;
+    extract_fact(name, &docs).map_err(|e| e.to_string())
+}
+
+#[test]
+fn drill_hit_facts_require_trusted_consistent_counts() {
+    let docs = pair_docs();
+    for (name, expected) in [
+        ("drill_hits_unchanged", 5),
+        ("drill_hits_removed", 2),
+        ("drill_hits_added", 3),
+    ] {
+        let known = extract_fact(name, &docs).expect("known value");
+        assert_eq!(known.value, Value::from(expected), "{name}");
+    }
+    for (label, pointer, value, error) in [
+        (
+            "inspect-old",
+            "/data/board/holes/counts_trusted",
+            Value::from(false),
+            "guard inspect-old /data/board/holes/counts_trusted is false, expected true",
+        ),
+        (
+            "inspect-new",
+            "/data/board/holes/total_slots",
+            Value::from(1),
+            "guard inspect-new /data/board/holes/total_slots is 1, expected 0",
+        ),
+        (
+            "inspect-new",
+            "/data/board/holes/total_hits",
+            Value::from(9),
+            "guard inspect-new /data/board/holes/total_hits is 9, expected 8",
+        ),
+        (
+            "diff",
+            "/data/layer_rows/1/blocked",
+            Value::from(1),
+            "guard diff layer row \"old:p.drl\" /blocked is 1, expected 0",
+        ),
+        (
+            "diff",
+            "/data/layer_rows/3/path",
+            Value::from("old:other.drl"),
+            "guard expected exactly one diff layer row with path \"old:n.drl\", found 0",
+        ),
+    ] {
+        // 任一版不满足前置条件，三个事实都没有值
+        for name in [
+            "drill_hits_unchanged",
+            "drill_hits_removed",
+            "drill_hits_added",
+        ] {
+            assert_eq!(
+                pair_value(name, label, pointer, value.clone()),
+                Err(error.to_owned()),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn xor_area_facts_need_one_paired_layer_with_a_value() {
+    let docs = pair_docs();
+    let known = |um2: i64, uncertain: bool| Known {
+        value: Value::from(um2),
+        uncertain,
+    };
+    let top = extract_fact("copper_xor_area_top", &docs).map_err(|e| e.to_string());
+    assert_eq!(top, Ok(known(11_062_842, false)));
+    let bottom = extract_fact("copper_xor_area_bottom", &docs).map_err(|e| e.to_string());
+    assert_eq!(bottom, Ok(known(0, true)));
+
+    let top = "/data/layer_pairs/0";
+    for (pointer, value, error) in [
+        ("/xor", Value::Null, "blocked (null) copper_top /xor"),
+        (
+            "/xor",
+            serde_json::json!({"not_applicable": "not_copper_pair"}),
+            "not_applicable not_copper_pair copper_top /xor",
+        ),
+        (
+            "/status",
+            Value::from("removed"),
+            "guard expected exactly one paired layer with role copper_top, found 0",
+        ),
+        (
+            "/key/role",
+            Value::from("copper_bottom"),
+            "guard expected exactly one paired layer with role copper_top, found 0",
+        ),
+    ] {
+        assert_eq!(
+            pair_value(
+                "copper_xor_area_top",
+                "diff",
+                &format!("{top}{pointer}"),
+                value
+            ),
+            Err(error.to_owned())
+        );
+    }
+    assert_eq!(
+        pair_value(
+            "copper_xor_area_bottom",
+            "diff",
+            &format!("{top}/key/role"),
+            Value::from("copper_bottom")
+        ),
+        Err("guard expected exactly one paired layer with role copper_bottom, found 2".to_owned())
+    );
+}
+
+#[test]
+fn outline_delta_is_signed_and_requires_profile_layers() {
+    let mut docs = pair_docs();
+    let value = |name: &str, docs: &Docs| {
+        extract_fact(name, docs)
+            .map(|known| known.value)
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(value("outline_width_delta", &docs), Ok(Value::from(-600)));
+    assert_eq!(value("outline_height_delta", &docs), Ok(Value::from(0)));
+
+    let outline = "/data/board/outline";
+    assert_eq!(
+        pair_value("outline_width_delta", "inspect-new", outline, Value::Null),
+        Err("blocked (null) new: /data/board/outline".to_owned())
+    );
+    assert_eq!(
+        pair_value(
+            "outline_width_delta",
+            "inspect-old",
+            &format!("{outline}/source"),
+            Value::from("gbrjob")
+        ),
+        Err(
+            "guard old: /data/board/outline/source is \"gbrjob\", expected \"profile_layer\""
+                .to_owned()
+        )
+    );
+    for label in ["inspect-old", "inspect-new"] {
+        let doc = docs.get_mut(label).expect("inspect doc");
+        doc["data"]["board"]["outline"] = Value::Null;
+    }
+    assert_eq!(
+        value("outline_height_delta", &docs),
+        Err("blocked (null) old and new: /data/board/outline".to_owned())
+    );
 }
 
 #[test]
@@ -1621,10 +2217,9 @@ fn worktree_changes_lists_untracked_and_changed_paths() {
     assert!(err.contains("git status"), "{err}");
 }
 
-/// FACTS 的事实名与 unit 组成的词表（单元测试用）
-fn test_vocab() -> BTreeMap<String, ManifestFact> {
-    FACTS
-        .iter()
+/// 映射表的事实名与 unit 组成的词表（单元测试用）
+fn test_vocab(defs: &[FactDef]) -> BTreeMap<String, ManifestFact> {
+    defs.iter()
         .map(|def| {
             (
                 def.name.to_owned(),
@@ -1678,7 +2273,8 @@ fn parse_pin(text: &str) -> Result<Pin, String> {
     })
 }
 
-/// 解析 manifest.toml：[[boards]] 非空，id 匹配 [a-z0-9][a-z0-9-]* 且唯一，path == boards/<id>；[facts] 非空
+/// 解析 manifest.toml：[[boards]] 与 [[pairs]] 各自非空，id 匹配 [a-z0-9][a-z0-9-]* 且唯一，
+/// path == boards/<id> 或 pairs/<id>，两者 id 不相交；[facts] 与 [pair_facts] 非空
 fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
     let manifest: Manifest =
         toml::from_str(text).map_err(|e| vec![format!("manifest.toml: {e}")])?;
@@ -1686,27 +2282,16 @@ fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
     if manifest.facts.is_empty() {
         problems.push("manifest.toml: [facts] is empty".to_owned());
     }
-    if manifest.boards.is_empty() {
-        problems.push("manifest.toml: no [[boards]] entry".to_owned());
+    if manifest.pair_facts.is_empty() {
+        problems.push("manifest.toml: [pair_facts] is empty".to_owned());
     }
-    let mut seen = BTreeMap::new();
-    for (index, board) in manifest.boards.iter().enumerate() {
-        let id = &board.id;
-        if !is_slug(id) {
+    problems.extend(entry_problems("boards", &manifest.boards));
+    problems.extend(entry_problems("pairs", &manifest.pairs));
+    for (index, pair) in manifest.pairs.iter().enumerate() {
+        if manifest.boards.iter().any(|board| board.id == pair.id) {
             problems.push(format!(
-                "manifest.toml: boards[{index}]: id {id:?} must match [a-z0-9][a-z0-9-]*"
-            ));
-        }
-        if let Some(first) = seen.insert(id.as_str(), index) {
-            problems.push(format!(
-                "manifest.toml: boards[{index}]: duplicate id {id:?} (first at boards[{first}])"
-            ));
-        }
-        let expected = format!("boards/{id}");
-        if board.path != expected {
-            problems.push(format!(
-                "manifest.toml: boards[{index}]: path {:?} != {expected:?}",
-                board.path
+                "manifest.toml: pairs[{index}]: id {:?} is also a board id",
+                pair.id
             ));
         }
     }
@@ -1717,28 +2302,75 @@ fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
     }
 }
 
-/// manifest [facts] 与 FACTS 双向一致、unit 相同；返回全部不一致
-fn check_mapping(vocab: &BTreeMap<String, ManifestFact>) -> Vec<String> {
+/// [[<kind>]] 各项自身的问题；目录名与 kind 相同
+fn entry_problems(kind: &str, entries: &[ManifestEntry]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if entries.is_empty() {
+        problems.push(format!("manifest.toml: no [[{kind}]] entry"));
+    }
+    let mut seen = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let id = &entry.id;
+        if !is_slug(id) {
+            problems.push(format!(
+                "manifest.toml: {kind}[{index}]: id {id:?} must match [a-z0-9][a-z0-9-]*"
+            ));
+        }
+        if let Some(first) = seen.insert(id.as_str(), index) {
+            problems.push(format!(
+                "manifest.toml: {kind}[{index}]: duplicate id {id:?} (first at {kind}[{first}])"
+            ));
+        }
+        let expected = format!("{kind}/{id}");
+        if entry.path != expected {
+            problems.push(format!(
+                "manifest.toml: {kind}[{index}]: path {:?} != {expected:?}",
+                entry.path
+            ));
+        }
+    }
+    problems
+}
+
+/// manifest [facts] 与 FACTS、[pair_facts] 与 PAIR_FACTS 分别双向一致、unit 相同；返回全部不一致
+fn check_mappings(manifest: &Manifest) -> Vec<String> {
+    let mut problems = check_mapping(&manifest.facts, "[facts]", &FACTS, "FACTS");
+    problems.extend(check_mapping(
+        &manifest.pair_facts,
+        "[pair_facts]",
+        &PAIR_FACTS,
+        "PAIR_FACTS",
+    ));
+    problems
+}
+
+/// 一节词表（manifest 的 section）与一张映射表（defs，名为 table）的全部不一致
+fn check_mapping(
+    vocab: &BTreeMap<String, ManifestFact>,
+    section: &str,
+    defs: &[FactDef],
+    table: &str,
+) -> Vec<String> {
     let mut problems = Vec::new();
     for (name, fact) in vocab {
-        let Some(def) = fact_def(name) else {
+        let Some(def) = fact_def(defs, name) else {
             problems.push(format!(
-                "fact {name:?} is in manifest [facts] but not in FACTS (unmapped)"
+                "fact {name:?} is in manifest {section} but not in {table} (unmapped)"
             ));
             continue;
         };
         if parse_unit(&fact.unit) != Some(def.unit) {
             problems.push(format!(
-                "fact {name:?}: manifest unit {:?} != FACTS unit {:?}",
+                "fact {name:?}: manifest unit {:?} != {table} unit {:?}",
                 fact.unit,
                 def.unit.name()
             ));
         }
     }
-    for def in &FACTS {
+    for def in defs {
         if !vocab.contains_key(def.name) {
             problems.push(format!(
-                "fact {:?} is in FACTS but not in manifest [facts] (stale)",
+                "fact {:?} is in {table} but not in manifest {section} (stale)",
                 def.name
             ));
         }
@@ -1763,18 +2395,58 @@ fn parse_truth(
     if truth.board != board {
         problems.push(format!("board {:?} != directory id {board:?}", truth.board));
     }
-    if truth.facts.is_empty() {
+    let facts = truth_facts(&truth.facts, vocab, "[facts]", &mut problems);
+    if problems.is_empty() {
+        Ok(facts)
+    } else {
+        Err(problems)
+    }
+}
+
+/// 解析并校验 pairs/<pair>/truth.toml（schema 1）；收集全部问题后一次返回
+fn parse_pair_truth(
+    text: &str,
+    pair: &str,
+    vocab: &BTreeMap<String, ManifestFact>,
+) -> Result<Vec<Fact>, Vec<String>> {
+    let truth: PairTruth = toml::from_str(text).map_err(|e| vec![e.to_string()])?;
+    let mut problems = Vec::new();
+    if truth.schema_version != 1 {
+        problems.push(format!(
+            "schema_version is {}, expected 1",
+            truth.schema_version
+        ));
+    }
+    if truth.pair != pair {
+        problems.push(format!("pair {:?} != directory id {pair:?}", truth.pair));
+    }
+    let facts = truth_facts(&truth.facts, vocab, "[pair_facts]", &mut problems);
+    if problems.is_empty() {
+        Ok(facts)
+    } else {
+        Err(problems)
+    }
+}
+
+/// 校验 truth.toml 的 [[facts]]；section 为词表 vocab 在 manifest 中的节，问题追加到 problems
+fn truth_facts(
+    truth: &[TruthFact],
+    vocab: &BTreeMap<String, ManifestFact>,
+    section: &str,
+    problems: &mut Vec<String>,
+) -> Vec<Fact> {
+    if truth.is_empty() {
         problems.push("facts: at least one fact is required".to_owned());
     }
     let mut facts = Vec::new();
     let mut seen = BTreeMap::new();
-    for (index, fact) in truth.facts.iter().enumerate() {
+    for (index, fact) in truth.iter().enumerate() {
         let at = format!("facts[{index}] ({})", fact.name);
         let before = problems.len();
         if !is_fact_name(&fact.name) {
             problems.push(format!("{at}: name must match [a-z0-9_]+"));
         } else if !vocab.contains_key(&fact.name) {
-            problems.push(format!("{at}: name is not in manifest [facts]"));
+            problems.push(format!("{at}: name is not in manifest {section}"));
         }
         if let Some(first) = seen.insert(fact.name.as_str(), index) {
             problems.push(format!("{at}: duplicate name (first at facts[{first}])"));
@@ -1790,8 +2462,8 @@ fn parse_truth(
                 None
             }
         };
-        let abs = tolerance(&at, "abs_tol", fact.abs_tol.as_ref(), &mut problems);
-        let rel = tolerance(&at, "rel_tol", fact.rel_tol.as_ref(), &mut problems);
+        let abs = tolerance(&at, "abs_tol", fact.abs_tol.as_ref(), problems);
+        let rel = tolerance(&at, "rel_tol", fact.rel_tol.as_ref(), problems);
         let tol = (fact.abs_tol.is_some() || fact.rel_tol.is_some()).then(|| Tol {
             abs: abs.unwrap_or(0.0),
             rel: rel.unwrap_or(0.0),
@@ -1816,11 +2488,7 @@ fn parse_truth(
             });
         }
     }
-    if problems.is_empty() {
-        Ok(facts)
-    } else {
-        Err(problems)
-    }
+    facts
 }
 
 /// 校验 abs_tol / rel_tol：TOML Integer 或有限 Float，且 ≥ 0
@@ -1851,25 +2519,36 @@ fn tolerance(
 /// 读 meta.toml 的 board_zip_sha256（64 位小写十六进制）
 fn parse_meta_sha(text: &str) -> Result<String, String> {
     let meta: Meta = toml::from_str(text).map_err(|e| format!("meta.toml: {e}"))?;
-    if is_lower_hex(&meta.board_zip_sha256, 64) {
-        Ok(meta.board_zip_sha256)
+    zip_sha("board_zip_sha256", meta.board_zip_sha256)
+}
+
+/// 读版本对 meta.toml 的 [old].zip_sha256 与 [new].zip_sha256
+fn parse_pair_meta_shas(text: &str) -> Result<[String; 2], String> {
+    let meta: PairMeta = toml::from_str(text).map_err(|e| format!("meta.toml: {e}"))?;
+    Ok([
+        zip_sha("[old].zip_sha256", meta.old.zip_sha256)?,
+        zip_sha("[new].zip_sha256", meta.new.zip_sha256)?,
+    ])
+}
+
+fn zip_sha(key: &str, sha: String) -> Result<String, String> {
+    if is_lower_hex(&sha, 64) {
+        Ok(sha)
     } else {
         Err(format!(
-            "meta.toml: board_zip_sha256 {:?} is not 64 lowercase hex digits",
-            meta.board_zip_sha256
+            "meta.toml: {key} {sha:?} is not 64 lowercase hex digits"
         ))
     }
 }
 
-fn fact_def(name: &str) -> Option<&'static FactDef> {
-    const TABLE: &[FactDef] = &FACTS;
-    TABLE.iter().find(|def| def.name == name)
+fn fact_def<'a>(defs: &'a [FactDef], name: &str) -> Option<&'a FactDef> {
+    defs.iter().find(|def| def.name == name)
 }
 
 /// 按 FactDef 从命令输出中取事实值：先查前置守卫，再取值。调用前须确认 def.docs 都在 docs 中
 fn extract(def: &FactDef, docs: &Docs) -> Result<Known, FactError> {
     let doc = &docs[def.docs[0]];
-    check_guard(&def.guard, doc)?;
+    check_guard(&def.guard, doc, "")?;
     let exact = |value: Value| Known {
         value,
         uncertain: false,
@@ -1879,20 +2558,25 @@ fn extract(def: &FactDef, docs: &Docs) -> Result<Known, FactError> {
         Extract::Len(pointer) => Ok(exact(Value::from(array(doc, pointer)?.len()))),
         Extract::Copper { layer, metric } => copper_metric(docs, layer, metric),
         Extract::AnnularRing => annular_ring(&docs["measure"]),
+        Extract::DrillHits(kind) => Ok(exact(Value::from(drill_hits(docs, kind)?))),
+        Extract::XorArea(role) => xor_area(&docs["diff"], role),
+        Extract::OutlineDelta(extent) => Ok(exact(Value::from(outline_delta(docs, extent)?))),
     }
 }
 
-fn check_guard(guard: &Guard, doc: &Value) -> Result<(), FactError> {
+/// at 是消息中指针前的位置说明
+fn check_guard(guard: &Guard, doc: &Value, at: &str) -> Result<(), FactError> {
     let (pointer, want) = match *guard {
         Guard::None => return Ok(()),
         Guard::Bool(pointer, want) => (pointer, Value::from(want)),
+        Guard::Int(pointer, want) => (pointer, Value::from(want)),
         Guard::Str(pointer, want) => (pointer, Value::from(want)),
     };
     match doc.pointer(pointer) {
-        None => Err(FactError::Guard(format!("{pointer} missing"))),
+        None => Err(FactError::Guard(format!("{at}{pointer} missing"))),
         Some(actual) if *actual == want => Ok(()),
         Some(actual) => Err(FactError::Guard(format!(
-            "{pointer} is {actual}, expected {want}"
+            "{at}{pointer} is {actual}, expected {want}"
         ))),
     }
 }
@@ -1904,6 +2588,13 @@ fn present<'a>(doc: &'a Value, at: &str, pointer: &str) -> Result<&'a Value, Fac
         Some(Value::Null) => Err(FactError::Blocked(format!("{at}{pointer}"))),
         Some(value) => Ok(value),
     }
+}
+
+fn int(doc: &Value, at: &str, pointer: &str) -> Result<i64, FactError> {
+    let value = present(doc, at, pointer)?;
+    value
+        .as_i64()
+        .ok_or_else(|| FactError::Type(format!("{at}{pointer} is {value}, expected an integer")))
 }
 
 fn array<'a>(doc: &'a Value, pointer: &str) -> Result<&'a Vec<Value>, FactError> {
@@ -2020,6 +2711,102 @@ fn annular_ring(doc: &Value) -> Result<Known, FactError> {
     }
 }
 
+/// 版本对的钻孔数。unchanged 取各钻孔池之和；removed / added 为旧版 / 新版未配对的孔。三者都要求两版的
+/// 计数可信且与 inspect 的圆孔总数一致（见 unmatched_hits）
+fn drill_hits(docs: &Docs, kind: DrillHits) -> Result<i64, FactError> {
+    let removed = unmatched_hits(docs, "/old_layers", "inspect-old")?;
+    let added = unmatched_hits(docs, "/new_layers", "inspect-new")?;
+    match kind {
+        DrillHits::Unchanged => array(&docs["diff"], "/data/drill_pools")?
+            .iter()
+            .map(|pool| int(pool, "drill pool ", "/unchanged"))
+            .sum(),
+        DrillHits::Removed => Ok(removed),
+        DrillHits::Added => Ok(added),
+    }
+}
+
+/// 一版中未配对的孔数：钻孔池列出的该版各层在 layer_rows 中的 Σ(total − unchanged)。前置条件：该版
+/// inspect 的计数可信、没有槽孔，各层没有 blocked，且 Σtotal 等于 inspect 的 total_hits
+fn unmatched_hits(docs: &Docs, layers: &str, label: &str) -> Result<i64, FactError> {
+    let inspect = &docs[label];
+    let at = format!("{label} ");
+    check_guard(
+        &Guard::Bool("/data/board/holes/counts_trusted", true),
+        inspect,
+        &at,
+    )?;
+    check_guard(
+        &Guard::Int("/data/board/holes/total_slots", 0),
+        inspect,
+        &at,
+    )?;
+    let mut paths = Vec::new();
+    for pool in array(&docs["diff"], "/data/drill_pools")? {
+        for path in array(pool, layers)? {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    let rows = array(&docs["diff"], "/data/layer_rows")?;
+    let mut total = 0;
+    let mut unmatched = 0;
+    for path in paths {
+        let row = only(rows, &format!("diff layer row with path {path}"), |row| {
+            row["path"] == *path
+        })?;
+        let at = format!("diff layer row {path} ");
+        check_guard(&Guard::Int("/blocked", 0), row, &at)?;
+        let hits = int(row, &at, "/total")?;
+        total += hits;
+        unmatched += hits - int(row, &at, "/unchanged")?;
+    }
+    check_guard(
+        &Guard::Int("/data/board/holes/total_hits", total),
+        inspect,
+        &at,
+    )?;
+    Ok(unmatched)
+}
+
+/// 该 role 唯一一对已配对铜层的 XOR 面积
+fn xor_area(diff: &Value, role: &str) -> Result<Known, FactError> {
+    let pairs = array(diff, "/data/layer_pairs")?;
+    let pair = only(pairs, &format!("paired layer with role {role}"), |pair| {
+        pair["key"]["role"] == role && pair["status"] == "paired"
+    })?;
+    measured_area(pair, &format!("{role} "), "/xor")
+}
+
+/// 板框尺寸差 new − old；两版的板框都必须来自 Profile 层
+fn outline_delta(docs: &Docs, extent: &str) -> Result<i64, FactError> {
+    let blocked: Vec<&str> = VERSIONS
+        .iter()
+        .filter(|(_, label)| docs[label].pointer("/data/board/outline") == Some(&Value::Null))
+        .map(|(version, _)| *version)
+        .collect();
+    if !blocked.is_empty() {
+        return Err(FactError::Blocked(format!(
+            "{}: /data/board/outline",
+            blocked.join(" and ")
+        )));
+    }
+    let size = |(version, label): (&str, &str)| {
+        let at = format!("{version}: ");
+        let doc = &docs[label];
+        check_guard(
+            &Guard::Str("/data/board/outline/source", "profile_layer"),
+            doc,
+            &at,
+        )?;
+        int(doc, &at, &format!("/data/board/outline{extent}"))
+    };
+    let [old, new] = VERSIONS;
+    let old = size(old)?;
+    Ok(size(new)? - old)
+}
+
 /// 按 corpus README 的容差语义比较：无容差时整数精确相等；有容差时
 /// |actual - expect| <= max(abs_tol, rel_tol * |expect|)
 fn compare(fact: &Fact, actual: &Value) -> Result<(), String> {
@@ -2106,7 +2893,7 @@ fn parse_known_defects(text: &str) -> Result<Vec<Defect>, String> {
     Ok(defects)
 }
 
-/// 登记的板或事实已不在语料中的行
+/// 登记的板（或版本对）或事实已不在语料中的行；truths 含 boards 与 pairs
 fn stale_defects(defects: &[Defect], truths: &BTreeMap<String, Vec<Fact>>) -> Vec<String> {
     let mut problems = Vec::new();
     for defect in defects {
@@ -2175,92 +2962,78 @@ fn check_board(
     registry: &BTreeMap<(&str, &str), &Defect>,
     blocking: &mut Vec<String>,
 ) -> Tally {
-    let id = board.id.as_str();
-    let mut judge = Judge {
-        board: id,
-        registry,
-        evaluated: BTreeSet::new(),
-        blocking,
-        tally: Tally::default(),
-    };
-
+    let mut judge = Judge::new(&board.id, registry, blocking);
     let mut docs = Docs::new();
-    for cmd in Cmd::ALL {
-        let mut reps = Vec::with_capacity(REPEAT);
-        for threads in RAYON_THREADS {
-            let rep = run_rep(cmd, &board.zip, threads);
-            let timed_out = rep.timed_out;
-            reps.push(rep);
-            if timed_out {
-                break;
+    for cmd in Cmd::BOARD {
+        let (failures, doc) = run_l1(&board.id, cmd.name(), cmd, &[&board.zip]);
+        judge.l1_command(cmd, &failures);
+        docs.extend(doc.map(|doc| (cmd.name(), doc)));
+    }
+    judge.facts(&board.facts, &FACTS, &docs);
+    judge.finish()
+}
+
+/// 一组版本对的 L1（diff 与两版 inspect 各 REPEAT 次）与 L2；输出同 check_board
+fn check_pair(
+    pair: &Pair,
+    registry: &BTreeMap<(&str, &str), &Defect>,
+    blocking: &mut Vec<String>,
+) -> Tally {
+    let mut judge = Judge::new(&pair.id, registry, blocking);
+    let mut docs = Docs::new();
+    let (failures, doc) = run_l1(&pair.id, "diff", Cmd::Diff, &[&pair.old, &pair.new]);
+    judge.l1_command(Cmd::Diff, &failures);
+    docs.extend(doc.map(|doc| ("diff", doc)));
+    let (old, doc) = run_l1(&pair.id, "inspect-old", Cmd::Inspect, &[&pair.old]);
+    docs.extend(doc.map(|doc| ("inspect-old", doc)));
+    let (new, doc) = run_l1(&pair.id, "inspect-new", Cmd::Inspect, &[&pair.new]);
+    docs.extend(doc.map(|doc| ("inspect-new", doc)));
+    judge.l1_command(Cmd::Inspect, &merge_versions(old, new));
+    judge.facts(&pair.facts, &PAIR_FACTS, &docs);
+    judge.finish()
+}
+
+/// 一条命令运行 REPEAT 次（超时即停）并判 L1；label 为 CORPUS-METRIC 的命令名。只有没有不可豁免的失败时
+/// 才返回输出，供 L2 使用
+fn run_l1(id: &str, label: &str, cmd: Cmd, zips: &[&Path]) -> (Vec<Failure>, Option<Value>) {
+    let mut reps = Vec::with_capacity(REPEAT);
+    for threads in RAYON_THREADS {
+        let rep = run_rep(cmd, zips, threads);
+        let timed_out = rep.timed_out;
+        reps.push(rep);
+        if timed_out {
+            break;
+        }
+    }
+    let (failures, doc) = l1_failures(cmd, &reps);
+    let status = doc
+        .as_ref()
+        .and_then(|doc| doc.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let wall = median_ms(&reps).map_or_else(|| "timeout".to_owned(), |ms| ms.to_string());
+    println!("CORPUS-METRIC {id} {label} status={status} wall_ms={wall}");
+    let doc = doc.filter(|_| waivable_only(&failures));
+    (failures, doc)
+}
+
+fn waivable_only(failures: &[Failure]) -> bool {
+    failures.iter().all(|failure| failure.waivable)
+}
+
+/// 两版 inspect 的失败按 check 合并，每个 check 只留一项；detail 只列失败的版本
+fn merge_versions(old: Vec<Failure>, new: Vec<Failure>) -> Vec<Failure> {
+    let mut merged: Vec<Failure> = Vec::new();
+    for (version, failures) in [("old", old), ("new", new)] {
+        for failure in failures {
+            let detail = format!("{version}: {}", failure.detail);
+            match merged.iter_mut().find(|seen| seen.check == failure.check) {
+                Some(seen) => seen.detail.push_str(&format!("; {detail}")),
+                None => merged.push(Failure { detail, ..failure }),
             }
         }
-        let (failures, doc) = l1_failures(cmd, &reps);
-        let status = doc
-            .as_ref()
-            .and_then(|doc| doc.get("status"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let wall = median_ms(&reps).map_or_else(|| "timeout".to_owned(), |ms| ms.to_string());
-        println!(
-            "CORPUS-METRIC {id} {} status={status} wall_ms={wall}",
-            cmd.name()
-        );
-        for failure in &failures {
-            judge.l1(&failure.check, true, &failure.detail);
-        }
-        // 只有命令本身没有不可豁免的失败时，未失败的可登记检查才算通过（可能是 xpass），输出才供 L2 使用
-        let clean = failures.iter().all(|failure| failure.waivable);
-        if clean {
-            let prefix = format!("l1:{}:", cmd.name());
-            for check in WAIVABLE_L1
-                .iter()
-                .filter(|check| check.starts_with(&prefix))
-            {
-                if !failures.iter().any(|failure| failure.check == *check) {
-                    judge.l1(check, false, "");
-                }
-            }
-        }
-        if let (true, Some(doc)) = (clean, doc) {
-            docs.insert(cmd.name(), doc);
-        }
     }
-
-    for fact in &board.facts {
-        let def = fact_def(&fact.name).expect("L0 checked the FACTS mapping");
-        let check = format!("fact:{}", fact.name);
-        if let Some(label) = def.docs.iter().find(|label| !docs.contains_key(*label)) {
-            // 命令输出因不可豁免的 L1 失败不可用：即使登记也不算 xfail
-            println!("{}", fact_line(id, fact, None, &Outcome::Fail));
-            judge.evaluated.insert(check.clone());
-            judge.fail(&check, &format!("{label}_unavailable"));
-            continue;
-        }
-        let actual = extract(def, &docs);
-        let outcome = judge.fact(fact, &actual);
-        println!("{}", fact_line(id, fact, actual.as_ref().ok(), &outcome));
-        if outcome == Outcome::Pass {
-            judge.tally.facts_pass += 1;
-        }
-    }
-
-    // 登记了却未判定（命令输出不可用）的行
-    let unevaluated: Vec<(&str, usize)> = registry
-        .iter()
-        .filter(|((board_id, check), _)| *board_id == id && !judge.evaluated.contains(*check))
-        .map(|((_, check), defect)| (*check, defect.line))
-        .collect();
-    for (check, line) in unevaluated {
-        judge.fail(
-            check,
-            &format!("unevaluated: known-defects.tsv:{line} could not be checked"),
-        );
-        if check.starts_with("l1:") {
-            judge.tally.l1_failed = true;
-        }
-    }
-    judge.tally
+    merged
 }
 
 /// CORPUS-FACT 行；known 为 None 即没有取到值
@@ -2279,7 +3052,7 @@ fn fact_line(id: &str, fact: &Fact, known: Option<&Known>, outcome: &Outcome) ->
     )
 }
 
-/// 一块板上各检查的分类、输出与计数
+/// 一块板或一组版本对上各检查的分类、输出与计数
 struct Judge<'a> {
     board: &'a str,
     registry: &'a BTreeMap<(&'a str, &'a str), &'a Defect>,
@@ -2288,7 +3061,84 @@ struct Judge<'a> {
     tally: Tally,
 }
 
-impl Judge<'_> {
+impl<'a> Judge<'a> {
+    fn new(
+        board: &'a str,
+        registry: &'a BTreeMap<(&'a str, &'a str), &'a Defect>,
+        blocking: &'a mut Vec<String>,
+    ) -> Self {
+        Judge {
+            board,
+            registry,
+            evaluated: BTreeSet::new(),
+            blocking,
+            tally: Tally::default(),
+        }
+    }
+
+    /// 一条命令的全部 L1 失败。只有没有不可豁免的失败时，未失败的可登记检查才算通过（可能是 xpass）
+    fn l1_command(&mut self, cmd: Cmd, failures: &[Failure]) {
+        for failure in failures {
+            self.l1(&failure.check, true, &failure.detail);
+        }
+        if !waivable_only(failures) {
+            return;
+        }
+        let prefix = format!("l1:{}:", cmd.name());
+        for check in WAIVABLE_L1
+            .iter()
+            .filter(|check| check.starts_with(&prefix))
+        {
+            if !failures.iter().any(|failure| failure.check == *check) {
+                self.l1(check, false, "");
+            }
+        }
+    }
+
+    /// L2：按映射表 defs 逐条取值、判定并输出 CORPUS-FACT 行
+    fn facts(&mut self, facts: &[Fact], defs: &[FactDef], docs: &Docs) {
+        for fact in facts {
+            let def = fact_def(defs, &fact.name).expect("L0 checked the fact mapping");
+            if let Some(label) = def.docs.iter().find(|label| !docs.contains_key(*label)) {
+                // 命令输出因不可豁免的 L1 失败不可用：即使登记也不算 xfail
+                println!("{}", fact_line(self.board, fact, None, &Outcome::Fail));
+                let check = format!("fact:{}", fact.name);
+                self.fail(&check, &format!("{label}_unavailable"));
+                self.evaluated.insert(check);
+                continue;
+            }
+            let actual = extract(def, docs);
+            let outcome = self.fact(fact, &actual);
+            println!(
+                "{}",
+                fact_line(self.board, fact, actual.as_ref().ok(), &outcome)
+            );
+            if outcome == Outcome::Pass {
+                self.tally.facts_pass += 1;
+            }
+        }
+    }
+
+    /// 登记了却未判定（命令输出不可用）的行也判失败；返回汇总
+    fn finish(mut self) -> Tally {
+        let unevaluated: Vec<(&str, usize)> = self
+            .registry
+            .iter()
+            .filter(|((board, check), _)| *board == self.board && !self.evaluated.contains(*check))
+            .map(|((_, check), defect)| (*check, defect.line))
+            .collect();
+        for (check, line) in unevaluated {
+            self.fail(
+                check,
+                &format!("unevaluated: known-defects.tsv:{line} could not be checked"),
+            );
+            if check.starts_with("l1:") {
+                self.tally.l1_failed = true;
+            }
+        }
+        self.tally
+    }
+
     /// L1 检查；Fail / XPass 时该板 l1=fail
     fn l1(&mut self, check: &str, failed: bool, detail: &str) {
         let outcome = self.report(check, failed, detail);
@@ -2362,7 +3212,7 @@ impl Judge<'_> {
     }
 }
 
-/// L0：pin、缓存 .git/HEAD 与工作树干净、manifest 与 FACTS 双向映射、truth、board.zip sha256、known-defects。
+/// L0：pin、缓存 .git/HEAD 与工作树干净、manifest 与两张映射表、truth、zip sha256、known-defects。
 /// 所有消息以 `L0 ` 开头、只含相对路径
 fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
     let registry = root.join(REGISTRY_DIR);
@@ -2396,7 +3246,7 @@ fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
     }
     let manifest = parse_manifest(&read(&cache.join("manifest.toml"), "manifest.toml")?)
         .map_err(|problems| prefixed("L0 ", problems))?;
-    let mut problems = prefixed("L0 manifest.toml: ", check_mapping(&manifest.facts));
+    let mut problems = prefixed("L0 manifest.toml: ", check_mappings(&manifest));
 
     let mut boards = Vec::new();
     let mut truths = BTreeMap::new();
@@ -2414,22 +3264,54 @@ fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
         let zip = dir.join("board.zip");
         let expected = read(&dir.join("meta.toml"), &format!("{id}/meta.toml"))
             .and_then(|text| parse_meta_sha(&text).map_err(|e| vec![format!("L0 {id}/{e}")]));
-        match (expected, fs::read(&zip)) {
-            (Err(errors), _) => problems.extend(errors),
-            (Ok(_), Err(e)) => problems.push(format!("L0 {id}/board.zip: {e}")),
-            (Ok(expected), Ok(bytes)) => {
-                let actual = format!("{:x}", Sha256::digest(&bytes));
-                if actual != expected {
-                    problems.push(format!(
-                        "L0 {id}/board.zip: sha256 {actual} != meta.toml board_zip_sha256 {expected}"
-                    ));
-                }
-            }
+        match expected {
+            Err(errors) => problems.extend(errors),
+            Ok(sha) => problems.extend(zip_problem(
+                &zip,
+                &format!("{id}/board.zip"),
+                "board_zip_sha256",
+                &sha,
+            )),
         }
         truths.insert(id.clone(), facts.clone());
         boards.push(Board {
             id: id.clone(),
             zip,
+            facts,
+        });
+    }
+
+    let mut pairs = Vec::new();
+    for entry in &manifest.pairs {
+        let id = &entry.id;
+        let dir = cache.join(&entry.path);
+        let truth = read(&dir.join("truth.toml"), &format!("{id}/truth.toml")).and_then(|text| {
+            parse_pair_truth(&text, id, &manifest.pair_facts)
+                .map_err(|errors| prefixed(&format!("L0 {id}/truth.toml: "), errors))
+        });
+        let facts = truth.unwrap_or_else(|errors| {
+            problems.extend(errors);
+            Vec::new()
+        });
+        let (old, new) = (dir.join("old.zip"), dir.join("new.zip"));
+        let expected = read(&dir.join("meta.toml"), &format!("{id}/meta.toml"))
+            .and_then(|text| parse_pair_meta_shas(&text).map_err(|e| vec![format!("L0 {id}/{e}")]));
+        match expected {
+            Err(errors) => problems.extend(errors),
+            Ok([old_sha, new_sha]) => {
+                for (zip, name, key, sha) in [
+                    (&old, "old.zip", "[old].zip_sha256", old_sha),
+                    (&new, "new.zip", "[new].zip_sha256", new_sha),
+                ] {
+                    problems.extend(zip_problem(zip, &format!("{id}/{name}"), key, &sha));
+                }
+            }
+        }
+        truths.insert(id.clone(), facts.clone());
+        pairs.push(Pair {
+            id: id.clone(),
+            old,
+            new,
             facts,
         });
     }
@@ -2448,11 +3330,23 @@ fn load_corpus(root: &Path) -> Result<Corpus, Vec<String>> {
         Ok(Corpus {
             commit,
             boards,
+            pairs,
             defects,
         })
     } else {
         Err(problems)
     }
+}
+
+/// zip 读不到，或 SHA-256 与 meta.toml 的 key 不符时的 L0 问题
+fn zip_problem(zip: &Path, label: &str, key: &str, expected: &str) -> Option<String> {
+    let bytes = match fs::read(zip) {
+        Ok(bytes) => bytes,
+        Err(e) => return Some(format!("L0 {label}: {e}")),
+    };
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    (actual != expected)
+        .then(|| format!("L0 {label}: sha256 {actual} != meta.toml {key} {expected}"))
 }
 
 /// 工作树相对 HEAD 的改动与未跟踪文件：`git status --porcelain --untracked-files=all` 的输出行（与
@@ -2483,7 +3377,7 @@ fn prefixed(prefix: &str, problems: Vec<String>) -> Vec<String> {
 
 /// 在新建的临时目录中运行一次（该目录同时作为工作目录）：stdin 置空，stdout / stderr 重定向到该目录下
 /// 的文件，清除全部 COPPERLENS_*，RAYON_NUM_THREADS = threads；超过 TIMEOUT 即杀掉
-fn run_rep(cmd: Cmd, zip: &Path, threads: &str) -> Rep {
+fn run_rep(cmd: Cmd, zips: &[&Path], threads: &str) -> Rep {
     let tmp = tempfile::tempdir().expect("create temp dir");
     let stdout_path = tmp.path().join("copperlens.stdout");
     let stderr_path = tmp.path().join("copperlens.stderr");
@@ -2492,7 +3386,7 @@ fn run_rep(cmd: Cmd, zip: &Path, threads: &str) -> Rep {
     };
     let mut command = Command::new(BIN);
     command
-        .args(cmd.argv(zip))
+        .args(cmd.argv(zips))
         .current_dir(tmp.path())
         .stdin(Stdio::null())
         .stdout(Stdio::from(create(&stdout_path)))
