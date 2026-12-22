@@ -11,12 +11,14 @@
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
 //! 5. X2 / XNC 属性 + job 声明 + 文件名规则交给 `identify_layers_with_job`（附 gbrjob 是否声明了
-//!    Size，决定是否允许板框回退），再求叠层顺序；
+//!    Size，决定是否允许板框回退）；
 //! 6. 钻孔镀铜合并：仍为 Unknown 的 tool 采用层识别给出的 plating，此后仍为 Unknown 的 tool
 //!    每个文件出一条 excellon_plating_unknown；
 //! 7. 同目录 nc_param.txt 的提示与几何印证（唯一 Profile 层的中心线 bbox、铜层 flash 点）只给
 //!    格式候选追加证据、调整 confidence，chosen 与 Blocked 字段不变（D4 + C3）；
-//! 8. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
+//! 8. 仍没有 Profile 层时，唯一的 Altium GM<n>（n ≥ 2）经几何证明闭合并包住全部铜后推断为板框
+//!    （[`crate::outline_infer`]；晚于步骤 7，推断的板框不作钻孔格式的证据），然后求叠层顺序；
+//! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
 //! 计数器展开（[`expand_one`]、[`summarize_layers`]）、L2→L3 边界的 JSON 整数界检查（G2）、
@@ -45,7 +47,7 @@ use copperlens_model::diag::{
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{BBox, ObjectKind, Polarity, Segment, SrcPos};
 use copperlens_model::json::coord_in_json_range as json_coord_ok;
-use copperlens_model::layer::{parse_layer_role_override, LayerRole, RoleClaim};
+use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, SourceFile, Span};
@@ -55,6 +57,7 @@ use serde::Serialize;
 use crate::identify::{self, IdentifyInput};
 use crate::ingest::{ingest_paths, IngestError, DEFAULT_LIMITS};
 use crate::inspect::pii;
+use crate::outline_infer;
 use crate::x2::{collect_layer_x2, LayerX2};
 
 /// 层角色覆盖参数（Gerber 与 Excellon 都适用）。
@@ -100,6 +103,8 @@ pub fn load_board(
 
     let mut parsed: Vec<Parsed> = Vec::new();
     let mut jobs: Vec<(&SourceFile, Option<GbrJobDoc>)> = Vec::new();
+    // 每个 job 都导入无诊断且没有声明 Size（包括步骤 4 忽略的 job）
+    let mut jobs_without_size = true;
     for file in &files {
         let own: Vec<FileOverride> = overrides
             .iter()
@@ -127,6 +132,10 @@ pub fn load_board(
             }
             Some(FormatKind::GbrJob) => {
                 let (doc, diags) = GbrJobImporter::import(file, &own);
+                jobs_without_size &= diags.is_empty()
+                    && doc
+                        .as_ref()
+                        .is_some_and(|d| d.size_x.is_none() && d.size_y.is_none());
                 diagnostics.extend(diags);
                 jobs.push((file, doc));
             }
@@ -151,7 +160,7 @@ pub fn load_board(
         job = Some(facts);
     }
 
-    // 层识别与叠层顺序
+    // 层识别
     let mut identify_inputs = Vec::with_capacity(parsed.len());
     for p in &parsed {
         let (mut claims, diags) =
@@ -170,10 +179,6 @@ pub fn load_board(
     let (identities, identify_diags) =
         identify::identify_layers_with_job(&identify_inputs, overrides, job_has_size);
     diagnostics.extend(identify_diags);
-    let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
-    let (stack_order, stack_diags) =
-        identify::stack_order(&identities, &layer_paths, job_layer_number);
-    diagnostics.extend(stack_diags);
 
     let mut layers = Vec::with_capacity(parsed.len());
     let mut layer_files = Vec::with_capacity(parsed.len());
@@ -198,6 +203,13 @@ pub fn load_board(
         overrides,
     );
     guard_drill_json_range(&mut layers, &mut layer_diags);
+
+    diagnostics.extend(outline_infer::infer(&mut layers, jobs_without_size));
+    let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
+    let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
+    let (stack_order, stack_diags) =
+        identify::stack_order(&identities, &layer_paths, job_layer_number);
+    diagnostics.extend(stack_diags);
 
     diagnostics.extend(layer_diags.into_iter().flatten());
     sort_diagnostics(&mut diagnostics);

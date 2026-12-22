@@ -1,7 +1,14 @@
-//! 板框几何判据：一层的描边是否闭合并包住全部铜。
+//! 板框推断：唯一的 Altium GM<n>（n ≥ 2）闭合并包住全部铜时推断为板框。
 //!
-//! 只靠文件名不能确定 Altium 的 GM<n>（n ≥ 2）是不是板框，本模块给出几何证明；证明不了（含整数
-//! 溢出、求值次数超限）一律返回 [`Rejection`]。全程为精确整数，没有吸附容差：
+//! 前置条件（`infer`，由 `load_board` 在各层解析之后调用），任一不满足就不展开几何：
+//!
+//! - 至少两个层文件；没有 Profile 层；没有角色被阻断的层，也没有角色未知的非钻孔层（都可能是铜）；
+//! - 每个 gbrjob 都导入无诊断，且都没有声明 Size 的 X 或 Y；
+//! - 角色为 Other、只有文件名声明的 GM<n>（n ≥ 1）恰好一层，且 n ≥ 2。只按文件名计数，几何不参与
+//!   挑选；用 layer_role 等声明过的层不计。GM1 另有不看几何的回退（见 [`crate::identify`]）。
+//!
+//! 几何判据（[`encloses_copper`]）：证明不了（含整数溢出、求值次数超限）一律返回 [`Rejection`]。
+//! 全程为精确整数，没有吸附容差：
 //!
 //! 1. 候选层为正片，展开后全部图元是 Dark 的直线或圆弧描边，且非空；
 //! 2. 闭合：每个端点坐标上的端点数为偶数（整圆的起点与终点相同，计 2），差 1 nm 即开口；
@@ -27,12 +34,61 @@ use copperlens_geom::spacing::{
     UnionFind, P,
 };
 use copperlens_model::board::{BoardLayer, LayerContent};
+use copperlens_model::diag::Diagnostic;
 use copperlens_model::graphics::{BBox, FilePolarity, ImagePolarity, Polarity, RegionValidity};
+use copperlens_model::layer::LayerRole;
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
+use copperlens_model::source::Source;
+use copperlens_naming::mechanical_layer;
 
+use crate::identify::infer_mechanical_outline;
 use crate::load::expand_one;
 use crate::measure::config::SPACING_PAIR_EVAL_MAX;
+
+/// 满足模块文档的全部条件时，把唯一的 GM<n> 层提升为推断的 Profile，返回对应的诊断。
+/// jobs_without_size：每个 gbrjob 都导入无诊断且没有声明 Size（没有 gbrjob 时为 true）。
+pub(crate) fn infer(layers: &mut [BoardLayer], jobs_without_size: bool) -> Option<Diagnostic> {
+    if !jobs_without_size || layers.len() < 2 || !layers.iter().all(role_is_settled) {
+        return None;
+    }
+    let mut candidates = layers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, layer)| Some((i, undeclared_mechanical(layer)?)));
+    let (Some((index, 2..)), None) = (candidates.next(), candidates.next()) else {
+        return None;
+    };
+    let copper: Vec<&BoardLayer> = layers
+        .iter()
+        .filter(|l| l.identity.role.known().is_some_and(|r| r.is_copper()))
+        .collect();
+    encloses_copper(&layers[index], &copper).ok()?;
+    let layer = &mut layers[index];
+    Some(infer_mechanical_outline(&layer.path, &mut layer.identity))
+}
+
+/// 角色已知，不是 Profile，也不会是没认出的铜层。
+fn role_is_settled(layer: &BoardLayer) -> bool {
+    match layer.identity.role.known() {
+        None | Some(LayerRole::Profile) => false,
+        Some(LayerRole::Unknown) => matches!(layer.content, LayerContent::Drill(_)),
+        Some(_) => true,
+    }
+}
+
+/// 只由文件名识别为 Other 的 GM<n> 层的编号 n。
+fn undeclared_mechanical(layer: &BoardLayer) -> Option<u32> {
+    let identity = &layer.identity;
+    let by_name_only = identity
+        .claims
+        .iter()
+        .all(|c| c.source == Source::NamingRule);
+    if identity.role != ResultValue::Known(LayerRole::Other) || !by_name_only {
+        return None;
+    }
+    mechanical_layer(&layer.path)
+}
 
 /// 不能证明候选层是板框的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

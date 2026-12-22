@@ -25,6 +25,10 @@
 //! Profile（weak，confidence low），并报 layer_role_conflict（chosen 为 null，resolve_with
 //! 另给拒绝推断的 Other）。此时 source / detail / confidence 取自追加在 claims 末尾的回退
 //! 声明，是“来自最高优先级来源”的例外；`LayerIdentity::inferred` 为 true，与声明的 Profile 区分。
+//!
+//! 唯一的 GM<n>（n ≥ 2）只有在几何上闭合并包住全部铜时才被推断为 Profile，由 `load_board` 在
+//! 各层解析之后调用（条件见 [`crate::outline_infer`]）；提升方式与 GM1 相同，追加的声明来源为
+//! geometry_evidence。
 
 use std::collections::BTreeMap;
 
@@ -503,33 +507,59 @@ fn promote_outline_fallback(
     {
         return;
     }
-    // 追加到末尾：tier 4 的回退声明排在 tier 3 的 altium:GM<n> 之后，claims 仍按优先级排列
     let claim = naming_claim(found);
-    let detail = claim.detail.clone();
-    identity.claims.push(claim);
-    identity.role = ResultValue::Known(LayerRole::Profile);
+    let message = format!(
+        "no layer is identified as Profile and no gbrjob declares the board size: adopted {} ({}) as an inferred board outline",
+        claim.role.as_str(),
+        claim.detail
+    );
+    diags.push(adopt_outline(&inputs[index].path, identity, claim, message));
+}
+
+/// 把已由几何证明闭合并包住全部铜的唯一 GM<n>（n ≥ 2）层提升为推断的 Profile，返回对应的诊断。
+/// 条件由 [`crate::outline_infer`] 判断。
+pub(crate) fn infer_mechanical_outline(path: &str, identity: &mut LayerIdentity) -> Diagnostic {
+    let claim = RoleClaim {
+        source: Source::GeometryEvidence,
+        role: LayerRole::Profile,
+        copper_index: None,
+        plating: None,
+        detail: "closed_outline_encloses_copper".to_owned(),
+        span: None,
+        weak: true,
+    };
+    adopt_outline(
+        path,
+        identity,
+        claim,
+        "no layer is identified as Profile and no gbrjob declares the board size: adopted the only Altium mechanical layer (GM<n>) as an inferred board outline because it is closed and encloses all copper".to_owned(),
+    )
+}
+
+/// 按推断声明 claim（weak，role 为 Profile）提升一层，返回以 message 说明的 layer_role_conflict。
+///
+/// claim 追加到末尾：它是 tier 4，排在 tier 3 的 altium:GM<n> 之后，claims 仍按优先级排列。诊断
+/// 采用该声明；它不是声明类来源，chosen 为 null。resolve_with 在确认推断（Profile:NP）之外另给一条
+/// 拒绝推断的 Other（只在此处追加，不改 synthesized_value，以免影响其他冲突诊断）。
+fn adopt_outline(
+    path: &str,
+    identity: &mut LayerIdentity,
+    claim: RoleClaim,
+    message: String,
+) -> Diagnostic {
+    let adopted = RoleValue::of(&claim);
+    identity.role = ResultValue::Known(claim.role);
     identity.copper_index = None;
     identity.plating = None;
-    identity.source = Some(Source::NamingRule);
-    identity.detail = Some(detail);
+    identity.source = Some(claim.source);
+    identity.detail = Some(claim.detail.clone());
     identity.confidence = Confidence::Low;
     identity.conflicted = true;
     identity.inferred = true;
-    diags.push(fallback_diag(&inputs[index].path, &identity.claims));
-}
-
-/// 板框回退的 layer_role_conflict：采用值为末尾的回退声明；它来自文件名规则，chosen 为 null。
-/// resolve_with 在确认推断（Profile:NP）之外另给一条拒绝推断的 Other（只在此处追加，不改
-/// synthesized_value，以免影响其他冲突诊断）。
-fn fallback_diag(path: &str, claims: &[RoleClaim]) -> Diagnostic {
-    let fallback = claims.last().expect("the fallback claim is pushed last");
-    let mut diag = conflict_diag(path, claims, RoleValue::of(fallback))
+    identity.claims.push(claim);
+    let mut diag = conflict_diag(path, &identity.claims, adopted)
         .with_resolve(ResolveArg::file_override(LAYER_ROLE, path, "Other"));
-    diag.message = format!(
-        "no layer is identified as Profile and no gbrjob declares the board size: adopted {} ({}) as an inferred board outline",
-        fallback.role.as_str(),
-        fallback.detail
-    );
+    diag.message = message;
     diag
 }
 

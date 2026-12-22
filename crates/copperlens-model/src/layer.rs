@@ -391,7 +391,9 @@ pub struct RoleClaim {
 /// 例外（板框回退，见 `copperlens_engine::identify::identify_layers_with_job`）：全板没有
 /// Profile 层且 gbrjob 未声明 Size 时，唯一的 Altium GM1 层可被推断为 Profile；此时
 /// source / detail / confidence 取自追加在 claims 末尾、优先级最低的回退声明（naming_rule、
-/// confidence low、conflicted 为 true），不是 claims[0]，且 inferred 为 true。
+/// confidence low、conflicted 为 true），不是 claims[0]，且 inferred 为 true。唯一的 GM<n>（n ≥ 2）层
+/// 闭合并包住全部铜时同样提升（见 `copperlens_engine::outline_infer`），追加的声明来源为
+/// geometry_evidence。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LayerIdentity {
     pub role: ResultValue<LayerRole>,
