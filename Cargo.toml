@@ -47,6 +47,7 @@ gerber-types = "0.7"
 rmcp = { version = "=3.15.0", default-features = false, features = ["client", "transport-child-process"] }
 tokio = { version = "1", features = ["rt", "macros", "process", "io-util"] }
 tempfile = "3"
+toml = { version = "1", default-features = false, features = ["serde", "parse"] }
 
 # 保持默认的 panic = unwind：MCP 服务与 i_overlay 布尔调用依赖 catch_unwind。
 # overflow-checks 只由 TASK-013 按 docs/spikes/S-C.md 的结论条件追加。
