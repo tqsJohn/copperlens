@@ -11,8 +11,9 @@
 //! 全程为精确整数，没有吸附容差：
 //!
 //! 1. 候选层为正片，展开后全部图元是 Dark 的直线或圆弧描边，且非空；
-//! 2. 闭合：每个端点坐标上的端点数为偶数（整圆的起点与终点相同，计 2），差 1 nm 即开口；
-//! 3. 按共享端点分连通分量，至少一个分量的中心线包围盒等于全层的，取其为主分量；
+//! 2. 闭合：每个端点坐标上的端点数恰为 2（整圆的起点与终点相同，计 2），差 1 nm 即开口；共用顶点的
+//!    两个环、往返重画的线都不满足，所以每个连通分量是一个环；
+//! 3. 按共享端点分连通分量，恰好一个分量的中心线包围盒等于全层的，取其为主分量；
 //! 4. 每个铜层为正片 Gerber、几何已知、region 全部有效，合计至少一个铜图元（Clear 图元忽略，只会
 //!    更保守）；
 //! 5. 每个铜图元都不可能接触任何分量的中心线（计入圆弧离散偏差与铜的线宽，不计板框线宽），且核心的
@@ -22,7 +23,8 @@
 //! 圆弧之差已计入接触判断，对真实圆弧同样成立。不用包围盒判断包含：圆板的角、L 形板的凹口与 cutout
 //! 都在包围盒内。不用全部线段的总奇偶：板框外再套两层图框时，铜外有三个环，总奇偶仍为奇数。
 //!
-//! 已知限制：层上只有一个包住全部铜的图框、拼板外框或布线边界时，几何上与板框无法区分，会被接受。
+//! 已知限制：层上只有一个包住全部铜的图框、拼板外框、布线边界，或小于板框的装配框、禁布框时，几何上
+//! 与板框无法区分，会被接受。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -95,9 +97,9 @@ fn undeclared_mechanical(layer: &BoardLayer) -> Option<u32> {
 pub enum Rejection {
     /// 候选层不是正片、几何未知、没有图元，或含 Dark 直线 / 圆弧描边以外的图元。
     NotDrawn,
-    /// 有端点数为奇数的坐标：没有闭合。
+    /// 有端点数不为 2 的坐标：没有闭合、有分叉或重复描边。
     Open,
-    /// 没有一个连通分量的包围盒等于全层的包围盒。
+    /// 包围盒等于全层包围盒的连通分量不是恰好一个。
     NoOuterLoop,
     /// 没有铜，或铜层不是正片、几何未知、含无效 region。
     CopperUnknown,
@@ -302,13 +304,13 @@ impl Outline {
     }
 }
 
-/// 每个坐标上的端点数都是偶数。
+/// 每个坐标上的端点数都是 2。
 fn is_closed(ends: &[[Point; 2]]) -> bool {
     let mut degree: BTreeMap<Point, u32> = BTreeMap::new();
     for p in ends.iter().flatten() {
         *degree.entry(*p).or_default() += 1;
     }
-    degree.values().all(|d| d % 2 == 0)
+    degree.values().all(|&d| d == 2)
 }
 
 /// 按共享端点合并，返回每个图元所属分量的编号。
@@ -323,7 +325,8 @@ fn components(ends: &[[Point; 2]]) -> Vec<usize> {
     (0..ends.len()).map(|i| union.find(i)).collect()
 }
 
-/// 中心线包围盒等于全层包围盒的分量；没有图元时为 NotDrawn，没有这样的分量时为 NoOuterLoop。
+/// 中心线包围盒等于全层包围盒的唯一分量；没有图元时为 NotDrawn，没有或不止一个这样的分量时为
+/// NoOuterLoop。
 fn outer_component(draws: &[Item], components: &[usize]) -> Result<usize, Rejection> {
     let mut boxes: BTreeMap<usize, BBox> = BTreeMap::new();
     for (item, &component) in draws.iter().zip(components) {
@@ -338,11 +341,11 @@ fn outer_component(draws: &[Item], components: &[usize]) -> Result<usize, Reject
         .copied()
         .reduce(BBox::union)
         .ok_or(Rejection::NotDrawn)?;
-    boxes
-        .iter()
-        .find(|(_, b)| **b == all)
-        .map(|(&component, _)| component)
-        .ok_or(Rejection::NoOuterLoop)
+    let mut outer = boxes.iter().filter(|(_, b)| **b == all);
+    match (outer.next(), outer.next()) {
+        (Some((&component, _)), None) => Ok(component),
+        _ => Err(Rejection::NoOuterLoop),
+    }
 }
 
 /// 线段是否在 v 右侧穿过过 v 的水平线（端点按“在线上或线下 / 线上方”半开划分）。
@@ -417,6 +420,11 @@ mod tests {
         format!("D11*\n{flashes}")
     }
 
+    /// 一个 1 mm 圆焊盘（圆心单位 nm）。
+    fn pad_nm(x: i64, y: i64) -> String {
+        format!("D11*\nX{x}Y{y}D03*\n")
+    }
+
     fn standard_pads() -> String {
         pads(&[(5, 5), (15, 5), (15, 15), (5, 15), (10, 10)])
     }
@@ -481,6 +489,12 @@ mod tests {
                 d10(&(board.clone() + &circ(10, 10, 2))),
             ),
             ("all_zero_width", standard_pads(), d13(&board)),
+            // 焊盘在 cutout 圆外，边缘离圆弧约 194 nm，超过离散偏差（约 47 nm）
+            (
+                "copper_clear_of_cutout_arc",
+                pad_nm(60_500_145, 50_032_214),
+                d10(&(rect(0, 0, 100, 100) + &circ(50, 50, 10))),
+            ),
         ];
         for (row, copper, outline) in rows {
             assert_eq!(run(&copper, &outline), Ok(()), "{row}");
@@ -566,12 +580,43 @@ mod tests {
                 with(&rect(30, 0, 40, 20)),
                 NoOuterLoop,
             ),
-            ("drawn_twice", std(), with(&board), CopperOutside),
+            ("drawn_twice", std(), with(&board), Open),
             (
                 "open_path_twice",
                 std(),
                 d10(&path(&[(0, 0), (20, 0), (20, 20)]).repeat(2)),
-                CopperOutside,
+                Open,
+            ),
+            (
+                "corner_sharing_rects",
+                std(),
+                with(&rect(20, 20, 60, 40)),
+                Open,
+            ),
+            ("panel_shared_edge", std(), with(&rect(20, 0, 40, 20)), Open),
+            (
+                "rails_shared_edge",
+                std(),
+                with(&(rect(0, 20, 20, 25) + &rect(0, -5, 20, 0))),
+                Open,
+            ),
+            (
+                "spur_drawn_twice",
+                std(),
+                with(&path(&[(20, 20), (80, 20), (20, 20)])),
+                Open,
+            ),
+            (
+                "two_same_bbox",
+                pads(&[(1, 1)]),
+                with(&circ(10, 10, 10)),
+                NoOuterLoop,
+            ),
+            (
+                "two_same_bbox_reversed",
+                pads(&[(1, 1)]),
+                d10(&(circ(10, 10, 10) + &board)),
+                NoOuterLoop,
             ),
             (
                 "open_by_1nm",
@@ -602,6 +647,13 @@ mod tests {
                 "copper_touches_edge",
                 "D11*\nX400000Y10000000D03*\nX10000000Y10000000D03*\n".to_owned(),
                 with(""),
+                CopperTouches,
+            ),
+            // 焊盘在 cutout 圆外，边缘落在圆弧与它的弦之间：离弦约 27 nm，但已越过圆弧
+            (
+                "copper_between_cutout_arc_and_chord",
+                pad_nm(60_499_931, 50_032_213),
+                d10(&(rect(0, 0, 100, 100) + &circ(50, 50, 10))),
                 CopperTouches,
             ),
             (
