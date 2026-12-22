@@ -2,8 +2,9 @@ name: ci
 
 on:
   push:
+    # 只对 main 触发：PR 分支由 pull_request 跑一遍，避免同一 commit 跑两遍（macOS runner 容量紧张）；
     # spike 分支只触发各自的 spike workflow
-    branches-ignore: ["spike/**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
