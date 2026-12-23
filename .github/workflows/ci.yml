@@ -46,15 +46,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
       - run: cargo test --workspace --locked
+      # macOS runner 容量紧张，render 用例不单设 macOS 作业：在此复用已编译的测试，断言与 golden-render 的 Windows 作业相同
+      - name: golden render cases (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        env:
+          COPPERLENS_GOLDEN_FILTER: 'render-'
+          COPPERLENS_GOLDEN_SELF_ONLY: 'render-'
+        run: cargo test -p copperlens --test golden --locked -- --nocapture
 
-  # AC2：三平台 measure / inspect golden，每例 3 次运行逐字节一致并与已提交的 expected 相同
+  # AC2：三平台 measure / inspect golden，每例 3 次运行逐字节一致并与已提交的 expected 相同；
+  # macOS 由 test (macos-latest) 以同一过滤条件运行，不重复设作业
   golden-core:
     name: golden-core
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       COPPERLENS_GOLDEN_FILTER: '!render-'
@@ -63,14 +71,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
       - run: cargo test -p copperlens --test golden --locked
 
-  # render：ubuntu-latest 严格比较 expected；macOS / Windows 只断言 3 次运行一致并输出 GOLDEN-XPLAT 行
+  # render：ubuntu-latest 严格比较 expected；macOS / Windows 只断言 3 次运行一致并输出 GOLDEN-XPLAT 行；
+  # macOS 在 test (macos-latest) 中运行
   golden-render:
     name: golden-render
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       COPPERLENS_GOLDEN_FILTER: 'render-'
