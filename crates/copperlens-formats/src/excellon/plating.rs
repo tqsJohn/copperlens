@@ -331,4 +331,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn override_message_keeps_declared_when_inferred_follows() {
+        // 声明线索在前、推断线索在后（跨 tool 与同一 tool）：后到的推断线索不能冲掉已记下的声明
+        let inferred = Source::GeometryEvidence;
+        for declared in [Source::GeneratorComment, Source::XncAttribute] {
+            for claims in [
+                [claim(1, declared, 2), claim(2, inferred, 3)],
+                [claim(1, declared, 2), claim(1, inferred, 3)],
+            ] {
+                assert_eq!(
+                    applied(&claims),
+                    (
+                        "drill_plating override non_plated replaces the plating declared in the file"
+                            .to_owned(),
+                        2
+                    )
+                );
+            }
+        }
+    }
 }
