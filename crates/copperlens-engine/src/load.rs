@@ -13,15 +13,16 @@
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
-//! 5. X2 / XNC 属性 + job 声明 + 文件名规则交给 `identify_layers_with_job`（附 gbrjob 是否声明了
-//!    Size，决定是否允许板框回退）；
+//! 5. X2 / XNC 属性 + job 声明 + 文件头声明（Allegro、PADS，见 `crate::header_claims`）+ 文件名规则
+//!    交给 `identify_layers_with_job`（附 gbrjob 是否声明了 Size，决定是否允许板框回退）；
 //! 6. 钻孔镀铜合并：仍为 Unknown 的 tool 采用层识别给出的 plating，此后仍为 Unknown 的 tool
 //!    每个文件出一条 excellon_plating_unknown；
 //! 7. 同目录 nc_param.txt 的提示与几何印证（唯一 Profile 层的中心线 bbox、铜层 flash 点）只给
 //!    格式候选追加证据、调整 confidence，chosen 与 Blocked 字段不变（D4 + C3）；
 //! 8. 仍没有 Profile 层时，唯一的 Altium GM<n>（n ≥ 2）经几何证明闭合并包住全部铜后推断为板框
 //!    （[`crate::outline_infer`]；晚于步骤 7，推断的板框不作钻孔格式的证据；没有成为层的文件与 job
-//!    的声明表明可能有没检查到的铜或板框时不推断），然后求叠层顺序；
+//!    的声明表明可能有没检查到的铜或板框时不推断），然后求叠层顺序；铜层取自文件头或弱文件名规则时，
+//!    还要求没有角色未知的 Gerber 层与没有成为层的 .art / .pho（`identify::open_stack_diag`）；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -50,16 +51,17 @@ use copperlens_model::diag::{
     assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, GerberCode, IngestCode, LayerCode,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
-use copperlens_model::graphics::{BBox, ObjectKind, Polarity, Segment, SrcPos};
+use copperlens_model::graphics::{BBox, GerberHeader, ObjectKind, Polarity, Segment, SrcPos};
 use copperlens_model::json::coord_in_json_range as json_coord_ok;
 use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, SourceFile, SourceFileId, Span};
-use copperlens_naming::mechanical_layer;
+use copperlens_naming::{classify_header, mechanical_layer, HeaderMatch, Vendor};
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
 
+use crate::header_claims;
 use crate::identify::{self, IdentifyInput};
 use crate::ingest::{ingest_paths, Duplicate, IngestError, DEFAULT_LIMITS};
 use crate::inspect::pii;
@@ -177,16 +179,29 @@ pub fn load_board(
     }
 
     // 层识别
+    let headers: Vec<(&str, Option<&GerberHeader>)> = parsed
+        .iter()
+        .map(|p| (p.file.path.as_str(), header(&p.content)))
+        .collect();
     let mut identify_inputs = Vec::with_capacity(parsed.len());
-    for p in &parsed {
+    for (p, found) in parsed.iter().zip(header_claims::from_headers(&headers)) {
         let (mut claims, diags) =
             identify::claims_from_file_attrs(&p.file.path, file_attrs(&p.content));
         diagnostics.extend(diags);
         claims.extend(job_claims.remove(&p.file.path).unwrap_or_default());
+        let header_issue = match found {
+            Some(Ok(claim)) => {
+                claims.push(claim);
+                None
+            }
+            Some(Err(issue)) => Some(issue),
+            None => None,
+        };
         identify_inputs.push(IdentifyInput {
             path: p.file.path.clone(),
             format: p.format,
             claims,
+            header_issue,
         });
     }
     let job_has_size = job
@@ -246,8 +261,14 @@ pub fn load_board(
     ));
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
-    let (stack_order, stack_diags) =
+    let (mut stack_order, mut stack_diags) =
         identify::stack_order(&identities, &layer_paths, job_layer_number);
+    if !stack_order.is_blocked() {
+        let unseen = unseen_copper_inputs(&files, &duplicates, &skipped_links, &layers);
+        if let Some(diag) = identify::open_stack_diag(&layers, &unseen) {
+            stack_order = ResultValue::Blocked(push_blocking(&mut stack_diags, diag));
+        }
+    }
     diagnostics.extend(stack_diags);
 
     diagnostics.extend(layer_diags.into_iter().flatten());
@@ -530,6 +551,13 @@ fn file_attrs(content: &LayerContent) -> &[FileAttribute] {
     }
 }
 
+fn header(content: &LayerContent) -> Option<&GerberHeader> {
+    match content {
+        LayerContent::Gerber(doc) => Some(&doc.header),
+        LayerContent::Drill(_) | LayerContent::Unparsed => None,
+    }
+}
+
 /// 文件开头（byte 0）的 span：包级诊断的位置。
 fn file_start(path: &str) -> Span {
     Span {
@@ -645,9 +673,52 @@ fn no_unseen_layer(
             })
 }
 
-fn names_job(path: &str) -> bool {
+/// 没有成为层、可能是 Allegro 或 PADS 铜层的输入：无法识别的 .art / .pho（含它们的重复拷贝），扩展名
+/// 相同的跳过的符号链接，以及因内容重复被丢弃的 .pho。
+///
+/// 丢弃的 .pho 是另一层的文件：PADS 的层只写在文件名里，空层的内容可以完全相同。文件名与保留的那份
+/// 相同（同一套文件放了两份），或按 PADS 规则不是铜层时不计。.art 的文件头含底片名，内容相同就是同一层。
+fn unseen_copper_inputs<'a>(
+    files: &'a [SourceFile],
+    duplicates: &'a [Duplicate],
+    skipped_links: &'a [String],
+    layers: &[BoardLayer],
+) -> Vec<&'a str> {
+    let unrecognized = files
+        .iter()
+        .filter(|f| f.format.is_none())
+        .flat_map(|f| all_paths(f, duplicates))
+        .chain(skipped_links.iter().map(String::as_str))
+        .filter(|path| has_extension(path, "art") || has_extension(path, "pho"));
+    let dropped = duplicates.iter().filter(|d| {
+        has_extension(&d.path, "pho")
+            && files
+                .iter()
+                .find(|f| f.id == d.kept)
+                .is_none_or(|kept| split_path(&kept.path).1 != split_path(&d.path).1)
+            && !is_non_copper_pads(&d.path, layers.iter().find(|l| l.file == d.kept))
+    });
+    unrecognized
+        .chain(dropped.map(|d| d.path.as_str()))
+        .collect()
+}
+
+/// 内容与 kept 相同的文件 path 按 PADS 规则是非铜层。
+fn is_non_copper_pads(path: &str, kept: Option<&BoardLayer>) -> bool {
+    let found = kept
+        .and_then(|layer| header(&layer.content))
+        .and_then(|header| classify_header(path, header));
+    matches!(found, Some(HeaderMatch::Found { found, .. })
+        if found.vendor == Vendor::Pads && !found.role.is_copper())
+}
+
+fn has_extension(path: &str, extension: &str) -> bool {
     path.rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gbrjob"))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension))
+}
+
+fn names_job(path: &str) -> bool {
+    has_extension(path, "gbrjob")
 }
 
 fn names_drill(path: &str) -> bool {

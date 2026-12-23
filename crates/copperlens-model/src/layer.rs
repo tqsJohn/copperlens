@@ -370,8 +370,9 @@ fn positive_int(text: &str) -> Option<u32> {
 /// 一个来源对层角色的声明。
 ///
 /// detail 约定：X2 / XNC / gbrjob 来源为 `.FileFunction` 原文（逗号分隔），user_override 为
-/// 覆盖值原文（冒号分隔），naming_rule 为 `"<vendor>:<rule>"`。weak 为 true 表示弱规则
-/// （例如含义因人而异的扩展名）。
+/// 覆盖值原文（冒号分隔），naming_rule 与 g04_metadata 为 `"<vendor>:<rule>"`（如 `kicad:F_Cu`、
+/// `allegro:ETCH/TOP`），规则名是固定文本，不含文件头原文。weak 为 true 表示弱规则（例如含义因人而异的
+/// 扩展名）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleClaim {
     pub source: Source,

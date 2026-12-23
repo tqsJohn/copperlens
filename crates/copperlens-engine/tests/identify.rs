@@ -3,7 +3,7 @@
 
 use copperlens_engine::identify::{
     claim_from_job, claims_from_file_attrs, identify_layers, identify_layers_with_job, stack_order,
-    IdentifyInput,
+    HeaderIssue, IdentifyInput,
 };
 use copperlens_model::attrs::FileAttribute;
 use copperlens_model::diag::{Candidate, Chosen, Confidence, DiagId, Diagnostic, Severity};
@@ -72,6 +72,7 @@ fn input(path: &str, format: FormatKind, claims: Vec<RoleClaim>) -> IdentifyInpu
         path: path.to_owned(),
         format,
         claims,
+        header_issue: None,
     }
 }
 
@@ -1119,6 +1120,86 @@ fn naming_decided_conflict_has_no_chosen() {
         [("layer_role", "Profile:NP"), ("role", "profile")]
     );
     assert_eq!(diag.candidates[1].confidence, Confidence::Low);
+}
+
+/// 文件头声明与 Exact 文件名规则同级，低于 X2 与 gbrjob；chosen 不来自文件头。
+#[test]
+fn header_claims_rank_with_exact_names() {
+    let path = "a.art";
+    let etch = |path: &str| {
+        claim(
+            Source::G04Metadata,
+            LayerRole::CopperTop,
+            Some(1),
+            None,
+            "allegro:ETCH/TOP",
+            Some(span(path, 64)),
+        )
+    };
+    let bottom = |source| {
+        claim(
+            source,
+            LayerRole::CopperBottom,
+            Some(2),
+            None,
+            "Copper,L2,Bot",
+            None,
+        )
+    };
+
+    let (layers, diags) = identify_layers(&[gerber(path, vec![etch(path)])], &[]);
+    assert_eq!(codes(&diags), [""; 0]);
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::CopperTop));
+    assert_eq!(layers[0].source, Some(Source::G04Metadata));
+    assert_eq!(layers[0].confidence, Confidence::Medium);
+
+    for source in [Source::X2Attribute, Source::Gbrjob] {
+        let input = gerber(path, vec![etch(path), bottom(source)]);
+        let (layers, diags) = identify_layers(&[input], &[]);
+        assert_eq!(layers[0].source, Some(source));
+        assert_eq!(codes(&diags), ["layer_role_conflict"]);
+        assert_eq!(diags[0].chosen.is_some(), source == Source::X2Attribute);
+        assert_eq!(
+            evidence_sources(&diags[0].candidates[1]),
+            [Source::G04Metadata]
+        );
+        assert_eq!(resolve_values(&diags[0])[1], "a.art=Copper:L1:Top");
+    }
+
+    // 同级矛盾阻断；弱规则让位
+    let (layers, diags) = identify_layers(&[gerber("a.GBL", vec![etch("a.GBL")])], &[]);
+    assert!(layers[0].role.is_blocked());
+    assert_eq!(codes(&diags), ["layer_role_ambiguous"]);
+    let (layers, diags) = identify_layers(&[gerber("a.GKO", vec![etch("a.GKO")])], &[]);
+    assert_eq!(layers[0].source, Some(Source::G04Metadata));
+    assert_eq!(codes(&diags), ["layer_role_conflict"]);
+    assert_eq!(diags[0].chosen, None);
+}
+
+#[test]
+fn header_issue_explains_unknown_role() {
+    let at = span("a.art", 64);
+    let input = |path: &str| IdentifyInput {
+        header_issue: Some(HeaderIssue {
+            reason: "some reason",
+            span: at.clone(),
+        }),
+        ..gerber(path, vec![])
+    };
+    let (_, plain) = identify_layers(&[gerber("a.art", vec![])], &[]);
+    let (layers, diags) = identify_layers(&[input("a.art")], &[]);
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::Unknown));
+    assert_eq!(codes(&diags), ["layer_role_unknown"]);
+    assert_eq!(
+        diags[0].message,
+        "some reason; declare the layer with layer_role"
+    );
+    assert_eq!(diags[0].spans, std::slice::from_ref(&at));
+    assert_eq!(diags[0].resolve_with, plain[0].resolve_with);
+
+    // 有其他来源时不出诊断
+    let (_, diags) = identify_layers(&[input("board-F_Cu.gbr")], &[]);
+    assert_eq!(codes(&diags), [""; 0]);
 }
 
 #[test]

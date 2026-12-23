@@ -5,13 +5,19 @@
 //! ASCII 大小写不敏感比较。文件名只是线索，层识别把结果当作最低优先级的来源，并标注
 //! `"<vendor>:<rule>"`。另提供 [`outline_fallback`] 与 [`mechanical_layer`]，给出仅在全板缺少
 //! 板框时才采用的线索。
+//!
+//! Allegro 与 PADS 的文件名没有约定，由 [`classify_header`] 先凭文件头注释确认生成器，再按各自的规则
+//! 判断。每条规则只看一个文件，需要整包才能下的结论（内层序号、同侧唯一）由层识别给出。
 
 use copperlens_model::drill::Plating;
+use copperlens_model::graphics::{GerberHeader, SrcPos};
 use copperlens_model::layer::LayerRole;
 
+pub mod allegro;
 mod altium;
 mod eagle;
 mod kicad;
+mod pads;
 
 /// 规则所属的 EDA 厂商。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -19,6 +25,8 @@ pub enum Vendor {
     Kicad,
     Altium,
     Eagle,
+    Allegro,
+    Pads,
 }
 
 impl Vendor {
@@ -28,6 +36,8 @@ impl Vendor {
             Vendor::Kicad => "kicad",
             Vendor::Altium => "altium",
             Vendor::Eagle => "eagle",
+            Vendor::Allegro => "allegro",
+            Vendor::Pads => "pads",
         }
     }
 }
@@ -41,17 +51,33 @@ pub enum Strength {
     Weak,
 }
 
-/// 一条命中的文件名规则。
+/// 一条命中的规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NamingMatch {
     pub vendor: Vendor,
     /// 规则名：固定名称为其规范写法（如 "F_Cu"、"GTL"、"cmp"），带编号的规则为模板
-    /// （如 "In<n>_Cu"、"G<n>"、"ly<n>"）。
+    /// （如 "In<n>_Cu"、"G<n>"、"ly<n>"）。始终是固定文本，不含文件中的内容。
     pub rule: &'static str,
     pub role: LayerRole,
     pub copper_index: Option<u32>,
     pub plating: Option<Plating>,
     pub strength: Strength,
+}
+
+/// 文件头规则对一个文件的结论。
+///
+/// 只带固定文本与注释的位置：文件头可能含本机路径与自定的层名，原文不得进入输出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderMatch {
+    /// 命中一条规则，pos 为决定它的注释。
+    Found { found: NamingMatch, pos: SrcPos },
+    /// 生成器已确认，但不能确定角色：reason 为英文的原因，pos 为相关的注释。
+    Undecided { reason: &'static str, pos: SrcPos },
+}
+
+/// 按文件头注释（PADS 另看文件名）推断层角色；没有命中任何生成器时为 None。
+pub fn classify_header(path: &str, header: &GerberHeader) -> Option<HeaderMatch> {
+    allegro::classify(header).or_else(|| pads::classify(basename(path), header))
 }
 
 /// 按文件名推断层角色，结果按 KiCad、Altium、Eagle 的顺序排列（每个厂商至多一条）。

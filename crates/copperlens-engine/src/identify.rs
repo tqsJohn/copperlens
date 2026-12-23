@@ -11,8 +11,12 @@
 //! | 0 | user_override（layer_role 覆盖） | high |
 //! | 1 | x2_attribute / x2_comment / xnc_attribute | high |
 //! | 2 | gbrjob | high |
-//! | 3 | naming_rule（Exact） | medium |
-//! | 4 | naming_rule（Weak） | low |
+//! | 3 | g04_metadata（Allegro 文件头）、naming_rule（Exact） | medium |
+//! | 4 | naming_rule（Weak，含 PADS 文件名） | low |
+//!
+//! Allegro 与 PADS 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明一起
+//! 传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。这类
+//! 来源的铜层没有工具声明的总数可核对，另由 [`open_stack_diag`] 检查全部输入是否都已识别。
 //!
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
@@ -30,12 +34,13 @@
 //! 各层解析之后调用（条件见 [`crate::outline_infer`]）；提升方式与 GM1 相同，追加的声明来源为
 //! geometry_evidence。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_model::attrs::FileAttribute;
+use copperlens_model::board::{BoardLayer, LayerContent};
 use copperlens_model::diag::{
     assign_ids, sort_diagnostics, Candidate, Confidence, DiagId, Diagnostic, Evidence, LayerCode,
-    ResolveArg, Stance,
+    ResolveArg, Stance, DIAG_OUTPUTS_LISTED_MAX,
 };
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::{
@@ -67,12 +72,23 @@ const GERBER_EXAMPLES: [&str; 9] = [
 ];
 const EXCELLON_EXAMPLES: [&str; 2] = ["Plated:1:2:PTH", "NonPlated:1:2:NPTH"];
 
-/// 一个待识别的层：文件 path、嗅探格式与调用方收集的声明（X2 / XNC 属性与 gbrjob）。
+/// 文件头表明了生成器，但不能确定层角色。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderIssue {
+    /// 英文的原因，不含文件头原文。
+    pub reason: &'static str,
+    /// 相关的文件头注释。
+    pub span: Span,
+}
+
+/// 一个待识别的层：文件 path、嗅探格式与调用方收集的声明（X2 / XNC 属性、gbrjob 与文件头）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentifyInput {
     pub path: String,
     pub format: FormatKind,
     pub claims: Vec<RoleClaim>,
+    /// 没有任何声明时，用它说明角色未知的原因。
+    pub header_issue: Option<HeaderIssue>,
 }
 
 /// 取文件属性中的 `.FileFunction`，每条转为一个 RoleClaim；来源沿用属性的 source
@@ -282,7 +298,11 @@ fn identify_one(
     claims.sort_by_key(tier);
 
     let Some(first) = claims.first() else {
-        diags.push(unknown_diag(path, input.format));
+        diags.push(unknown_diag(
+            path,
+            input.format,
+            input.header_issue.as_ref(),
+        ));
         return LayerIdentity {
             role: ResultValue::Known(LayerRole::Unknown),
             copper_index: None,
@@ -393,7 +413,7 @@ fn tier(claim: &RoleClaim) -> u8 {
         Source::UserOverride => 0,
         Source::X2Attribute | Source::X2Comment | Source::XncAttribute => 1,
         Source::Gbrjob => 2,
-        // 文件名规则；其他来源在层识别中只是启发式线索（S1 不产生），与之同级
+        // 文件名规则与 Allegro 文件头；其他来源在层识别中只是启发式线索，与之同级
         Source::NamingRule
         | Source::StandardHeader
         | Source::GeneratorComment
@@ -476,7 +496,7 @@ fn naming_claims(path: &str, format: FormatKind) -> Vec<RoleClaim> {
         .collect()
 }
 
-fn naming_claim(found: NamingMatch) -> RoleClaim {
+pub(crate) fn naming_claim(found: NamingMatch) -> RoleClaim {
     RoleClaim {
         source: Source::NamingRule,
         role: found.role,
@@ -605,18 +625,24 @@ fn blocking_ids(diags: &[Diagnostic], output: &str) -> Vec<DiagId> {
         .collect()
 }
 
-fn unknown_diag(path: &str, format: FormatKind) -> Diagnostic {
+fn unknown_diag(path: &str, format: FormatKind, issue: Option<&HeaderIssue>) -> Diagnostic {
     let examples: &[&str] = match format {
         FormatKind::Gerber => &GERBER_EXAMPLES,
         FormatKind::Excellon => &EXCELLON_EXAMPLES,
         FormatKind::GbrJob => &[],
     };
+    let (message, span) = match issue {
+        Some(issue) => (
+            format!("{}; declare the layer with layer_role", issue.reason),
+            issue.span.clone(),
+        ),
+        None => (
+            "no X2 attribute, gbrjob entry or file name rule identifies the layer role".to_owned(),
+            file_span(path),
+        ),
+    };
     examples.iter().fold(
-        Diagnostic::new(
-            LayerCode::RoleUnknown,
-            "no X2 attribute, gbrjob entry or file name rule identifies the layer role",
-        )
-        .with_span(file_span(path)),
+        Diagnostic::new(LayerCode::RoleUnknown, message).with_span(span),
         |diag, value| diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, value)),
     )
 }
@@ -879,6 +905,63 @@ fn stackup_diag(missing_index: &[&str], duplicated: &[&str]) -> Diagnostic {
             |diag, path| diag.with_span(file_span(path)),
         )
         .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT])
+}
+
+/// 叠层闭合检查：有铜层的角色取自 Allegro 文件头或弱文件名规则，而输入中还有角色未知的 Gerber 层，或
+/// 没有成为层、可能是铜的文件 unseen 时，识别出的铜层可能不全：返回阻断叠层与铜层数的
+/// layer_stackup_order_unknown。铜层都由 X2、gbrjob 等声明时不检查。
+///
+/// 弱规则中只有 PADS 会走到这里：GP<n> 没有序号，叠层已由 [`stack_order`] 阻断。
+pub(crate) fn open_stack_diag(layers: &[BoardLayer], unseen: &[&str]) -> Option<Diagnostic> {
+    let mut copper = layers
+        .iter()
+        .map(|l| &l.identity)
+        .filter(|i| i.role.known().is_some_and(|r| r.is_copper()));
+    let unconfirmed = copper.any(|i| match i.source {
+        Some(Source::G04Metadata) => true,
+        Some(Source::NamingRule) => i.confidence == Confidence::Low,
+        _ => false,
+    });
+    if !unconfirmed {
+        return None;
+    }
+    let unknown = layers.iter().filter(|l| {
+        matches!(l.content, LayerContent::Gerber(_))
+            && l.identity.role == ResultValue::Known(LayerRole::Unknown)
+    });
+    let paths: BTreeSet<&str> = unknown
+        .map(|l| l.path.as_str())
+        .chain(unseen.iter().copied())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let message = format!(
+        "copper stack order is unknown: the copper layers are identified only by Allegro file \
+         headers or PADS file names, and these files may be further copper layers: {}; declare \
+         each layer with layer_role, and export again or remove every file that is not recognized",
+        listed(&paths)
+    );
+    Some(
+        paths
+            .iter()
+            .fold(
+                Diagnostic::new(LayerCode::StackupOrderUnknown, message),
+                |diag, path| diag.with_span(file_span(path)),
+            )
+            .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT]),
+    )
+}
+
+/// 前 [`DIAG_OUTPUTS_LISTED_MAX`] 个 path 以 ", " 连接，超出时追加 " and N more"。
+fn listed(paths: &[&str]) -> String {
+    let shown = &paths[..paths.len().min(DIAG_OUTPUTS_LISTED_MAX)];
+    let mut text = shown.join(", ");
+    if paths.len() > shown.len() {
+        text.push_str(&format!(" and {} more", paths.len() - shown.len()));
+    }
+    text
 }
 
 /// 叠层位置排名；role 被阻断的层与 unknown 同列最后。

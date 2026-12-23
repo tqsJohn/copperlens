@@ -1,10 +1,13 @@
 //! 厂商文件名规则：TASK-007 三个样例包的文件名（直接写在测试里，不读 fixtures）、ASCII 大小写、
-//! 内层序号与无关名称。
+//! 内层序号与无关名称；Allegro 与 PADS 的文件头规则（文件头为合成的注释）。
 
 use copperlens_model::drill::Plating;
+use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
+use copperlens_naming::allegro::{inner_indices, inner_layer_name};
 use copperlens_naming::{
-    classify, mechanical_layer, outline_fallback, NamingMatch, Strength, Vendor,
+    classify, classify_header, mechanical_layer, outline_fallback, HeaderMatch, NamingMatch,
+    Strength, Vendor,
 };
 
 fn found(
@@ -552,5 +555,382 @@ fn altium_mechanical_layer_number() {
         ("GM2", None),
     ] {
         assert_eq!(mechanical_layer(name), number, "{name}");
+    }
+}
+
+/// 文件头：第 i 条注释（从 0 起）在第 i + 1 行。
+fn header(comments: &[&str]) -> GerberHeader {
+    let comments = (1..)
+        .zip(comments)
+        .map(|(line, text)| HeaderComment {
+            text: (*text).to_owned(),
+            pos: SrcPos {
+                byte_start: 0,
+                byte_end: 0,
+                line,
+                col: 1,
+            },
+        })
+        .collect();
+    GerberHeader {
+        comments,
+        truncated: false,
+    }
+}
+
+/// Allegro 识别记录；layers 的第 i 条（从 0 起）在第 i + 3 行。
+fn allegro_record(layers: &[&str]) -> GerberHeader {
+    let layers: Vec<String> = layers.iter().map(|l| format!("Layer:  {l}")).collect();
+    let mut comments = vec![
+        "=== begin FILE IDENTIFICATION RECORD ===",
+        "File Origin:  Cadence Allegro 17.4-S000",
+    ];
+    comments.extend(layers.iter().map(String::as_str));
+    comments.extend([
+        "Mode:             Positive",
+        "=== end FILE IDENTIFICATION RECORD ===",
+    ]);
+    header(&comments)
+}
+
+/// 命中的 (规则, 角色, 序号, 注释所在行)；不能确定时为 (原因, 行)。
+type Conclusion = Result<(&'static str, LayerRole, Option<u32>, u32), (&'static str, u32)>;
+
+fn conclude(
+    path: &str,
+    header: &GerberHeader,
+    vendor: Vendor,
+    strength: Strength,
+) -> Option<Conclusion> {
+    Some(match classify_header(path, header)? {
+        HeaderMatch::Found { found, pos } => {
+            assert_eq!((found.vendor, found.strength), (vendor, strength));
+            assert_eq!(found.plating, None);
+            Ok((found.rule, found.role, found.copper_index, pos.line))
+        }
+        HeaderMatch::Undecided { reason, pos } => Err((reason, pos.line)),
+    })
+}
+
+fn allegro(header: &GerberHeader) -> Option<Conclusion> {
+    conclude("dir/any.art", header, Vendor::Allegro, Strength::Exact)
+}
+
+#[test]
+fn allegro_header_rules() {
+    let top = Ok(("ETCH/TOP", LayerRole::CopperTop, Some(1), 3));
+    let cases: [(&[&str], Conclusion); 25] = [
+        // A1–A3
+        (&["ETCH/TOP", "PIN/TOP", "VIA CLASS/TOP"], top),
+        (&["Etch/Top", "pin/TOP", "ETCH/TOP"], top),
+        (&["ETCH / TOP"], top),
+        (
+            &[
+                "ETCH/TOP",
+                "BOARD GEOMETRY/OUTLINE",
+                "BOARD GEOMETRY/PLATING_BAR",
+                "DRAWING FORMAT/TITLE_BLOCK",
+            ],
+            top,
+        ),
+        (
+            &["PIN/BOTTOM", "ETCH/BOTTOM"],
+            Ok(("ETCH/BOTTOM", LayerRole::CopperBottom, None, 4)),
+        ),
+        (
+            &["ETCH/L2_GND", "PIN/l2_gnd", "ANTI ETCH/L2_GND"],
+            Ok(("ETCH/<name>", LayerRole::CopperInner, None, 3)),
+        ),
+        // A5：焊盘、板框、图框与制造说明都不影响
+        (
+            &["PIN/SOLDERMASK_TOP", "VIA CLASS/SOLDERMASK_TOP"],
+            Ok(("SOLDERMASK_TOP", LayerRole::SoldermaskTop, None, 3)),
+        ),
+        (
+            &["BOARD GEOMETRY/soldermask_bottom"],
+            Ok(("SOLDERMASK_BOTTOM", LayerRole::SoldermaskBottom, None, 3)),
+        ),
+        (
+            &["PIN/PASTEMASK_TOP"],
+            Ok(("PASTEMASK_TOP", LayerRole::PasteTop, None, 3)),
+        ),
+        (
+            &["BOARD GEOMETRY/OUTLINE", "PIN/PASTEMASK_BOTTOM"],
+            Ok(("PASTEMASK_BOTTOM", LayerRole::PasteBottom, None, 4)),
+        ),
+        (
+            &["PIN/TOP", "REF DES/SILKSCREEN_TOP", "MANUFACTURING/PEN3"],
+            Ok(("SILKSCREEN_TOP", LayerRole::LegendTop, None, 4)),
+        ),
+        (
+            &["PIN/BOTTOM", "REF DES/SILKSCREEN_BOTTOM"],
+            Ok(("SILKSCREEN_BOTTOM", LayerRole::LegendBottom, None, 4)),
+        ),
+        (
+            &["MANUFACTURING/AUTOSILK_TOP"],
+            Ok(("AUTOSILK_TOP", LayerRole::LegendTop, None, 3)),
+        ),
+        (
+            &["MANUFACTURING/AUTOSILK_BOTTOM", "REF DES/SILKSCREEN_BOTTOM"],
+            Ok(("AUTOSILK_BOTTOM", LayerRole::LegendBottom, None, 3)),
+        ),
+        // A8
+        (
+            &["BOARD GEOMETRY/OUTLINE"],
+            Ok(("OUTLINE", LayerRole::Profile, None, 3)),
+        ),
+        (
+            &[
+                "BOARD GEOMETRY/CUTOUT",
+                "BOARD GEOMETRY/DESIGN_OUTLINE",
+                "BOARD GEOMETRY/OUTLINE",
+            ],
+            Ok(("OUTLINE", LayerRole::Profile, None, 4)),
+        ),
+        // A9
+        (
+            &[
+                "BOARD GEOMETRY/OUTLINE",
+                "BOARD GEOMETRY/DIMENSION",
+                "PACKAGE GEOMETRY/DIMENSION",
+            ],
+            Ok(("OUTLINE+other", LayerRole::Other, None, 4)),
+        ),
+        (
+            &["DRAWING FORMAT/OUTLINE", "BOARD GEOMETRY/DESIGN_OUTLINE"],
+            Ok(("OUTLINE+other", LayerRole::Other, None, 3)),
+        ),
+        // A10
+        (
+            &["PACKAGE GEOMETRY/ASSEMBLY_TOP", "REF DES/ASSEMBLY_TOP"],
+            Ok(("no_fabrication_layer", LayerRole::Other, None, 3)),
+        ),
+        (
+            &["BOARD GEOMETRY/CUTOUT"],
+            Ok(("no_fabrication_layer", LayerRole::Other, None, 3)),
+        ),
+        // A4、A6、A7、A11：位置为第一条矛盾的内容
+        (
+            &["ETCH/TOP", "PIN/TOP", "VIA CLASS/BOTTOM"],
+            Err((
+                "the Allegro film combines a copper layer with another copper, mask, paste, \
+                 legend or assembly layer",
+                5,
+            )),
+        ),
+        (
+            &["PIN/SOLDERMASK_TOP", "PIN/SOLDERMASK_BOTTOM"],
+            Err((
+                "the Allegro film combines several mask, paste, legend or assembly layers",
+                4,
+            )),
+        ),
+        (
+            &["REF DES/SILKSCREEN_TOP", "PACKAGE GEOMETRY/ASSEMBLY_TOP"],
+            Err((
+                "the Allegro film combines several mask, paste, legend or assembly layers",
+                4,
+            )),
+        ),
+        (
+            &["BOARD GEOMETRY/OUTLINE", "CONDUCTOR/TOP"],
+            Err((
+                "the Allegro film contains pads or vias but no ETCH content",
+                4,
+            )),
+        ),
+        (
+            &["BOARD GEOMETRY/OUTLINE", "ROUTE KEEPOUT/ALL"],
+            Err((
+                "the content of the Allegro film does not determine a fabrication layer",
+                4,
+            )),
+        ),
+    ];
+    for (layers, expected) in cases {
+        assert_eq!(
+            allegro(&allegro_record(layers)),
+            Some(expected),
+            "{layers:?}"
+        );
+    }
+}
+
+#[test]
+fn allegro_unusable_records() {
+    let good = allegro_record(&["ETCH/L2"]);
+    let edited = |edit: &dyn Fn(&mut Vec<HeaderComment>)| {
+        let mut header = good.clone();
+        edit(&mut header.comments);
+        allegro(&header)
+    };
+    let reason = |conclusion: Option<Conclusion>| match conclusion {
+        Some(Err((reason, _))) => reason,
+        other => panic!("{other:?}"),
+    };
+    let record = "the Allegro file header does not contain exactly one complete FILE \
+                  IDENTIFICATION RECORD";
+    assert_eq!(reason(edited(&|c| drop(c.remove(0)))), record);
+    assert_eq!(reason(edited(&|c| drop(c.pop()))), record);
+    assert_eq!(reason(edited(&|c| c.rotate_left(1))), record);
+    assert_eq!(reason(edited(&|c| c.extend_from_within(..))), record);
+
+    let mode = "the Allegro file header does not contain exactly one Mode line with the value \
+                Positive";
+    assert_eq!(reason(edited(&|c| drop(c.remove(3)))), mode);
+    assert_eq!(reason(edited(&|c| c.insert(3, c[3].clone()))), mode);
+    assert_eq!(
+        reason(edited(&|c| c[3].text = "Mode: Negative".to_owned())),
+        mode
+    );
+
+    // 有损解码后不可区分的名字不能比较
+    let content = "the Allegro file header has no Layer line, or one that cannot be read as \
+                   CLASS/SUBCLASS";
+    assert_eq!(reason(allegro(&allegro_record(&[]))), content);
+    for bad in ["TOP", "/TOP", "ETCH/", "/", "", "ETCH/\u{FFFD}1"] {
+        let record = allegro_record(&["ETCH/L2", bad]);
+        assert_eq!(allegro(&record), Some(Err((content, 4))), "{bad:?}");
+        assert_eq!(inner_layer_name(&record), None);
+    }
+
+    let truncated = GerberHeader {
+        truncated: true,
+        ..good.clone()
+    };
+    assert_eq!(
+        reason(allegro(&truncated)),
+        "the Allegro file header is longer than the limit for reading it"
+    );
+
+    // 不是 Allegro 的文件头：规则不适用
+    assert_eq!(edited(&|c| drop(c.remove(1))), None);
+    assert_eq!(
+        edited(&|c| c[1].text = "File Origin: Other".to_owned()),
+        None
+    );
+    assert_eq!(allegro(&GerberHeader::default()), None);
+}
+
+#[test]
+fn allegro_inner_layer_names() {
+    assert_eq!(
+        inner_layer_name(&allegro_record(&["PIN/L2_GND", "ETCH/L2_GND"])),
+        Some("L2_GND")
+    );
+    for layers in [["ETCH/TOP"], ["ETCH/BOTTOM"], ["PIN/L2"]] {
+        assert_eq!(inner_layer_name(&allegro_record(&layers)), None);
+    }
+
+    let cases: [(&[&str], Option<&[u32]>); 13] = [
+        (&["L2_GND1", "L3_SIG1"], Some(&[2, 3])),
+        (&["GND02", "ART03", "GND04", "POWER05"], Some(&[2, 3, 4, 5])),
+        (&["GND", "PWR"], None),
+        (&["GND1", "PWR2"], None),
+        (&["L2", "L4"], None),
+        (&["GND2", "GND2"], None),
+        (&["GND3_L2", "SIG2_L3"], None),
+        (&["L4", "L2", "L3"], Some(&[4, 2, 3])),
+        // 两列给出相同的顺序；序号在第二列
+        (&["L2_P2", "L3_P3"], Some(&[2, 3])),
+        (&["1V8_L3", "1V8_L2"], Some(&[3, 2])),
+        // 一个名字没有数字；数值溢出的列不计
+        (&["L2", "GND"], None),
+        (&["L2_99999999999", "L3_1"], Some(&[2, 3])),
+        (&["99999999999"], None),
+    ];
+    for (names, expected) in cases {
+        assert_eq!(inner_indices(names).as_deref(), expected, "{names:?}");
+    }
+}
+
+#[test]
+fn pads_names() {
+    let generator = header(&[
+        "other",
+        "PADS 9.5 Build Number: 000000 generated Gerber (RS-274-X) file",
+    ]);
+    let pads = |name: &str| {
+        let path = format!("TOP/{name}");
+        conclude(&path, &generator, Vendor::Pads, Strength::Weak).expect("a PADS header")
+    };
+    for (name, rule, role, index) in [
+        ("01_top.pho", "top", LayerRole::CopperTop, Some(1)),
+        ("TOP", "top", LayerRole::CopperTop, Some(1)),
+        ("bottom.pho", "bottom", LayerRole::CopperBottom, None),
+        (
+            "Top_soldermask.pho",
+            "top_soldermask",
+            LayerRole::SoldermaskTop,
+            None,
+        ),
+        (
+            "soldermask_bottom.pho",
+            "bottom_soldermask",
+            LayerRole::SoldermaskBottom,
+            None,
+        ),
+        (
+            "top_solder_mask.pho",
+            "top_soldermask",
+            LayerRole::SoldermaskTop,
+            None,
+        ),
+        (
+            "07 Bottom pastemask.pho",
+            "bottom_pastemask",
+            LayerRole::PasteBottom,
+            None,
+        ),
+        (
+            "Paste-mask.top.pho",
+            "top_pastemask",
+            LayerRole::PasteTop,
+            None,
+        ),
+        (
+            "TOP-SILKSCREEN.pho",
+            "top_silkscreen",
+            LayerRole::LegendTop,
+            None,
+        ),
+        (
+            "bottom__silkscreen_.pho",
+            "bottom_silkscreen",
+            LayerRole::LegendBottom,
+            None,
+        ),
+    ] {
+        assert_eq!(pads(name), Ok((rule, role, index, 2)), "{name}");
+    }
+    for name in [
+        "bot.pho",
+        "top_copper.pho",
+        "inner1.pho",
+        "02_gnd.pho",
+        "01_02_top.pho",
+        "top2.pho",
+        "top_bottom.pho",
+        "top_top.pho",
+        "top_drill.pho",
+        "01.pho",
+        ".pho",
+        "",
+        // 非 ASCII 的文字属于分段，不是分隔符
+        "top\u{5C42}.pho",
+        "\u{9876}_top.pho",
+    ] {
+        assert!(pads(name).is_err(), "{name}");
+    }
+
+    // 生成器必须是 PADS
+    for comments in [
+        &["top layer"][..],
+        &["PADS 9.5"],
+        &["made by PADS 9.5, generated Gerber"],
+        &["PADSX generated Gerber"],
+        &[],
+    ] {
+        assert_eq!(classify_header("top.pho", &header(comments)), None);
     }
 }

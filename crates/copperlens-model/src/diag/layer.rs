@@ -13,11 +13,13 @@ crate::diag_codes! {
         RoleConflict => ("layer_role_conflict", Warning, ["layer_role"]),
         /// 同一优先级的来源不一致：层角色被阻断。
         RoleAmbiguous => ("layer_role_ambiguous", Ambiguous, ["layer_role"]),
-        /// 没有任何来源能识别层角色。
+        /// 没有任何来源能识别层角色。文件头表明是 Allegro 或 PADS 而不能确定角色时，message 说明原因，
+        /// span 指向相关注释。
         RoleUnknown => ("layer_role_unknown", Warning, ["layer_role"]),
         /// `.FileFunction`、gbrjob FileFunction 或 layer_role 覆盖值不合法。
         FileFunctionInvalid => ("layer_file_function_invalid", Warning, ["layer_role"]),
-        /// 铜层叠层顺序无法确定（内层缺序号或铜层位置重复）。
+        /// 铜层叠层顺序无法确定：内层缺序号、铜层位置重复，或铜层只由 Allegro 文件头 / PADS 文件名识别，
+        /// 而输入中还有可能是铜层的未识别文件。
         StackupOrderUnknown => ("layer_stackup_order_unknown", Warning, ["layer_role"]),
         /// gbrjob 声明的铜层数与识别出的铜层数不一致。
         JobLayerCountMismatch => ("layer_job_layer_count_mismatch", Warning, []),
