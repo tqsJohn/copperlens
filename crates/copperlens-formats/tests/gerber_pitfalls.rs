@@ -12,8 +12,8 @@ use copperlens_model::attrs::{AttrSetId, Attribute};
 use copperlens_model::decimal::{Decimal, LengthUnit};
 use copperlens_model::diag::{DiagId, Diagnostic, Severity};
 use copperlens_model::graphics::{
-    ArcDir, CoordFormat, DCode, GerberDoc, GraphicsObject, GraphicsStream, ImagePolarity, Notation,
-    ObjectKind, RegionValidity, SrcPos, ZeroOmission,
+    ArcDir, CoordFormat, DCode, FilePolarity, GerberDoc, GerberHeader, GraphicsObject,
+    GraphicsStream, ImagePolarity, Notation, ObjectKind, RegionValidity, SrcPos, ZeroOmission,
 };
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
@@ -910,4 +910,83 @@ fn coordinates_and_spans_exact() {
         flash_at(&geometry(&doc).objects[0]),
         p(15_000_000, 25_000_000)
     );
+}
+
+#[test]
+fn file_polarity_tolerates_trailing_spaces() {
+    let polarity = |fields: &str| {
+        let (doc, _) = mem(&format!("G04 #@! TF.FilePolarity,{fields}*\n{HEAD}M02*\n"));
+        let raw = doc.file_attrs[0].fields.join(",");
+        assert_eq!(raw, fields, "the attribute keeps its text");
+        doc.file_polarity
+    };
+    assert_eq!(polarity("Negative"), Some(FilePolarity::Negative));
+    assert_eq!(polarity("Negative "), Some(FilePolarity::Negative));
+    assert_eq!(polarity("Negative  "), Some(FilePolarity::Negative));
+    assert_eq!(polarity("Positive "), Some(FilePolarity::Positive));
+    // 只容忍末尾的空格
+    for other in [
+        "Negative\t",
+        " Negative",
+        "Nega tive ",
+        "negative ",
+        "Negative ,x",
+        " ",
+    ] {
+        assert_eq!(polarity(other), None, "{other:?}");
+    }
+    // 多个字段时照旧看第一个
+    assert_eq!(polarity("Negative,x"), Some(FilePolarity::Negative));
+}
+
+fn header_texts(doc: &GerberDoc) -> Vec<&str> {
+    let comments = &doc.header.comments;
+    comments.iter().map(|c| c.text.as_str()).collect()
+}
+
+#[test]
+fn header_comments_before_first_command() {
+    let src = "*\nG04 PADS x*\n*\nG04 #@! TF.Part,Single*\nG04 second*\n%MOMM*%\nG04 body*\nM02*\n";
+    let (doc, _) = mem(src);
+    assert_eq!(header_texts(&doc), ["PADS x", "second"]);
+    assert!(!doc.header.truncated);
+    let pos = doc.header.comments[0].pos;
+    let range = usize::try_from(pos.byte_start).unwrap()..usize::try_from(pos.byte_end).unwrap();
+    assert_eq!(&src[range], "G04 PADS x*");
+    assert_eq!((pos.line, pos.col), (2, 1));
+
+    // 第一条非空的 word 命令同样结束文件头
+    let (doc, _) = mem("G04 a*\nG75*\nG04 b*\nM02*\n");
+    assert_eq!(header_texts(&doc), ["a"]);
+    let (doc, _) = mem("%MOMM*%\nM02*\n");
+    assert_eq!(doc.header, GerberHeader::default());
+}
+
+#[test]
+fn header_text_is_normalized() {
+    let bytes =
+        b"\xEF\xBB\xBFG04 first\r\n line *G4 caf\xE9*\r\nG04*G04   *G04\ttab\t*\n%MOMM*%\nM02*\n";
+    let (doc, _) = run(&source("mem.gbr", bytes));
+    assert_eq!(header_texts(&doc), ["first line", "caf\u{FFFD}", "tab"]);
+    assert!(!doc.header.truncated);
+}
+
+#[test]
+fn header_limits() {
+    let header = |src: String| {
+        let (doc, _) = mem(&format!("{src}%MOMM*%\nM02*\n"));
+        (doc.header.comments.len(), doc.header.truncated)
+    };
+    // 空注释不计条数
+    let comments = |n: usize| "G04*\nG04 x*\n".repeat(n);
+    assert_eq!(header(comments(256)), (256, false));
+    assert_eq!(header(comments(257)), (256, true));
+    // 过长的一条不收，其余照收
+    let long = |n: usize| format!("G04 {}*\nG04 next*\n", "x".repeat(n));
+    assert_eq!(header(long(256)), (2, false));
+    assert_eq!(header(long(257)), (1, true));
+    // 没有结尾 `*` 的注释读到文件末尾
+    let (doc, _) = mem(&format!("G04 a*\nG04 {}", "y".repeat(100_000)));
+    assert_eq!(header_texts(&doc), ["a"]);
+    assert!(doc.header.truncated);
 }

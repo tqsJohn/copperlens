@@ -299,6 +299,24 @@ pub struct GerberStats {
     pub max_arc_deviation_nm: i64,
 }
 
+/// 文件头中的一条普通 G04 注释。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderComment {
+    /// 删除 CR / LF、有损解码为 UTF-8 并去掉两端空白的文本，不为空。
+    pub text: String,
+    pub pos: SrcPos,
+}
+
+/// 第一条非空命令或扩展块之前的普通 G04 注释（不含 `#@!` 属性注释），供层识别使用。
+///
+/// 不实现 Serialize：文本可能含本机路径或人名（如 Allegro 的布局文件路径），不得进入任何输出。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GerberHeader {
+    pub comments: Vec<HeaderComment>,
+    /// 条数或某一条的长度超过读取上限：comments 不完整。
+    pub truncated: bool,
+}
+
 /// 一个 Gerber 文件的 L2 结果。
 ///
 /// geometry 为 Blocked 时整层几何不可用，下游跳过展开；file_attrs 与 stats 仍然有效。
@@ -309,6 +327,7 @@ pub struct GerberDoc {
     pub image_polarity: ResultValue<ImagePolarity>,
     pub file_polarity: Option<FilePolarity>,
     pub file_attrs: Vec<FileAttribute>,
+    pub header: GerberHeader,
     pub attrs: AttrTable,
     pub geometry: ResultValue<GraphicsStream>,
     pub stats: GerberStats,

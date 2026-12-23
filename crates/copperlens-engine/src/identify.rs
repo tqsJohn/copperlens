@@ -39,8 +39,8 @@ use copperlens_model::diag::{
 };
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::{
-    parse_file_function, parse_layer_role_override, FileFunction, LayerIdentity, LayerRole,
-    RoleClaim,
+    parse_file_function, parse_layer_role_override, FileFunction, FileFunctionError, LayerIdentity,
+    LayerRole, RoleClaim,
 };
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
@@ -77,7 +77,10 @@ pub struct IdentifyInput {
 
 /// 取文件属性中的 `.FileFunction`，每条转为一个 RoleClaim；来源沿用属性的 source
 /// （x2_attribute / x2_comment / xnc_attribute），span 指向属性所在位置。
-/// 不合法的值不产生 claim，改出 layer_file_function_invalid。
+///
+/// 最后一个字段末尾的空格不计：DesignSpark 在结尾的 `*` 之前加空格，而合法值都不以空格结尾，去掉后
+/// 没有第二种读法。detail 为去掉空格后的值，属性原文不变。
+/// 不合法的值不产生 claim，改出 layer_file_function_invalid（消息中为属性原文）。
 pub fn claims_from_file_attrs(
     path: &str,
     attrs: &[FileAttribute],
@@ -85,7 +88,10 @@ pub fn claims_from_file_attrs(
     let mut claims = Vec::new();
     let mut diags = Vec::new();
     for attr in attrs.iter().filter(|a| a.name == ".FileFunction") {
-        let fields: Vec<&str> = attr.fields.iter().map(String::as_str).collect();
+        let mut fields: Vec<&str> = attr.fields.iter().map(String::as_str).collect();
+        if let Some(last) = fields.last_mut() {
+            *last = last.trim_end_matches(' ');
+        }
         let span = attr.pos.to_span(path);
         match parse_file_function(&fields) {
             Ok(function) => claims.push(declared_claim(
@@ -94,13 +100,19 @@ pub fn claims_from_file_attrs(
                 fields.join(","),
                 Some(span),
             )),
-            Err(err) => diags.push(
-                Diagnostic::new(
-                    LayerCode::FileFunctionInvalid,
-                    format!(".FileFunction attribute ignored: {err}"),
-                )
-                .with_span(span),
-            ),
+            Err(err) => {
+                let err = FileFunctionError {
+                    value: attr.fields.join(","),
+                    ..err
+                };
+                diags.push(
+                    Diagnostic::new(
+                        LayerCode::FileFunctionInvalid,
+                        format!(".FileFunction attribute ignored: {err}"),
+                    )
+                    .with_span(span),
+                );
+            }
         }
     }
     finish(&mut diags);

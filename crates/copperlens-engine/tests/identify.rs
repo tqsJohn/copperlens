@@ -1216,6 +1216,67 @@ fn invalid_declarations_reported() {
 }
 
 #[test]
+fn trailing_spaces_in_last_file_function_field() {
+    let path = "bottom.gbr";
+    let pos = SrcPos {
+        byte_start: 0,
+        byte_end: 44,
+        line: 1,
+        col: 1,
+    };
+    let run = |fields: &[&str]| {
+        let attrs = [FileAttribute {
+            name: ".FileFunction".to_owned(),
+            fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+            source: Source::X2Comment,
+            pos,
+        }];
+        claims_from_file_attrs(path, &attrs)
+    };
+    for bottom in ["Bot", "Bot ", "Bot  "] {
+        let (claims, diags) = run(&["Copper", "L2", bottom]);
+        assert_eq!(codes(&diags), [""; 0], "{bottom:?}");
+        assert_eq!(
+            claims,
+            [claim(
+                Source::X2Comment,
+                LayerRole::CopperBottom,
+                Some(2),
+                None,
+                "Copper,L2,Bot",
+                Some(pos.to_span(path)),
+            )]
+        );
+    }
+
+    // 其他位置的空格、其他空白与本来就不合法的值仍被拒绝，消息中为属性原文
+    for (fields, raw) in [
+        (["Copper ", "L2", "Bot"], "Copper ,L2,Bot"),
+        (["Copper", "L2", "Bot\t"], "Copper,L2,Bot\\t"),
+        (["Copper", "L2", " Bot"], "Copper,L2, Bot"),
+        (["Copper", "L0", "Top "], "Copper,L0,Top "),
+    ] {
+        let (claims, diags) = run(&fields);
+        assert_eq!(claims, [], "{raw}");
+        assert_eq!(codes(&diags), ["layer_file_function_invalid"], "{raw}");
+        let start = format!(".FileFunction attribute ignored: invalid file function \"{raw}\": ");
+        assert!(diags[0].message.starts_with(&start), "{}", diags[0].message);
+    }
+
+    // 覆盖值与 gbrjob 不放宽
+    let (layers, diags) = identify_layers(
+        &[gerber("x.gbr", vec![])],
+        &[layer_role("x.gbr", "Copper:L2:Bot ")],
+    );
+    assert_eq!(layers[0].role, ResultValue::Known(LayerRole::Unknown));
+    assert_eq!(
+        codes(&diags),
+        ["layer_file_function_invalid", "layer_role_unknown"]
+    );
+    assert!(claim_from_job("Copper,L2,Bot ", span("board-job.gbrjob", 0)).is_err());
+}
+
+#[test]
 fn component_layer_file_function_from_declaration() {
     // X2 元件层：角色仍为 other，file_function() 保留层号与面
     let path = "assembly-top.gbr";

@@ -2,8 +2,8 @@
 //!
 //! - 开头的 UTF-8 BOM 与结尾的 0x1A（SUB）填充不参与切分；
 //! - CR / LF 在任何位置都被忽略（从命令文本中删除），命令之间的空白被跳过；
-//! - `%` 只在 G04 注释之外才是扩展块分界：G04 注释读到下一个 `*` 为止，内容不保存，允许任意
-//!   字节（如 Latin-1）；
+//! - `%` 只在 G04 注释之外才是扩展块分界：G04 注释读到下一个 `*` 为止，允许任意字节（如 Latin-1），
+//!   token 只借用其原始内容；
 //! - 以 `#@!` 开头的 G04 注释是注释形式的属性命令（GS §5.1.1），去掉其后可选的一个 `%`
 //!   （Eagle 9 的 `G04 #@! %TF.Part,Single*`）；
 //! - 一个扩展块内可以有多条以 `*` 结尾的命令（Allegro 的 `%FSLAX25Y25*MOIN*%`）。
@@ -45,8 +45,13 @@ pub(crate) enum Token<'a> {
         pos: SrcPos,
         closed: bool,
     },
-    /// G04 注释（内容不保存）；canonical 为 false 表示代码写作 G4 / G004 等变体。
-    Comment { pos: SrcPos, canonical: bool },
+    /// G04 注释，text 是代码之后到 `*`（没有时为内容末尾）之前的原始字节；canonical 为 false 表示
+    /// 代码写作 G4 / G004 等变体。
+    Comment {
+        text: &'a [u8],
+        pos: SrcPos,
+        canonical: bool,
+    },
     /// `G04 #@! …` 注释形式的属性命令，text 是 `#@!` 之后的命令文本（如 `TF.Part,Single`）。
     X2Comment {
         text: Cow<'a, [u8]>,
@@ -143,7 +148,11 @@ pub(crate) fn tokenize(bytes: &[u8]) -> (Vec<Token<'_>>, LineIndex) {
                     pos,
                     canonical,
                 },
-                None => Token::Comment { pos, canonical },
+                None => Token::Comment {
+                    text: &bytes[code_end..star],
+                    pos,
+                    canonical,
+                },
             });
             i = stop;
         } else {
