@@ -268,14 +268,15 @@ pub(super) struct Decision {
     pub diags: Vec<Diagnostic>,
 }
 
-/// D-1 满位豁免：单位与位数各自只有一个文件声明值、任何分量都没有冲突、零省略未声明，且全部需要格式
-/// 才能解码的数字串（孔坐标、R 增量、G00–G03 的 X / Y 与 A / I / J、G85 两端）都恰为 整数位 + 小数位 位、
-/// 没有无法解析的坐标数字串或坐标行时，LZ 与 TZ 的取值逐一相同，零省略按 TZ。只看文件声明，用户覆盖
-/// 给出的单位或位数不触发豁免。
+/// D-1 满位豁免：单位与位数各自只有一个文件声明值、任何分量都没有冲突、零省略未声明（也没有 decimal
+/// 声明：KiCad 在零省略位置写 decimal 与定宽坐标矛盾），且全部需要格式才能解码的数字串（孔坐标、R 增量、
+/// G00–G03 的 X / Y 与 A / I / J、G85 两端）都恰为 整数位 + 小数位 位、没有无法解析的坐标数字串或坐标行
+/// 时，LZ 与 TZ 的取值逐一相同，零省略按 TZ。只看文件声明，用户覆盖给出的单位或位数不触发豁免。
 fn full_width_zeros(scan: &Scan<'_>, sets: &Sets<'_>) -> Option<ZeroMode> {
     let (int_digits, dec_digits) = single(&sets.digits)?;
     let exempt = !sets.conflict()
         && sets.zeros.is_empty()
+        && sets.decimal.is_empty()
         && single(&sets.unit).is_some()
         && scan.digits.undecodable.is_none()
         && scan

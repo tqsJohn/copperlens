@@ -480,6 +480,11 @@ fn full_width_exemption_negatives() {
     zeros_undeclared(&replaced(8, "R02X0010000"));
     zeros_undeclared(&replaced(9, "X00300000Y00250000G85X0310000Y00250000"));
     zeros_undeclared(&inserted(7, "X00125000Y"));
+    // (d') 格式不对的 R（TEST-005 #11）与带坐标数字的无法解析行（COR-004）
+    zeros_undeclared(&inserted(7, "R02X"));
+    zeros_undeclared(&inserted(7, "R2X1X2"));
+    zeros_undeclared(&inserted(7, "G81X00125000Y00250000"));
+    zeros_undeclared(&inserted(7, "G05X00125000"));
     // (e) 没有位数声明
     let mut missing = lines.to_vec();
     missing.remove(1);
@@ -503,6 +508,30 @@ fn full_width_exemption_negatives() {
     let (doc, diags) = run(&excellon("suffix-file-format-conflict.drl"), &[]);
     only(&diags, "excellon_format_conflict");
     assert!(doc.format.is_blocked());
+    // (h) 单位只来自用户覆盖：不触发豁免（TEST-001）
+    let mut no_unit = lines.to_vec();
+    no_unit.remove(2);
+    let file = source("fw.drl", text(&no_unit).as_bytes());
+    let ovr = file_override("excellon_format", &file.path, "metric");
+    let (doc, diags) = run(&file, &[ovr]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing unit, zero suppression"),
+        "{}",
+        diag.message
+    );
+    assert!(diag.chosen.is_none());
+    assert!(doc.format.is_blocked());
+    assert!(doc.hits.is_blocked());
+    assert!(doc.format_provenance.is_empty());
+}
+
+#[test]
+fn decimal_declaration_breaks_full_width_exemption() {
+    // KiCad 的零省略字段写 decimal：与定宽坐标矛盾，不在 D-1 前提内，维持未声明（COR-001）
+    zeros_undeclared(
+        "M48\n; FORMAT={3:3/ absolute / metric / decimal}\nMETRIC\nT1C0.800\n%\nT1\nX001000Y002000\nX003000Y004000\nM30\n",
+    );
 }
 
 #[test]
@@ -1129,7 +1158,12 @@ fn repeat_conservative_cases_stay_untrusted() {
 fn repeat_after_undrilled_line_stays_untrusted() {
     // 钻孔模式下带 A / I / J 的行按不支持的槽处理、不钻孔却移动了位置，无法解析的坐标行可能移动了位置：
     // 其后的 R 都不展开，孔数不可信、孔位被阻断（COR-003）
-    for line in ["X2.0Y1.0A0.5", "X2.0Y1.0I0.5J0", "X2.0Y1.0X3.0"] {
+    for line in [
+        "X2.0Y1.0A0.5",
+        "X2.0Y1.0I0.5J0",
+        "X2.0Y1.0X3.0",
+        "G81X2.0Y1.0",
+    ] {
         let text = format!("M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n{line}\nR2X1.0\nM30\n");
         let (doc, diags) = run(&source("r-undrilled.drl", text.as_bytes()), &[]);
         let diag = only(&diags, "excellon_hit_count_untrusted");

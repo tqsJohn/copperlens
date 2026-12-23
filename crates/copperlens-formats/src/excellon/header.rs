@@ -615,10 +615,11 @@ fn kicad_format(fields: &[u8]) -> Option<KicadFormat> {
     })
 }
 
-/// 形如坐标的行：以 X / Y / R 开头，或以 G0–G3（1–2 位数字，其后不再是数字）开头。这样的行无法解析时，
-/// 其中的数字串无法计入位数分布（D-1 不按满位豁免）。
+/// 形如坐标的行：以 X / Y / R 开头，以 G0–G3（1–2 位数字，其后不再是数字）开头，或含带数字的 X / Y 字
+/// （`G81X..Y..`、`G05X..` 等）。这样的行无法解析时，其中的数字串无法计入位数分布（D-1 不按满位豁免），
+/// 当前位置也可能已被它改变（其后的 R 不展开）。
 fn coordinate_like(code: &[u8]) -> bool {
-    match code {
+    let leading = match code {
         [b'X' | b'Y' | b'R', ..] => true,
         [b'G', rest @ ..] => {
             let len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
@@ -629,7 +630,19 @@ fn coordinate_like(code: &[u8]) -> bool {
                     <= 3
         }
         _ => false,
-    }
+    };
+    leading || has_axis_number(code)
+}
+
+/// 行中有 X 或 Y 紧跟一段数值字符（数字、符号、小数点），且这段数值含数字。
+fn has_axis_number(code: &[u8]) -> bool {
+    code.iter().enumerate().any(|(i, &letter)| {
+        matches!(letter, b'X' | b'Y')
+            && code[i + 1..]
+                .iter()
+                .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.'))
+                .any(u8::is_ascii_digit)
+    })
 }
 
 /// 未知命令的归并键：逗号之前的部分；以字母 + 数字开头时只取到数字结束（`G04X1` → `G04`）。
