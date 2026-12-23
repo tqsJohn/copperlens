@@ -353,16 +353,19 @@ fn allegro_four_layer_board() {
     }
 }
 
-/// 内层名中写明的层号：两位且以 0 开头的编号，或 L 等前缀之后的数字。
+/// 内层名中写明的层号：字母后的两位编号，或 L 等前缀之后的数字。
 #[test]
 fn allegro_inner_layer_numbers() {
-    let zero_padded = ["GND02", "SIG03", "SIG04", "POWER05"];
+    let two_digits = [
+        "GND02", "SIG03", "SIG04", "GND05", "PWR06", "PWR07", "GND08", "SIG09", "SIG10", "GND11",
+    ];
     let prefixed = [
         "L10_SIG3", "L2_GND1", "L3_SIG1", "L4_GND2", "L5_SIG2", "L6_GND3", "L7_PWR1", "L8_PWR2",
         "L9_GND4",
     ];
-    let rows: [(&[&str], &[u32]); 2] = [
-        (&zero_padded, &[2, 3, 4, 5]),
+    let rows: [(&[&str], &[u32]); 3] = [
+        (&two_digits[..4], &[2, 3, 4, 5]),
+        (&two_digits, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
         (&prefixed, &[10, 2, 3, 4, 5, 6, 7, 8, 9]),
     ];
     for (names, expected) in rows {
@@ -463,6 +466,24 @@ fn mixed_outline_film_is_explained() {
     assert_eq!(out["data"]["board"]["outline"], Value::Null);
 }
 
+/// 混合底片还有未列出的内容、角色不能确定时，同样不建议声明为板框。
+#[test]
+fn undecided_mixed_outline_film_is_explained() {
+    for extra in ["ROUTE KEEPOUT/ALL", "COMPONENT VALUE/SILKSCREEN", "PIN/TOP"] {
+        let head = allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE", extra]);
+        let film = gerber(&head, &(rect(0, 0, 40, 30) + &rect(1, 1, 55, 55)));
+        let out = inspect(&with(allegro_board(), [("c.art", film)]));
+        assert_undecided(&out, "c.art", extra);
+        assert_eq!(out["data"]["board"]["outline"], Value::Null, "{extra}");
+        let missing = diags(&out, "layer_outline_missing");
+        assert_eq!(missing.len(), 1, "{extra}");
+        assert_eq!(resolve_values(missing[0]), [""; 0], "{extra}");
+        let message = missing[0]["message"].as_str().expect("message");
+        let note = message.strip_prefix(NO_OUTLINE).expect("same start");
+        assert!(note.contains("pkg/c.art"), "{extra}: {note}");
+    }
+}
+
 /// 按 Protel 扩展名命名的 Allegro 两层板。
 fn protel_board() -> Files {
     files([("b.GTL", etch("TOP", 1)), ("b.GBL", etch("BOTTOM", 2))])
@@ -491,11 +512,18 @@ fn allegro_outline_film_named_as_mechanical_layer() {
         assert_eq!(outline["inferred"], false, "{name}");
     }
 
-    // 铜层的扩展名与板框内容是真正的矛盾
-    let out = inspect(&files([("b.GTL", film), ("b.GBL", etch("BOTTOM", 2))]));
-    assert_eq!(layer(&out, "b.GTL")["role"], Value::Null);
-    assert_eq!(diags(&out, "layer_role_ambiguous").len(), 1);
-    assert_eq!(copper_count(&out), &Value::Null);
+    // 其余都是真正的矛盾：铜层或钻孔图的扩展名与板框内容，机械层的扩展名与铜层内容
+    let bottom = || files([("b.GBL", etch("BOTTOM", 2))]);
+    for (name, text, base) in [
+        ("b.GTL", film.clone(), bottom()),
+        ("b.GD1", film, protel_board()),
+        ("b.GM1", etch("L2", 3), protel_board()),
+    ] {
+        let out = inspect(&with(base, [(name, text)]));
+        assert_eq!(layer(&out, name)["role"], Value::Null, "{name}");
+        assert_eq!(diags(&out, "layer_role_ambiguous").len(), 1, "{name}");
+        assert_eq!(copper_count(&out), &Value::Null, "{name}");
+    }
 }
 
 /// 混合底片不是板框：无论文件名怎么说，都没有诊断建议把它声明为板框。
@@ -879,6 +907,7 @@ fn allegro_inner_names_without_unique_order() {
         ("split voltages", allegro_stack(&["VCC_3_3", "VCC_2_5"])),
         ("voltages before V", allegro_stack(&["P3_3V", "P2_5V"])),
         ("rail numbers", allegro_stack(&["VDD_3", "VDD_2"])),
+        ("voltages after L", allegro_stack(&["L3V3", "L2V5"])),
         ("gap", allegro_stack(&["L2", "L4"])),
         (
             "undecided film",
@@ -1162,6 +1191,35 @@ fn stack_open_for_unseen_gerber_extension() {
     }
 }
 
+/// 每层各用一个扩展名时，按文件名规则是铜层的文件即使无法识别也可能是铜层；其他文件不是，包括与铜层
+/// 主干相同的报告。
+#[test]
+fn stack_open_for_unseen_copper_name() {
+    let html = || "<html>\n".to_owned();
+    let empty = String::new;
+    let out = inspect(&with(
+        protel_board(),
+        [("b.G1", empty()), ("b.G2", empty())],
+    ));
+    assert_stack_open(&out, &["b.G1", "b.G2"], "empty Protel layers");
+    for name in ["b.G1", "b.GP1", "b.ly2", "b-In1_Cu.txt"] {
+        let out = inspect(&with(pads_board(), [(name, html())]));
+        assert_stack_open(&out, &[name], name);
+    }
+
+    let pads_pair = files([("top.pho", pads(1)), ("bottom.pho", pads(2))]);
+    for (board, name, text) in [
+        (pads_pair, "top.rep", "report\n".to_owned()),
+        (pads_board(), "bottom.rep", empty()),
+        (protel_board(), "b.GTS", empty()),
+        (protel_board(), "b.html", html()),
+    ] {
+        let out = inspect(&with(board, [(name, text)]));
+        assert_eq!(diags(&out, "ingest_unrecognized_file").len(), 1, "{name}");
+        assert_eq!(copper_count(&out), 2, "{name}");
+    }
+}
+
 /// gbrjob 声明的铜层与识别出的对不上：还有没见到的铜层。
 #[test]
 fn stack_open_for_gbrjob_mismatch() {
@@ -1205,7 +1263,7 @@ fn with_symlink(files: &Files, target: &str, link: &str) -> Value {
 #[cfg(unix)]
 #[test]
 fn stack_open_for_skipped_symlink() {
-    for (link, open) in [("L2.art", true), ("latest.txt", false)] {
+    for (link, open) in [("L2.art", true), ("b.G1", true), ("latest.txt", false)] {
         let out = with_symlink(&allegro_board(), "a.art", link);
         if open {
             assert_stack_open(&out, &[link], link);

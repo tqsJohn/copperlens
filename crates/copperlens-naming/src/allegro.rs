@@ -106,10 +106,15 @@ pub(crate) fn classify(header: &GerberHeader) -> Option<HeaderMatch> {
     })
 }
 
-/// 底片含板框，但还有尺寸线等其他内容：它的范围不是板框尺寸。
+/// 底片含板框，还有尺寸线等其他内容，且没有判定为铜、阻焊、钢网或丝印：它的范围不是板框尺寸。
+/// 角色不能确定的底片也算。
 pub fn mixed_outline(header: &GerberHeader) -> bool {
-    matches!(classify(header), Some(HeaderMatch::Found { found, .. })
-        if found.rule == MIXED_OUTLINE_RULE)
+    let Some(Ok(contents)) = contents(header) else {
+        return false;
+    };
+    let fabrication = matches!(decide(&contents), HeaderMatch::Found { found, .. }
+        if found.role != LayerRole::Other);
+    matches!(outline_and_other(&contents), (Some(_), Some(_))) && !fabrication
 }
 
 /// 底片是内层铜时的 SUBCLASS（自定的层名），只供 [`inner_indices`] 使用，不得输出。
@@ -147,17 +152,20 @@ pub fn inner_indices(names: &[&str]) -> Option<Vec<u32>> {
 /// 名字中写明是层号的数字，从左到右；数值溢出时为 None。
 ///
 /// 名字按非字母数字切分，每个分段至多一个：字母串恰为 [`LAYER_PREFIXES`] 之一时，紧邻其后的数字
-/// （`LAY4`）；或分段恰为字母串加两位、以 0 开头的数字（`GND02`）。其余数字可能是电压（`PWR_3V3`、
-/// `VDD_1V03`）或同类层的编号（`GND2`）。
+/// （`LAY4`），其后为 V 或 P 加数字的除外（`L3V3`）；或分段恰为字母串加两位数字（`GND02`、`SIG10`）。
+/// 其余数字可能是电压（`PWR_3V3`、`VDD_1V03`）或同类层的编号（`GND2`）。两位的电压（`VCC33`）不会
+/// 单独构成顺序：[`inner_indices`] 要求有 2，两位的写法只能是 02。
 fn layer_numbers(name: &str) -> Vec<Option<u32>> {
     name.split(|c: char| !c.is_alphanumeric())
         .filter_map(|segment| {
             let (head, rest) = segment.split_at(segment.find(|c: char| c.is_ascii_digit())?);
             let end = rest.find(|c: char| !c.is_ascii_digit());
-            let digits = &rest[..end.unwrap_or(rest.len())];
-            let padded =
-                !head.is_empty() && end.is_none() && digits.len() == 2 && digits.starts_with('0');
-            (padded || contains(&LAYER_PREFIXES, head)).then(|| digits.parse().ok())
+            let (digits, tail) = rest.split_at(end.unwrap_or(rest.len()));
+            let voltage = tail
+                .strip_prefix(['V', 'v', 'P', 'p'])
+                .is_some_and(|decimals| decimals.starts_with(|c: char| c.is_ascii_digit()));
+            let two_digits = !head.is_empty() && tail.is_empty() && digits.len() == 2;
+            (two_digits || contains(&LAYER_PREFIXES, head) && !voltage).then(|| digits.parse().ok())
         })
         .collect()
 }
@@ -237,6 +245,19 @@ fn etch<'c, 'a>(contents: &'c [Content<'a>]) -> Option<&'c Content<'a>> {
     contents.iter().find(|c| c.has_class(&["ETCH"]))
 }
 
+/// 底片中的板框，以及板框（含开孔）以外的内容，各取第一条。
+fn outline_and_other<'c, 'a>(
+    contents: &'c [Content<'a>],
+) -> (Option<&'c Content<'a>>, Option<&'c Content<'a>>) {
+    let outline = contents
+        .iter()
+        .find(|c| c.is_board_geometry(&["OUTLINE", "DESIGN_OUTLINE"]));
+    let other = contents
+        .iter()
+        .find(|c| !c.is_board_geometry(&["OUTLINE", "DESIGN_OUTLINE", "CUTOUT"]));
+    (outline, other)
+}
+
 /// 底片内容 → 角色。contents 不为空。
 fn decide(contents: &[Content<'_>]) -> HeaderMatch {
     let undecided = |reason, at: &Content<'_>| HeaderMatch::Undecided {
@@ -270,16 +291,10 @@ fn decide(contents: &[Content<'_>]) -> HeaderMatch {
         return undecided(NO_ETCH, conductor);
     }
 
-    let outline = contents
-        .iter()
-        .find(|c| c.is_board_geometry(&["OUTLINE", "DESIGN_OUTLINE"]));
-    let other = contents
-        .iter()
-        .find(|c| !c.is_board_geometry(&["OUTLINE", "DESIGN_OUTLINE", "CUTOUT"]));
     if let Some(unlisted) = contents.iter().find(|c| !c.has_class(&DOCUMENT_CLASSES)) {
         return undecided(UNKNOWN_CONTENT, unlisted);
     }
-    match (outline, other) {
+    match outline_and_other(contents) {
         (Some(outline), None) => matched("OUTLINE", LayerRole::Profile, None, outline.pos),
         // 尺寸线等内容会撑大范围：不是板框
         (Some(_), Some(other)) => matched(MIXED_OUTLINE_RULE, LayerRole::Other, None, other.pos),

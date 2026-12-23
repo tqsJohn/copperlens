@@ -697,9 +697,13 @@ fn jobs_with_unseen_copper<'a>(
 
 /// 没有成为层、可能是铜层的文件：
 ///
-/// - 无法识别的文件（含它们的重复拷贝）与跳过的符号链接，扩展名与某个 Gerber 层相同，或为 .art / .pho；
+/// - 无法识别的文件（含它们的重复拷贝）与跳过的符号链接，扩展名与某个 Gerber 层相同，或为 .art / .pho，
+///   或按文件名规则是铜层（[`names_copper`]）；
 /// - 内容与某个 Gerber 层相同而被丢弃的文件，不限扩展名：空层的内容可以完全相同，层只写在文件名里。
 ///   没有遗漏铜层的除外（[`is_settled_copy`]）。
+///
+/// 已知限制：层名写在规则以外的扩展名里、每层各用一个扩展名时（`x.top`、`x.in1`），无法识别的层文件
+/// 不计入。主干与铜层相同不能作为判据：PADS 会随层文件输出同名的报告（`top.rep`）。
 fn unseen_copper_files<'a>(
     files: &'a [SourceFile],
     duplicates: &'a [Duplicate],
@@ -719,7 +723,7 @@ fn unseen_copper_files<'a>(
         .filter(|f| f.format.is_none())
         .flat_map(|f| all_paths(f, duplicates))
         .chain(skipped_links.iter().map(String::as_str))
-        .filter(|path| extensions.contains(&extension(path)));
+        .filter(|path| extensions.contains(&extension(path)) || names_copper(path));
     let dropped = duplicates.iter().filter(|d| {
         gerber_layers()
             .find(|l| l.file == d.kept)

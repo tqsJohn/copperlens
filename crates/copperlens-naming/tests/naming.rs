@@ -822,7 +822,7 @@ fn allegro_inner_layer_names() {
         assert_eq!(inner_layer_name(&allegro_record(&layers)), None);
     }
 
-    let cases: [(&[&str], Option<&[u32]>); 29] = [
+    let cases: [(&[&str], Option<&[u32]>); 36] = [
         (&["L2_GND1", "L3_SIG1"], Some(&[2, 3])),
         (&["GND02", "ART03", "GND04", "POWER05"], Some(&[2, 3, 4, 5])),
         (&["GND", "PWR"], None),
@@ -852,6 +852,21 @@ fn allegro_inner_layer_names() {
         (&["VDD_1V03", "VDD_1V02"], None),
         (&["VDD_1P03", "VDD_1P02"], None),
         (&["VDD_1_03V", "VDD_1_02V"], None),
+        (&["P03V3", "P02V5"], None),
+        // 前缀恰好是层号前缀的电压；V、P 之后不是数字的仍是层号
+        (&["L3V3", "L2V5"], None),
+        (&["l3p3", "L2p5"], None),
+        (&["L2V5_L3", "L3V3_L2"], Some(&[3, 2])),
+        (&["L2GND1", "L4PWR1", "L3VCC1"], Some(&[2, 4, 3])),
+        // 两位数字须与字母在同一分段，不要求以 0 开头
+        (&["SIG_03", "SIG_02"], None),
+        (
+            &[
+                "GND02", "SIG03", "SIG04", "GND05", "PWR06", "PWR07", "GND08", "SIG09", "SIG10",
+                "GND11",
+            ],
+            Some(&[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        ),
         // 层号的前缀须为整个字母串，且在分段开头
         (&["VL3", "VL2"], None),
         (&["1L3", "1L2"], None),
@@ -963,25 +978,35 @@ fn pads_names() {
     }
 }
 
-/// 与“板框混有其他内容”的规则同一判据；不能确定的底片不是。
+/// 只看内容：不能确定角色的底片也算，铜、阻焊、钢网、丝印除外。
 #[test]
 fn allegro_mixed_outline() {
-    let mixed: [&[&str]; 2] = [
+    let mixed: [&[&str]; 6] = [
         &["BOARD GEOMETRY/OUTLINE", "BOARD GEOMETRY/DIMENSION"],
         &[
             "DRAWING FORMAT/TITLE_BLOCK",
             "BOARD GEOMETRY/DESIGN_OUTLINE",
         ],
+        &[
+            "BOARD GEOMETRY/OUTLINE",
+            "BOARD GEOMETRY/DIMENSION",
+            "ROUTE KEEPOUT/ALL",
+        ],
+        &["BOARD GEOMETRY/OUTLINE", "COMPONENT VALUE/SILKSCREEN"],
+        &["PIN/TOP", "BOARD GEOMETRY/OUTLINE"],
+        &["ETCH/TOP", "ETCH/BOTTOM", "BOARD GEOMETRY/OUTLINE"],
     ];
     for layers in mixed {
         assert!(mixed_outline(&allegro_record(layers)), "{layers:?}");
     }
-    let others: [&[&str]; 5] = [
+    let others: [&[&str]; 7] = [
         &["BOARD GEOMETRY/OUTLINE"],
         &["BOARD GEOMETRY/OUTLINE", "BOARD GEOMETRY/CUTOUT"],
         &["BOARD GEOMETRY/DIMENSION"],
+        &["ROUTE KEEPOUT/ALL"],
         &["ETCH/TOP", "BOARD GEOMETRY/OUTLINE"],
-        &["PIN/TOP", "BOARD GEOMETRY/OUTLINE"],
+        &["PIN/SOLDERMASK_TOP", "BOARD GEOMETRY/OUTLINE"],
+        &["REF DES/SILKSCREEN_TOP", "BOARD GEOMETRY/OUTLINE"],
     ];
     for layers in others {
         assert!(!mixed_outline(&allegro_record(layers)), "{layers:?}");
