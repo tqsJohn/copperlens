@@ -1126,6 +1126,27 @@ fn repeat_conservative_cases_stay_untrusted() {
 }
 
 #[test]
+fn repeat_after_undrilled_line_stays_untrusted() {
+    // 钻孔模式下带 A / I / J 的行按不支持的槽处理、不钻孔却移动了位置，无法解析的坐标行可能移动了位置：
+    // 其后的 R 都不展开，孔数不可信、孔位被阻断（COR-003）
+    for line in ["X2.0Y1.0A0.5", "X2.0Y1.0I0.5J0", "X2.0Y1.0X3.0"] {
+        let text = format!("M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n{line}\nR2X1.0\nM30\n");
+        let (doc, diags) = run(&source("r-undrilled.drl", text.as_bytes()), &[]);
+        let diag = only(&diags, "excellon_hit_count_untrusted");
+        assert!(
+            diag.message
+                .starts_with("R after a line that is not drilled"),
+            "{line}: {}",
+            diag.message
+        );
+        assert_eq!(diag.spans[0].line, 8, "{line}");
+        assert_eq!(doc.counts[&1].hits, 1, "{line}");
+        assert!(!doc.counts_trusted, "{line}");
+        assert!(doc.hits.is_blocked(), "{line}");
+    }
+}
+
+#[test]
 fn repeat_in_header_is_not_expanded() {
     // 第一个头中的 R
     let file = source(
@@ -1457,6 +1478,60 @@ fn m00_guard_failures_attach_reason() {
             !codes(&diags).contains(&"excellon_tools_inferred_from_sections"),
             "{expected}"
         );
+    }
+}
+
+#[test]
+fn m00_guard_rejects_untrusted_pre_count() {
+    // 预计数中有孔数不可信的语句（不展开的 R、M97、M25、钻孔模式的 A / I / J 行）时，“每段孔数等于
+    // Quantity”无法成立：不归属，tool_change_missing 附原因（COR-002）
+    let hs = |index: u32, quantity: u32| {
+        format!(
+            "   Holesize {index}. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = {quantity}"
+        )
+    };
+    let untrusted = "excellon_hit_count_untrusted";
+    let cases: [(u32, &str, &str); 5] = [
+        (
+            1,
+            "R3X0100\nX001000Y001000\nM00\nX002000Y002000\n",
+            untrusted,
+        ),
+        (
+            1,
+            "X001000Y001000\nR0X0100\nM00\nX002000Y002000\n",
+            untrusted,
+        ),
+        (
+            1,
+            "X001000Y001000\nM97,ABC\nM00\nX002000Y002000\n",
+            untrusted,
+        ),
+        (1, "X001000Y001000\nM25\nM00\nX002000Y002000\n", untrusted),
+        (
+            2,
+            "X001000Y001000\nX002000Y001000\nX002500Y001000A001000\nM00\nX003000Y001000\n",
+            "excellon_slot_unsupported",
+        ),
+    ];
+    for (first_quantity, body, code) in cases {
+        let holesizes = [hs(1, first_quantity), hs(2, 1)];
+        let refs: Vec<&str> = holesizes.iter().map(String::as_str).collect();
+        let file = m00_source(&refs, "", body);
+        let (doc, diags) = run(&file, &[]);
+        assert!(
+            !codes(&diags).contains(&"excellon_tools_inferred_from_sections"),
+            "{body}"
+        );
+        let c = section_candidate(&diags);
+        let expected = format!("m00_sections: {code} ");
+        assert!(
+            evidence_details(c).iter().any(|d| d.starts_with(&expected)),
+            "{body}: {:?}",
+            evidence_details(c)
+        );
+        assert!(!doc.counts_trusted, "{body}");
+        assert!(doc.hits.is_blocked(), "{body}");
     }
 }
 

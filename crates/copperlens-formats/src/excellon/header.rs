@@ -317,6 +317,8 @@ impl<'a> Scanner<'a, '_> {
     fn unknown(&mut self, code: &[u8], pos: SrcPos) {
         if coordinate_like(code) {
             self.out.digits.undecodable.get_or_insert(pos);
+            // 它可能移动了当前位置：执行时其后的 R 不展开
+            self.push(StmtKind::Unknown, pos);
         }
         let key = command_key(code);
         if self.unknown.len() >= DIAG_PER_CODE_MAX && !self.unknown.contains_key(&key) {

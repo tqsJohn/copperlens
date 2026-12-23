@@ -8,13 +8,16 @@
 //! - G4 没有 T 前缀时也没有 `T<n>C…` 定义；
 //! - G5 没有 G85 槽孔或 M15 路由；
 //! - G6 含孔的 M00 分段恰为 k 段；
-//! - G7 每段孔数（含 R 展开）等于同位置 Holesize 的 Quantity。
+//! - G7 每段孔数（含 R 展开）等于同位置 Holesize 的 Quantity；
+//! - G8 预计数中没有使孔数不可信的语句（excellon_hit_count_untrusted / excellon_slot_unsupported：不展开的
+//!   R、M97 / M98、M25 等图案、钻孔模式下带 A / I / J 的行等），否则 G7 的逐段孔数无法成立。
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use copperlens_model::diag::{Candidate, Confidence, Evidence, Stance, DIAG_OUTPUTS_LISTED_MAX};
-use copperlens_model::graphics::SrcPos;
-use copperlens_model::source::{Provenance, Source};
+use copperlens_model::diag::{
+    Candidate, Confidence, DiagCode, Evidence, ExcellonCode, Stance, DIAG_OUTPUTS_LISTED_MAX,
+};
+use copperlens_model::source::{Provenance, Source, Span};
 
 use super::body::{Exec, StmtKind};
 use super::header::Scan;
@@ -37,7 +40,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
         return Assignment::NotApplicable;
     };
     let k = records.len();
-    let mut failures: Vec<(SrcPos, String)> = Vec::new();
+    let mut failures: Vec<(Span, String)> = Vec::new();
     if let Some(stmt) = scan.stmts.iter().find(|s| {
         matches!(
             s.kind,
@@ -45,7 +48,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
         )
     }) {
         failures.push((
-            stmt.pos,
+            stmt.pos.to_span(path),
             "m00_sections: the file selects tools (T<n>), so holes are not assigned by M00 sections"
                 .to_owned(),
         ));
@@ -57,7 +60,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
         .map(|(record, _)| record)
     {
         failures.push((
-            *pos,
+            pos.to_span(path),
             "m00_sections: Holesize indexes are not 1..k in file order".to_owned(),
         ));
     }
@@ -65,7 +68,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
     let distinct: BTreeSet<u32> = prefixes.iter().copied().collect();
     if !prefixes.is_empty() && (prefixes.len() != k || distinct.len() != k) {
         failures.push((
-            first_record,
+            first_record.to_span(path),
             "m00_sections: Holesize T prefixes are mixed or repeated".to_owned(),
         ));
     }
@@ -76,7 +79,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
             .find(|s| matches!(s.kind, StmtKind::ToolDef { .. }))
         {
             failures.push((
-                stmt.pos,
+                stmt.pos.to_span(path),
                 "m00_sections: tools are defined (T<n>C…) but the Holesize lines carry no T prefix"
                     .to_owned(),
             ));
@@ -88,8 +91,29 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
         _ => false,
     }) {
         failures.push((
-            stmt.pos,
+            stmt.pos.to_span(path),
             "m00_sections: the file has G85 slots or M15 routes".to_owned(),
+        ));
+    }
+    // G8：预计数（format = None）中使孔数不可信的诊断，每个诊断一条
+    for diag in pre.diags.iter().filter(|d| {
+        matches!(
+            d.code,
+            DiagCode::Excellon(ExcellonCode::HitCountUntrusted | ExcellonCode::SlotUnsupported)
+        )
+    }) {
+        let span = diag
+            .spans
+            .first()
+            .cloned()
+            .unwrap_or_else(|| first_record.to_span(path));
+        failures.push((
+            span,
+            format!(
+                "m00_sections: {} in the file makes hole counts untrusted, so the section counts \
+                 cannot confirm the Quantity values",
+                diag.code.as_str()
+            ),
         ));
     }
     let sections = pre.sections.len();
@@ -100,7 +124,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
             .find(|s| matches!(s.kind, StmtKind::Pause))
             .map_or(first_record, |s| s.pos);
         failures.push((
-            pos,
+            pos.to_span(path),
             format!(
                 "m00_sections: {sections} M00 sections contain holes but {k} Holesize lines are given"
             ),
@@ -109,7 +133,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
     for (i, (&count, (h, pos))) in pre.sections.iter().zip(records).enumerate() {
         if count != h.quantity {
             failures.push((
-                *pos,
+                pos.to_span(path),
                 format!(
                     "m00_sections: section {} has {count} holes but Holesize {} declares Quantity = {}",
                     i + 1,
@@ -130,11 +154,11 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
     let evidence = failures
         .into_iter()
         .take(DIAG_OUTPUTS_LISTED_MAX)
-        .map(|(pos, detail)| Evidence {
+        .map(|(span, detail)| Evidence {
             stance: Stance::Contradicts,
             provenance: Provenance {
                 source: Source::GeneratorComment,
-                span: Some(pos.to_span(path)),
+                span: Some(span),
                 detail: Some(detail),
             },
         })

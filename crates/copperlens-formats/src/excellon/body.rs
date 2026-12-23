@@ -77,7 +77,7 @@ pub(super) enum StmtKind<'a> {
     Pause,
     /// 无几何影响的命令：G93X0Y0、G40–G42、F / S、M45 / M47。
     NoOp,
-    /// 无法识别。
+    /// 无法识别。只有形如坐标的行进入语句序列（它可能移动了当前位置，其后的 R 不展开）。
     Unknown,
 }
 
@@ -499,6 +499,9 @@ enum Last {
     Hit,
     Slot,
     Route,
+    /// 不钻孔的行：钻孔模式下带 A / I / J 的行（按不支持的槽处理，带坐标时位置已经移动）与无法解析的
+    /// 坐标行（可能移动了位置）。当前位置不再是最后一个孔。
+    Undrilled,
 }
 
 /// 去重后的诊断：同一 (code, 类别) 只出一条，位置取第一次出现，message 附出现次数。
@@ -625,7 +628,8 @@ impl<'p> Machine<'p> {
                 pos,
                 format!("{what} (mirror, axis swap, zero set or canned cycle) is not supported; hit and slot positions are withheld"),
             ),
-            StmtKind::NoOp | StmtKind::Unknown => {}
+            StmtKind::Unknown => self.last = Last::Undrilled,
+            StmtKind::NoOp => {}
         }
     }
 
@@ -735,6 +739,8 @@ impl<'p> Machine<'p> {
                         self.slot_note(pos, "A / I / J on a G00 move");
                     }
                 } else if c.center.is_some() {
+                    // 位置已经移动却没有钻孔：其后的 R 不能从这里展开
+                    self.last = Last::Undrilled;
                     self.slot_note(pos, "A / I / J on a drill hit");
                 } else {
                     self.hit(target, pos);
@@ -909,7 +915,8 @@ impl<'p> Machine<'p> {
 
     /// `R<n>`：从当前位置起按 (dx, dy) 在文件网格上再钻 n 个孔（G90 下同样是增量，缺省轴为 0，换刀不
     /// 重置位置）；展开的孔属于当前 tool、共用 R 行的位置，之后的当前位置是最后一个展开的孔。孔数与格式
-    /// 无关；R0、没有 X / Y、尚无孔、槽孔或路由之后的 R 不展开，孔数不可信。
+    /// 无关；R0、没有 X / Y、尚无孔、槽孔或路由之后、不钻孔的行（`Last::Undrilled`）之后的 R 不展开，
+    /// 孔数不可信。
     fn repeat(&mut self, count: u32, x: Option<&[u8]>, y: Option<&[u8]>, pos: SrcPos) {
         let untrusted: Option<(&'static str, &str)> = if count == 0 {
             Some(("R0", "R0 repeats no hole"))
@@ -922,6 +929,12 @@ impl<'p> Machine<'p> {
             Some((
                 "R after a slot or route",
                 "R after a G85 slot or a route (G00–G03 / M15) is not expanded",
+            ))
+        } else if self.last == Last::Undrilled {
+            Some((
+                "R after an undrilled line",
+                "R after a line that is not drilled as a hole (A / I / J in drill mode or an \
+                 unparsed coordinate line) is not expanded",
             ))
         } else if self.last == Last::None {
             Some((
