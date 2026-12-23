@@ -83,6 +83,8 @@ pub struct HeaderIssue {
     pub reason: &'static str,
     /// 相关的文件头注释。
     pub span: Span,
+    /// 底片混有板框与其他内容，不得建议声明为 Profile（见 `copperlens_naming::allegro::mixed_outline`）。
+    pub mixed_outline: bool,
 }
 
 /// 一个待识别的层：文件 path、嗅探格式与调用方收集的声明（X2 / XNC 属性、gbrjob 与文件头）。
@@ -691,7 +693,12 @@ fn unknown_diag(path: &str, format: FormatKind, issue: Option<&HeaderIssue>) -> 
             file_span(path),
         ),
     };
-    examples.iter().fold(
+    let mixed_outline = issue.is_some_and(|issue| issue.mixed_outline);
+    let examples = examples.iter().map(|&value| match value {
+        "Profile:NP" if mixed_outline => "Other",
+        _ => value,
+    });
+    examples.fold(
         Diagnostic::new(LayerCode::RoleUnknown, message).with_span(span),
         |diag, value| diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, value)),
     )

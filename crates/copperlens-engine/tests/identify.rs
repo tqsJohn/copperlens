@@ -1183,6 +1183,7 @@ fn header_issue_explains_unknown_role() {
         header_issue: Some(HeaderIssue {
             reason: "some reason",
             span: at.clone(),
+            mixed_outline: false,
         }),
         ..gerber(path, vec![])
     };

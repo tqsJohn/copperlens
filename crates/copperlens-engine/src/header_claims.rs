@@ -11,7 +11,9 @@
 use copperlens_model::graphics::GerberHeader;
 use copperlens_model::layer::{LayerRole, RoleClaim};
 use copperlens_model::source::Source;
-use copperlens_naming::allegro::{inner_indices, inner_layer_name, NUMBERED_INNER_RULE};
+use copperlens_naming::allegro::{
+    inner_indices, inner_layer_name, mixed_outline, NUMBERED_INNER_RULE,
+};
 use copperlens_naming::{classify_header, HeaderMatch, Vendor};
 
 use crate::identify::{naming_claim, HeaderIssue};
@@ -32,11 +34,15 @@ pub(crate) fn from_headers(
     files
         .iter()
         .zip(matches)
-        .map(|(&(path, _), found)| found.map(|found| conclusion(path, found)))
+        .map(|(&(path, header), found)| found.map(|found| conclusion(path, header, found)))
         .collect()
 }
 
-fn conclusion(path: &str, found: HeaderMatch) -> Result<RoleClaim, HeaderIssue> {
+fn conclusion(
+    path: &str,
+    header: Option<&GerberHeader>,
+    found: HeaderMatch,
+) -> Result<RoleClaim, HeaderIssue> {
     match found {
         HeaderMatch::Found { found, pos } => Ok(RoleClaim {
             source: match found.vendor {
@@ -50,6 +56,7 @@ fn conclusion(path: &str, found: HeaderMatch) -> Result<RoleClaim, HeaderIssue> 
         HeaderMatch::Undecided { reason, pos } => Err(HeaderIssue {
             reason,
             span: pos.to_span(path),
+            mixed_outline: header.is_some_and(mixed_outline),
         }),
     }
 }

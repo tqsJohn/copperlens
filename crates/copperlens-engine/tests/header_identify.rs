@@ -474,6 +474,12 @@ fn undecided_mixed_outline_film_is_explained() {
         let film = gerber(&head, &(rect(0, 0, 40, 30) + &rect(1, 1, 55, 55)));
         let out = inspect(&with(allegro_board(), [("c.art", film)]));
         assert_undecided(&out, "c.art", extra);
+        let roles = resolve_values(diags(&out, "layer_role_unknown")[0]);
+        assert!(
+            !roles.contains(&"pkg/c.art=Profile:NP"),
+            "{extra}: {roles:?}"
+        );
+        assert!(roles.contains(&"pkg/c.art=Other"), "{extra}: {roles:?}");
         assert_eq!(out["data"]["board"]["outline"], Value::Null, "{extra}");
         let missing = diags(&out, "layer_outline_missing");
         assert_eq!(missing.len(), 1, "{extra}");
