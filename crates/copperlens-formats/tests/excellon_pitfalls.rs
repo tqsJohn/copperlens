@@ -8,7 +8,7 @@ use copperlens_formats::excellon::plating::unknown_plating_diagnostic;
 use copperlens_formats::excellon::sidecar::hints_from_package;
 use copperlens_formats::excellon::{apply_hints, parse, rerank_with_geometry};
 use copperlens_model::attrs::{Attribute, FileAttribute};
-use copperlens_model::decimal::LengthUnit;
+use copperlens_model::decimal::{Decimal, LengthUnit};
 use copperlens_model::diag::{
     Candidate, Confidence, ConsequenceValue, Diagnostic, Severity, Stance,
 };
@@ -858,6 +858,34 @@ fn plating_override() {
 }
 
 #[test]
+fn holesize_diameter_is_not_reported_as_c_value() {
+    // Holesize 派生的孔径不是 C 定义：诊断不写虚构的 C 值，diameter_text（文件单位的 C 原文）为 None；
+    // 有 C 定义的 tool 不变（MAINT-001）
+    let file = source(
+        "hs-msg.drl",
+        b"M48\nINCH,TZ,00.0000\n;T01 Holesize 1. = 1.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\nT02C.0100\n%\nT01\nX001000Y001000\nT02\nX002000Y001000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_diameter_suspicious");
+    assert_eq!(
+        diag.message,
+        "T1 diameter 25400 nm from Holesize 1. is outside 0.05–10 mm; check the Holesize comment \
+         (the value is not converted automatically)"
+    );
+    assert_eq!(diag.spans[0].line, 3);
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(25_400)));
+    assert_eq!(doc.tools[&1].diameter_text, None);
+    assert_eq!(doc.tools[&2].diameter, ResultValue::Known(Nm(254_000)));
+    assert_eq!(
+        doc.tools[&2].diameter_text,
+        Some(Decimal {
+            mantissa: 100,
+            scale: 4
+        })
+    );
+}
+
+#[test]
 fn holesize_defines_selected_tool_without_c() {
     let file = source(
         "hs-noc.drl",
@@ -1321,6 +1349,33 @@ fn allegro_m00_prefixed_holesize_assigns_tools() {
     assert_eq!(known(&doc.hits)[2].tool, 2);
     // 格式本身已由 M48 头声明
     assert!(doc.format.known().is_some());
+    // 带 T 前缀的 Holesize 是该 tool 的声明：镀铜来源仍为 GeneratorComment（ARCH-002 不改变声明来源）
+    let plating: Vec<(Plating, Option<Source>, Option<&str>)> = doc
+        .tools
+        .values()
+        .map(|t| {
+            (
+                t.plating.value,
+                t.plating.source,
+                t.plating.detail.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        plating,
+        [
+            (
+                Plating::Plated,
+                Some(Source::GeneratorComment),
+                Some("allegro:Holesize")
+            ),
+            (
+                Plating::NonPlated,
+                Some(Source::GeneratorComment),
+                Some("allegro:Holesize")
+            )
+        ]
+    );
 }
 
 /// 每把 tool 的孔数（按 tool 号）。
@@ -1347,7 +1402,7 @@ fn section_candidate(diags: &[Diagnostic]) -> &Candidate {
     assert_eq!(c.confidence, Confidence::Low);
     assert!(!c.recommended);
     assert!(c.evidence.iter().all(
-        |e| e.stance == Stance::Contradicts && e.provenance.source == Source::GeneratorComment
+        |e| e.stance == Stance::Contradicts && e.provenance.source == Source::GeometryEvidence
     ));
     c
 }
@@ -1398,19 +1453,28 @@ fn m00_sections_assign_holesize_tools() {
             ResultValue::Known(Nm(3_175_000))
         ]
     );
-    let plating: Vec<(Plating, Option<&str>)> = doc
+    // 按 M00 分段推断的镀铜来源不是声明（ARCH-002）；孔径也不是 C 定义（MAINT-001）
+    let inferred = Some(Source::GeometryEvidence);
+    let plating: Vec<(Plating, Option<Source>, Option<&str>)> = doc
         .tools
         .values()
-        .map(|t| (t.plating.value, t.plating.detail.as_deref()))
+        .map(|t| {
+            (
+                t.plating.value,
+                t.plating.source,
+                t.plating.detail.as_deref(),
+            )
+        })
         .collect();
     assert_eq!(
         plating,
         [
-            (Plating::Plated, Some("allegro:Holesize+M00")),
-            (Plating::Plated, Some("allegro:Holesize+M00")),
-            (Plating::NonPlated, Some("allegro:Holesize+M00"))
+            (Plating::Plated, inferred, Some("allegro:Holesize+M00")),
+            (Plating::Plated, inferred, Some("allegro:Holesize+M00")),
+            (Plating::NonPlated, inferred, Some("allegro:Holesize+M00"))
         ]
     );
+    assert!(doc.tools.values().all(|t| t.diameter_text.is_none()));
 }
 
 #[test]

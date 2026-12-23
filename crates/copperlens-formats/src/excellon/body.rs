@@ -428,9 +428,12 @@ pub(super) struct Exec {
 /// 执行中记录的一把 tool。
 #[derive(Debug, Clone)]
 pub(super) struct ToolEntry {
-    /// 最后一次定义的孔径原文与解析结果；只被选用、从未定义时为 None。
+    /// 最后一次 C 定义的孔径原文（文件单位）与解析结果；没有 C 定义时为 None。
     pub definition: Option<(String, Result<Decimal, DecimalError>)>,
-    /// 定义时的单位（孔径按它换算；格式未定时为 None）。
+    /// 没有 C 定义时 Holesize 注释给出的孔径（D-2 / D-3）：Holesize 序号与换成 Excellon 长度单位的值
+    /// （见 `Holesize::length`）。它不是 C 原文，不进入 diameter_text 与 C 值的诊断文字。
+    pub holesize: Option<(u32, Decimal, LengthUnit)>,
+    /// C 定义时的单位（孔径按它换算；格式未定时为 None）。
     pub unit: Option<LengthUnit>,
     /// 换算后的孔径：只在格式已定且换算成功时为 Some。
     pub diameter: Option<Nm>,
@@ -657,6 +660,7 @@ impl<'p> Machine<'p> {
             number,
             ToolEntry {
                 definition: Some((raw, parsed)),
+                holesize: None,
                 unit: self.unit,
                 diameter: None,
                 pos,
@@ -675,6 +679,7 @@ impl<'p> Machine<'p> {
         let unit = self.unit;
         self.out.tools.entry(number).or_insert(ToolEntry {
             definition: None,
+            holesize: None,
             unit,
             diameter: None,
             pos,
@@ -1290,8 +1295,8 @@ impl<'p> Machine<'p> {
     /// Allegro Holesize 注释给出的孔径（D-2，带 T 前缀的记录；按 M00 分段归属时也包括不带前缀的记录，
     /// 按文件顺序分两遍）：
     /// - 第一遍（只在能解码时）：有 C 定义的 tool，记录与 C 换算为 nm 后不同即冲突；
-    /// - 第二遍：只被选用、没有 C 定义的 tool 取第一条记录作定义（不论是否解码），能解码时其后的记录与
-    ///   第一条不同即冲突。
+    /// - 第二遍：只被选用、没有 C 定义的 tool 取第一条记录的孔径（`ToolEntry::holesize`，不论是否解码），
+    ///   能解码时其后的记录与第一条不同即冲突。
     ///
     /// 冲突双方不设优先级：excellon_tool_diameter_conflict 阻断该 tool 的孔径。
     fn holesize_definitions(&mut self, decoding: bool) {
@@ -1338,18 +1343,18 @@ impl<'p> Machine<'p> {
             let (d, unit) = h.length();
             match first.get(&m) {
                 None => {
-                    let definition = Some((decimal_text(d), Ok(d)));
+                    let holesize = Some((h.index, d, unit));
                     if let Some(entry) = self.out.tools.get_mut(&m) {
-                        entry.definition = definition;
-                        entry.unit = Some(unit);
+                        entry.holesize = holesize;
                         entry.pos = hpos;
                     } else if self.out.counts.contains_key(&m) {
                         // 按分段归属、从未定义也未选用的 tool
                         self.out.tools.insert(
                             m,
                             ToolEntry {
-                                definition,
-                                unit: Some(unit),
+                                definition: None,
+                                holesize,
+                                unit: None,
                                 diameter: None,
                                 pos: hpos,
                             },
@@ -1392,48 +1397,67 @@ impl<'p> Machine<'p> {
         for (&number, tool) in self.out.tools.iter_mut() {
             let field = format!("file:{path}/tools/T{number}/diameter");
             let span = tool.pos.to_span(path);
-            let Some((raw, parsed)) = &tool.definition else {
-                let message =
-                    format!("T{number} is selected but never defined; its diameter is unknown");
-                self.out.diags.push(
-                    Diagnostic::new(ExcellonCode::ToolUndefined, message)
-                        .with_span(span)
-                        .blocking([field]),
-                );
-                continue;
-            };
-            let converted = match (parsed, tool.unit) {
-                (Err(e), _) => Err(*e),
-                (Ok(d), Some(unit)) if decoding => coord::to_nm(*d, unit).map(|nm| (nm, unit)),
-                (Ok(_), _) => continue,
-            };
-            match converted {
-                Ok((nm, unit)) => {
-                    tool.diameter = Some(nm);
-                    if nm < MIN_DIAMETER || nm > MAX_DIAMETER {
-                        let unit = match unit {
-                            LengthUnit::Mm => "mm",
-                            LengthUnit::Inch => "inch",
-                        };
-                        let message = format!(
-                            "T{number} diameter C{raw} ({unit}) is outside 0.05–10 mm; check the unit \
-                             and number format (the value is not converted automatically)"
-                        );
-                        self.out.diags.push(
+            let diag = match (&tool.definition, tool.holesize) {
+                (Some((raw, parsed)), _) => {
+                    let converted = match (parsed, tool.unit) {
+                        (Err(e), _) => Err(*e),
+                        (Ok(d), Some(unit)) if decoding => {
+                            coord::to_nm(*d, unit).map(|nm| (nm, unit))
+                        }
+                        (Ok(_), _) => continue,
+                    };
+                    match converted {
+                        Ok((nm, unit)) => {
+                            tool.diameter = Some(nm);
+                            if nm >= MIN_DIAMETER && nm <= MAX_DIAMETER {
+                                continue;
+                            }
+                            let unit = match unit {
+                                LengthUnit::Mm => "mm",
+                                LengthUnit::Inch => "inch",
+                            };
+                            let message = format!(
+                                "T{number} diameter C{raw} ({unit}) is outside 0.05–10 mm; check the \
+                                 unit and number format (the value is not converted automatically)"
+                            );
                             Diagnostic::new(ExcellonCode::ToolDiameterSuspicious, message)
-                                .with_span(span),
-                        );
+                        }
+                        Err(e) => {
+                            let message =
+                                format!("T{number} diameter C{raw} cannot be decoded: {e}");
+                            Diagnostic::new(decimal_code(e), message).blocking([field])
+                        }
                     }
                 }
-                Err(e) => {
-                    let message = format!("T{number} diameter C{raw} cannot be decoded: {e}");
-                    self.out.diags.push(
-                        Diagnostic::new(decimal_code(e), message)
-                            .with_span(span)
-                            .blocking([field]),
-                    );
+                // Holesize 自带单位：消息按 nm 与 Holesize 序号表述，不写 C 值、不提示坐标格式
+                (None, Some((index, d, unit))) if decoding => match coord::to_nm(d, unit) {
+                    Ok(nm) => {
+                        tool.diameter = Some(nm);
+                        if nm >= MIN_DIAMETER && nm <= MAX_DIAMETER {
+                            continue;
+                        }
+                        let message = format!(
+                            "T{number} diameter {} nm from Holesize {index}. is outside 0.05–10 mm; \
+                             check the Holesize comment (the value is not converted automatically)",
+                            nm.0
+                        );
+                        Diagnostic::new(ExcellonCode::ToolDiameterSuspicious, message)
+                    }
+                    Err(e) => {
+                        let message = format!(
+                            "T{number} diameter from Holesize {index}. cannot be converted to nm: {e}"
+                        );
+                        Diagnostic::new(decimal_code(e), message).blocking([field])
+                    }
+                },
+                (None, Some(_)) => continue,
+                (None, None) => {
+                    let message =
+                        format!("T{number} is selected but never defined; its diameter is unknown");
+                    Diagnostic::new(ExcellonCode::ToolUndefined, message).blocking([field])
                 }
-            }
+            };
+            self.out.diags.push(diag.with_span(span));
         }
         for ((code, _), (pos, message, count)) in std::mem::take(&mut self.notes) {
             let message = if count > 1 {
@@ -1454,19 +1478,6 @@ impl<'p> Machine<'p> {
         }
         self.out
     }
-}
-
-/// 正的 Decimal 写成十进制文本：小数部分恰为 scale 位，scale 为 0 时不写小数点。只用作 Holesize 派生定义的
-/// 原文（出现在诊断 message 中）。
-fn decimal_text(d: Decimal) -> String {
-    let digits = d.mantissa.unsigned_abs().to_string();
-    let scale = usize::try_from(d.scale).unwrap_or(usize::MAX);
-    if scale == 0 {
-        return digits;
-    }
-    let padded = format!("{digits:0>width$}", width = scale.saturating_add(1));
-    let (int, frac) = padded.split_at(padded.len() - scale);
-    format!("{int}.{frac}")
 }
 
 /// 十进制错误的诊断码（TASK-005 的映射）。
@@ -1675,15 +1686,6 @@ mod tests {
         let scan = header::scan(&lexer::lex(text), "t.drl", lexer::eof_pos(text));
         let exec = execute(&scan, None, "t.drl");
         assert_eq!(exec.sections, [1, 3]);
-    }
-
-    #[test]
-    fn decimal_text_keeps_scale() {
-        let dec = |mantissa, scale| Decimal { mantissa, scale };
-        assert_eq!(decimal_text(dec(12_000_000, 9)), "0.012000000");
-        assert_eq!(decimal_text(dec(300_000, 6)), "0.300000");
-        assert_eq!(decimal_text(dec(35_433_000, 9)), "0.035433000");
-        assert_eq!(decimal_text(dec(8, 0)), "8");
     }
 
     /// 解析一个 Excellon 文本，返回 DrillDoc.coord_decimals。

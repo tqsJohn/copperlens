@@ -275,6 +275,18 @@ fn inspect_headless_allegro_drill_recognized() {
         tools.iter().map(|t| t["hits"].clone()).collect::<Vec<_>>(),
         [json!(3), json!(2), json!(1)]
     );
+    // 按 M00 分段推断的刀具：镀铜来源是非声明来源，与文件声明可区分（ARCH-002）
+    assert_eq!(
+        tools
+            .iter()
+            .map(|t| t["plating_source"].clone())
+            .collect::<Vec<_>>(),
+        [
+            json!("geometry_evidence"),
+            json!("geometry_evidence"),
+            json!("geometry_evidence")
+        ]
+    );
     assert_eq!(out["data"]["board"]["holes"]["total_hits"], 6);
     assert_eq!(out["data"]["board"]["holes"]["counts_trusted"], true);
     let undeclared = diags(&out, "excellon_format_undeclared");

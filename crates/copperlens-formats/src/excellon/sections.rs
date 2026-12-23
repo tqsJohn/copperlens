@@ -1,7 +1,8 @@
 //! 没有选刀的 Allegro 钻孔（D-3）：按 M00 懒分段的孔数与 Holesize Quantity 逐段相等时，第 n 段归第 n 条
 //! Holesize 的 tool（有 T 前缀时为其刀号，否则为序号 n）。这是约定加文件内自校验的推断，不是声明。
 //!
-//! 全组守卫（任一条不成立即不归属，excellon_tool_change_missing 保留，附一个 Low、不推荐的候选与原因）：
+//! 全组守卫（任一条不成立即不归属，excellon_tool_change_missing 保留，附一个 Low、不推荐的候选，原因作为
+//! 反对证据，来源为 Source::GeometryEvidence：它们是文件内容的印证，不是声明）：
 //! - G1 文件没有任何选刀（`T<n>` 或体中的内联定义）；
 //! - G2 Holesize 序号按文件顺序恰为 1..k；
 //! - G3 T 前缀要么全无，要么全有且互不相同；
@@ -157,7 +158,7 @@ pub(super) fn assign(scan: &Scan<'_>, pre: &Exec, path: &str) -> Assignment {
         .map(|(span, detail)| Evidence {
             stance: Stance::Contradicts,
             provenance: Provenance {
-                source: Source::GeneratorComment,
+                source: Source::GeometryEvidence,
                 span: Some(span),
                 detail: Some(detail),
             },

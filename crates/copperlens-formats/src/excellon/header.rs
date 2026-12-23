@@ -114,7 +114,8 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
 }
 
 /// D-3：在同一扫描结果上做一次只计数的执行，按全组守卫决定 M00 分段是否归属 Holesize 的 tool。归属时
-/// 不带 T 前缀的记录给出该 tool 的镀铜（detail "allegro:Holesize+M00"），并出 Info 诊断标明是推断。
+/// 不带 T 前缀的记录给出该 tool 的镀铜：来源标为推断（Source::GeometryEvidence，不是声明；detail
+/// "allegro:Holesize+M00"），并出 Info 诊断标明是推断。
 fn assign_sections(out: &mut Scan<'_>, path: &str) {
     let pre = body::execute(out, None, path);
     match sections::assign(out, &pre, path) {
@@ -126,7 +127,7 @@ fn assign_sections(out: &mut Scan<'_>, path: &str) {
                     out.claims.push(PlatingClaim {
                         tool: Some(tool),
                         value: h.plating,
-                        source: Source::GeneratorComment,
+                        source: Source::GeometryEvidence,
                         detail: "allegro:Holesize+M00",
                         pos,
                     });
