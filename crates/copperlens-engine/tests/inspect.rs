@@ -257,6 +257,42 @@ fn inspect_headless_drill_blocked() {
 }
 
 #[test]
+fn inspect_headless_allegro_drill_recognized() {
+    let input = fixture("handwritten/excellon/allegro-headless.drl");
+    let out = inspect(std::slice::from_ref(&input));
+    let text = inspect_text(&[input], &[]);
+    assert!(diags(&out, "ingest_suspected_drill").is_empty());
+    assert!(diags(&out, "ingest_unrecognized_file").is_empty());
+    assert_eq!(out["data"]["files"][0]["format"], "excellon");
+    let tools = layer(&out, "allegro-headless.drl")["drill"]["tools"]
+        .as_array()
+        .expect("tools");
+    assert_eq!(
+        tools.iter().map(|t| t["tool"].clone()).collect::<Vec<_>>(),
+        [json!("T01"), json!("T02"), json!("T03")]
+    );
+    assert_eq!(
+        tools.iter().map(|t| t["hits"].clone()).collect::<Vec<_>>(),
+        [json!(3), json!(2), json!(1)]
+    );
+    assert_eq!(out["data"]["board"]["holes"]["total_hits"], 6);
+    assert_eq!(out["data"]["board"]["holes"]["counts_trusted"], true);
+    let undeclared = diags(&out, "excellon_format_undeclared");
+    assert_eq!(undeclared.len(), 1);
+    assert!(undeclared[0]["chosen"].is_null());
+    assert!(undeclared[0]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .all(|c| c["recommended"] != true));
+    assert_eq!(
+        diags(&out, "excellon_tools_inferred_from_sections").len(),
+        1
+    );
+    assert!(!text.contains("demo-board") && !text.contains("Tolerance"));
+}
+
+#[test]
 fn inspect_ipneg_blocked_image_polarity() {
     let out = inspect(&[fixture("handwritten/negative/gerber-ipneg.gbr")]);
     assert_eq!(out["status"], "blocked");

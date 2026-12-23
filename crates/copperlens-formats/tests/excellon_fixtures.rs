@@ -158,6 +158,7 @@ fn importer_kind_and_sniff() {
         "generated/excellon/metric-tz-header.drl",
         "generated/excellon/kicad-style-x2comment.drl",
         HEADLESS,
+        "handwritten/excellon/allegro-headless.drl",
     ] {
         assert!(ExcellonImporter::sniff(&fixture(rel).bytes), "{rel}");
     }
