@@ -1078,12 +1078,12 @@ fn inspect_pkg(files: &[(&str, &str)]) -> Value {
     inspect(&[root])
 }
 
-/// 同一目录内主干同名的 Excellon 已给出同一批孔：只凭扩展名命中的 .DRL 是它的副本，不算疑似。
+/// 同一目录内主干同名的 .TXT 已给出同一批孔（Altium）：只凭扩展名命中的 .DRL 是它的副本，不算疑似。
 #[test]
 fn suspected_drill_skips_companion_copy() {
     let cases: [&[(&str, &str)]; 4] = [
         &[("Board.TXT", READABLE_DRILL), ("Board.DRL", BINARY_DRILL)],
-        &[("board.txt", READABLE_DRILL), ("BOARD.DRL", BINARY_DRILL)],
+        &[("board.txt", READABLE_DRILL), ("BOARD.drl", BINARY_DRILL)],
         &[
             ("nc/Board.TXT", READABLE_DRILL),
             ("nc/Board.DRL", BINARY_DRILL),
@@ -1154,11 +1154,11 @@ fn suspected_drill_companion_without_holes_does_not_exempt() {
     }
 }
 
-/// 主干或目录不同、同名文件不是 Excellon、内容判据命中：仍为疑似。
+/// 主干或目录不同、同名文件不是 Excellon、内容判据命中、扩展名不是 .TXT 配 .DRL：仍为疑似。
 #[test]
 fn suspected_drill_companion_rule_is_narrow() {
     let copper = gerber(&["%TF.FileFunction,Copper,L1,Top*%"], &[(1_000_000, 0)]);
-    let cases: [(&[(&str, &str)], &str); 5] = [
+    let cases: [(&[(&str, &str)], &str); 8] = [
         (
             &[("Board.TXT", READABLE_DRILL), ("Other.DRL", BINARY_DRILL)],
             "pkg/Other.DRL",
@@ -1181,6 +1181,18 @@ fn suspected_drill_companion_rule_is_narrow() {
         (
             &[("Board.TXT", READABLE_DRILL), ("Board.DRL", TOOLLESS_DRILL)],
             "pkg/Board.DRL",
+        ),
+        (
+            &[("B.drl", READABLE_DRILL), ("B.rou", BINARY_DRILL)],
+            "pkg/B.rou",
+        ),
+        (
+            &[("B.xln", READABLE_DRILL), ("B.drl", BINARY_DRILL)],
+            "pkg/B.drl",
+        ),
+        (
+            &[("B.TXT", READABLE_DRILL), ("B.rou", BINARY_DRILL)],
+            "pkg/B.rou",
         ),
     ];
     for (files, path) in cases {
