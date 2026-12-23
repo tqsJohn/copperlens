@@ -764,7 +764,7 @@ impl Interp<'_> {
                 break;
             }
             match token {
-                Token::Comment { pos, canonical } => {
+                Token::Comment { pos, canonical, .. } => {
                     if !canonical {
                         self.variant(*pos, "comment code is not written as G04");
                     }

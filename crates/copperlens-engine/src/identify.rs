@@ -11,13 +11,19 @@
 //! | 0 | user_override（layer_role 覆盖） | high |
 //! | 1 | x2_attribute / x2_comment / xnc_attribute | high |
 //! | 2 | gbrjob | high |
-//! | 3 | naming_rule（Exact） | medium |
-//! | 4 | naming_rule（Weak） | low |
+//! | 3 | g04_metadata（Allegro 文件头）、naming_rule（Exact） | medium |
+//! | 4 | naming_rule（Weak，含 PADS 文件名） | low |
+//!
+//! Allegro 与 PADS 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明一起
+//! 传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。这类
+//! 来源的铜层没有工具声明的总数可核对，另由 [`open_stack_diag`] 检查全部输入是否都已识别，以及 gbrjob
+//! 声明的铜层是否都在。
 //!
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
 //! 两条声明相容 = role 相同，且 copper_index、plating 相同或至少一方未给出（None）：
-//! 文件名规则不知道底层铜的序号，"B_Cu" 不应与 X2 的 `Copper,L2,Bot` 冲突。
+//! 文件名规则不知道底层铜的序号，"B_Cu" 不应与 X2 的 `Copper,L2,Bot` 冲突。例外：文件头已认定板框时，
+//! 文件名 GM<n> 的 Other 只说明是机械层，不与之矛盾。
 //!
 //! 板框回退（[`identify_layers_with_job`]，job_has_size = false）：输入至少两个层文件（与
 //! inspect 板框的单文件豁免一致）、全板没有 Profile 层、恰好一个 Gerber 层命中
@@ -28,23 +34,26 @@
 //!
 //! 唯一的 GM<n>（n ≥ 2）只有在几何上闭合并包住全部铜时才被推断为 Profile，由 `load_board` 在
 //! 各层解析之后调用（条件见 [`crate::outline_infer`]）；提升方式与 GM1 相同，追加的声明来源为
-//! geometry_evidence。
+//! geometry_evidence。没有任何声明的 DesignSpark Board Outline 文件也由该模块推断，采用的是文件名
+//! 声明，另追加一条 geometry_evidence 佐证。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_model::attrs::FileAttribute;
+use copperlens_model::board::{BoardLayer, LayerContent};
 use copperlens_model::diag::{
     assign_ids, sort_diagnostics, Candidate, Confidence, DiagId, Diagnostic, Evidence, LayerCode,
-    ResolveArg, Stance,
+    ResolveArg, Stance, DIAG_OUTPUTS_LISTED_MAX,
 };
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::{
-    parse_file_function, parse_layer_role_override, FileFunction, LayerIdentity, LayerRole,
-    RoleClaim,
+    parse_file_function, parse_layer_role_override, FileFunction, FileFunctionError, LayerIdentity,
+    LayerRole, RoleClaim,
 };
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
-use copperlens_naming::{classify, outline_fallback, NamingMatch, Strength};
+use copperlens_naming::allegro::MIXED_OUTLINE_RULE;
+use copperlens_naming::{classify, mechanical_layer, outline_fallback, NamingMatch, Strength};
 
 /// 消歧参数名。
 const LAYER_ROLE: &str = "layer_role";
@@ -67,17 +76,33 @@ const GERBER_EXAMPLES: [&str; 9] = [
 ];
 const EXCELLON_EXAMPLES: [&str; 2] = ["Plated:1:2:PTH", "NonPlated:1:2:NPTH"];
 
-/// 一个待识别的层：文件 path、嗅探格式与调用方收集的声明（X2 / XNC 属性与 gbrjob）。
+/// 文件头表明了生成器，但不能确定层角色。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderIssue {
+    /// 英文的原因，不含文件头原文。
+    pub reason: &'static str,
+    /// 相关的文件头注释。
+    pub span: Span,
+    /// 底片混有板框与其他内容，不得建议声明为 Profile（见 `copperlens_naming::allegro::mixed_outline`）。
+    pub mixed_outline: bool,
+}
+
+/// 一个待识别的层：文件 path、嗅探格式与调用方收集的声明（X2 / XNC 属性、gbrjob 与文件头）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentifyInput {
     pub path: String,
     pub format: FormatKind,
     pub claims: Vec<RoleClaim>,
+    /// 没有任何声明时，用它说明角色未知的原因。
+    pub header_issue: Option<HeaderIssue>,
 }
 
 /// 取文件属性中的 `.FileFunction`，每条转为一个 RoleClaim；来源沿用属性的 source
 /// （x2_attribute / x2_comment / xnc_attribute），span 指向属性所在位置。
-/// 不合法的值不产生 claim，改出 layer_file_function_invalid。
+///
+/// 最后一个字段末尾的空格不计：DesignSpark 在结尾的 `*` 之前加空格，而合法值都不以空格结尾，去掉后
+/// 没有第二种读法。detail 为去掉空格后的值，属性原文不变。
+/// 不合法的值不产生 claim，改出 layer_file_function_invalid（消息中为属性原文）。
 pub fn claims_from_file_attrs(
     path: &str,
     attrs: &[FileAttribute],
@@ -85,7 +110,10 @@ pub fn claims_from_file_attrs(
     let mut claims = Vec::new();
     let mut diags = Vec::new();
     for attr in attrs.iter().filter(|a| a.name == ".FileFunction") {
-        let fields: Vec<&str> = attr.fields.iter().map(String::as_str).collect();
+        let mut fields: Vec<&str> = attr.fields.iter().map(String::as_str).collect();
+        if let Some(last) = fields.last_mut() {
+            *last = last.trim_end_matches(' ');
+        }
         let span = attr.pos.to_span(path);
         match parse_file_function(&fields) {
             Ok(function) => claims.push(declared_claim(
@@ -94,13 +122,19 @@ pub fn claims_from_file_attrs(
                 fields.join(","),
                 Some(span),
             )),
-            Err(err) => diags.push(
-                Diagnostic::new(
-                    LayerCode::FileFunctionInvalid,
-                    format!(".FileFunction attribute ignored: {err}"),
-                )
-                .with_span(span),
-            ),
+            Err(err) => {
+                let err = FileFunctionError {
+                    value: attr.fields.join(","),
+                    ..err
+                };
+                diags.push(
+                    Diagnostic::new(
+                        LayerCode::FileFunctionInvalid,
+                        format!(".FileFunction attribute ignored: {err}"),
+                    )
+                    .with_span(span),
+                );
+            }
         }
     }
     finish(&mut diags);
@@ -270,7 +304,11 @@ fn identify_one(
     claims.sort_by_key(tier);
 
     let Some(first) = claims.first() else {
-        diags.push(unknown_diag(path, input.format));
+        diags.push(unknown_diag(
+            path,
+            input.format,
+            input.header_issue.as_ref(),
+        ));
         return LayerIdentity {
             role: ResultValue::Known(LayerRole::Unknown),
             copper_index: None,
@@ -288,9 +326,13 @@ fn identify_one(
     let mut adopted = RoleValue::of(first);
     let mut ambiguous = false;
     let mut conflicted = false;
+    // 文件头已认定板框时，GM<n> 的 Other 只说明是机械层，不与之矛盾
+    let mechanical_outline = first.source == Source::G04Metadata
+        && first.role == LayerRole::Profile
+        && mechanical_layer(path).is_some();
     for claim in &claims {
         let value = RoleValue::of(claim);
-        if adopted.compatible(value) {
+        if adopted.compatible(value) || mechanical_outline && claim.role == LayerRole::Other {
             adopted.absorb(value);
         } else if tier(claim) == decisive_tier {
             ambiguous = true;
@@ -381,7 +423,7 @@ fn tier(claim: &RoleClaim) -> u8 {
         Source::UserOverride => 0,
         Source::X2Attribute | Source::X2Comment | Source::XncAttribute => 1,
         Source::Gbrjob => 2,
-        // 文件名规则；其他来源在层识别中只是启发式线索（S1 不产生），与之同级
+        // 文件名规则与 Allegro 文件头；其他来源在层识别中只是启发式线索，与之同级
         Source::NamingRule
         | Source::StandardHeader
         | Source::GeneratorComment
@@ -464,7 +506,7 @@ fn naming_claims(path: &str, format: FormatKind) -> Vec<RoleClaim> {
         .collect()
 }
 
-fn naming_claim(found: NamingMatch) -> RoleClaim {
+pub(crate) fn naming_claim(found: NamingMatch) -> RoleClaim {
     RoleClaim {
         source: Source::NamingRule,
         role: found.role,
@@ -513,38 +555,79 @@ fn promote_outline_fallback(
         claim.role.as_str(),
         claim.detail
     );
-    diags.push(adopt_outline(&inputs[index].path, identity, claim, message));
+    diags.push(adopt_outline(
+        &inputs[index].path,
+        identity,
+        claim,
+        None,
+        message,
+    ));
 }
 
 /// 把已由几何证明闭合并包住全部铜的唯一 GM<n>（n ≥ 2）层提升为推断的 Profile，返回对应的诊断。
 /// 条件由 [`crate::outline_infer`] 判断。
 pub(crate) fn infer_mechanical_outline(path: &str, identity: &mut LayerIdentity) -> Diagnostic {
-    let claim = RoleClaim {
-        source: Source::GeometryEvidence,
-        role: LayerRole::Profile,
-        copper_index: None,
-        plating: None,
-        detail: "closed_outline_encloses_copper".to_owned(),
-        span: None,
-        weak: true,
-    };
     adopt_outline(
         path,
         identity,
-        claim,
+        geometry_claim("closed_outline_encloses_copper"),
+        None,
         "no layer is identified as Profile and no gbrjob declares the board size: adopted the only Altium mechanical layer (GM<n>) as an inferred board outline because it is closed and encloses all copper".to_owned(),
     )
 }
 
+/// 把已由几何证明闭合并包住全部可测铜层的 DesignSpark Board Outline 文件提升为推断的 Profile，返回
+/// 对应的诊断。claim 为文件名声明；copper 为铜层总数，unchecked 为其中没有检查的层。条件由
+/// [`crate::outline_infer`] 判断。
+pub(crate) fn infer_board_outline(
+    path: &str,
+    identity: &mut LayerIdentity,
+    claim: RoleClaim,
+    copper: usize,
+    unchecked: &[&str],
+) -> Diagnostic {
+    let mut message = format!(
+        "no layer is identified as Profile and no gbrjob declares the board size: adopted the \
+         DesignSpark Board Outline file as an inferred board outline because it is closed and \
+         encloses the copper of every checked layer ({} of {copper} copper layers checked)",
+        copper - unchecked.len()
+    );
+    if !unchecked.is_empty() {
+        message.push_str(&format!(
+            "; {} copper layers were not checked because their geometry is unknown, negative, \
+             invalid or truncated: {}",
+            unchecked.len(),
+            listed(unchecked)
+        ));
+    }
+    let support = geometry_claim("closed_outline_encloses_known_copper");
+    adopt_outline(path, identity, claim, Some(support), message)
+}
+
+/// 几何证明给出的 Profile 声明。
+fn geometry_claim(detail: &str) -> RoleClaim {
+    RoleClaim {
+        source: Source::GeometryEvidence,
+        role: LayerRole::Profile,
+        copper_index: None,
+        plating: None,
+        detail: detail.to_owned(),
+        span: None,
+        weak: true,
+    }
+}
+
 /// 按推断声明 claim（weak，role 为 Profile）提升一层，返回以 message 说明的 layer_role_conflict。
 ///
-/// claim 追加到末尾：它是 tier 4，排在 tier 3 的 altium:GM<n> 之后，claims 仍按优先级排列。诊断
-/// 采用该声明；它不是声明类来源，chosen 为 null。resolve_with 在确认推断（Profile:NP）之外另给一条
-/// 拒绝推断的 Other（只在此处追加，不改 synthesized_value，以免影响其他冲突诊断）。
+/// claim 追加到末尾：它是 tier 4，排在 tier 3 的 altium:GM<n> 之后，claims 仍按优先级排列；support
+/// 为同级的佐证，排在 claim 之后。诊断采用 claim；它不是声明类来源，chosen 为 null。resolve_with 在
+/// 确认推断（Profile:NP）之外另给一条拒绝推断的 Other（只在此处追加，不改 synthesized_value，以免影响
+/// 其他冲突诊断）。
 fn adopt_outline(
     path: &str,
     identity: &mut LayerIdentity,
     claim: RoleClaim,
+    support: Option<RoleClaim>,
     message: String,
 ) -> Diagnostic {
     let adopted = RoleValue::of(&claim);
@@ -557,6 +640,7 @@ fn adopt_outline(
     identity.conflicted = true;
     identity.inferred = true;
     identity.claims.push(claim);
+    identity.claims.extend(support);
     let mut diag = conflict_diag(path, &identity.claims, adopted)
         .with_resolve(ResolveArg::file_override(LAYER_ROLE, path, "Other"));
     diag.message = message;
@@ -593,18 +677,29 @@ fn blocking_ids(diags: &[Diagnostic], output: &str) -> Vec<DiagId> {
         .collect()
 }
 
-fn unknown_diag(path: &str, format: FormatKind) -> Diagnostic {
+fn unknown_diag(path: &str, format: FormatKind, issue: Option<&HeaderIssue>) -> Diagnostic {
     let examples: &[&str] = match format {
         FormatKind::Gerber => &GERBER_EXAMPLES,
         FormatKind::Excellon => &EXCELLON_EXAMPLES,
         FormatKind::GbrJob => &[],
     };
-    examples.iter().fold(
-        Diagnostic::new(
-            LayerCode::RoleUnknown,
-            "no X2 attribute, gbrjob entry or file name rule identifies the layer role",
-        )
-        .with_span(file_span(path)),
+    let (message, span) = match issue {
+        Some(issue) => (
+            format!("{}; declare the layer with layer_role", issue.reason),
+            issue.span.clone(),
+        ),
+        None => (
+            "no X2 attribute, gbrjob entry or file name rule identifies the layer role".to_owned(),
+            file_span(path),
+        ),
+    };
+    let mixed_outline = issue.is_some_and(|issue| issue.mixed_outline);
+    let examples = examples.iter().map(|&value| match value {
+        "Profile:NP" if mixed_outline => "Other",
+        _ => value,
+    });
+    examples.fold(
+        Diagnostic::new(LayerCode::RoleUnknown, message).with_span(span),
         |diag, value| diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, value)),
     )
 }
@@ -630,6 +725,7 @@ fn ambiguous_diag(path: &str, claims: &[RoleClaim], decisive_tier: u8) -> Diagno
         .with_span(file_span(path))
         .blocking([role_output(path)]),
         path,
+        claims,
         candidates,
     )
 }
@@ -657,6 +753,7 @@ fn conflict_diag(path: &str, claims: &[RoleClaim], adopted: RoleValue) -> Diagno
         )
         .with_span(file_span(path)),
         path,
+        claims,
         candidates,
     );
     // D-EXEC-1：chosen 只能来自声明类来源（X2 / XNC / user_override）；决定层是 gbrjob 或
@@ -670,8 +767,24 @@ fn conflict_diag(path: &str, claims: &[RoleClaim], adopted: RoleValue) -> Diagno
 }
 
 /// 写入候选，并为每个能写成 layer_role 值的候选追加一条 resolve_with（值去重）。
-fn with_resolves(diag: Diagnostic, path: &str, candidates: Vec<Candidate>) -> Diagnostic {
+///
+/// claims 中有混合板框底片时，它的范围不是板框尺寸：不建议声明为 Profile，另建议确认为 Other。
+fn with_resolves(
+    diag: Diagnostic,
+    path: &str,
+    claims: &[RoleClaim],
+    mut candidates: Vec<Candidate>,
+) -> Diagnostic {
     let mut values: Vec<String> = Vec::new();
+    if claims.iter().any(is_mixed_outline) {
+        let profile = LayerRole::Profile.as_str();
+        for candidate in &mut candidates {
+            if candidate.interpretation["role"] == profile {
+                candidate.interpretation.remove(LAYER_ROLE);
+            }
+        }
+        values.push("Other".to_owned());
+    }
     for value in candidates
         .iter()
         .filter_map(|c| c.interpretation.get(LAYER_ROLE))
@@ -685,6 +798,11 @@ fn with_resolves(diag: Diagnostic, path: &str, candidates: Vec<Candidate>) -> Di
         .fold(diag.with_candidates(candidates), |diag, value| {
             diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, value))
         })
+}
+
+/// Allegro 文件头表明板框与其他内容画在同一张底片上。
+fn is_mixed_outline(claim: &RoleClaim) -> bool {
+    claim.source == Source::G04Metadata && claim.detail.ends_with(MIXED_OUTLINE_RULE)
 }
 
 /// 按值完全相同分组，组的顺序为首次出现的顺序。
@@ -867,6 +985,82 @@ fn stackup_diag(missing_index: &[&str], duplicated: &[&str]) -> Diagnostic {
             |diag, path| diag.with_span(file_span(path)),
         )
         .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT])
+}
+
+/// 叠层闭合检查：有铜层的角色取自 Allegro 文件头或弱文件名规则，而输入中还有角色未知的 Gerber 层，没有
+/// 成为层、可能是铜的文件 unseen，或声明的铜层与识别出的对不上的 gbrjob jobs 时，识别出的铜层可能不全：
+/// 返回阻断叠层与铜层数的 layer_stackup_order_unknown。铜层都由 X2、gbrjob 等声明时不检查。
+///
+/// 弱规则中只有 PADS 会走到这里：GP<n> 没有序号，叠层已由 [`stack_order`] 阻断。
+pub(crate) fn open_stack_diag(
+    layers: &[BoardLayer],
+    unseen: &[&str],
+    jobs: &[&str],
+) -> Option<Diagnostic> {
+    let mut copper = layers
+        .iter()
+        .map(|l| &l.identity)
+        .filter(|i| i.role.known().is_some_and(|r| r.is_copper()));
+    let unconfirmed = copper.any(|i| match i.source {
+        Some(Source::G04Metadata) => true,
+        Some(Source::NamingRule) => i.confidence == Confidence::Low,
+        _ => false,
+    });
+    if !unconfirmed {
+        return None;
+    }
+    let unknown = layers.iter().filter(|l| {
+        matches!(l.content, LayerContent::Gerber(_))
+            && l.identity.role == ResultValue::Known(LayerRole::Unknown)
+    });
+    let paths: BTreeSet<&str> = unknown
+        .map(|l| l.path.as_str())
+        .chain(unseen.iter().copied())
+        .collect();
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let mut reasons = Vec::new();
+    if !paths.is_empty() {
+        reasons.push(format!(
+            "these files may be further copper layers: {}; declare each layer with layer_role, \
+             and export again or remove every file that is not recognized",
+            listed(&paths)
+        ));
+    }
+    if !jobs.is_empty() {
+        reasons.push(format!(
+            "these gbrjob files declare copper layers that do not match the identified ones: {}; \
+             add the missing layers or remove the gbrjob files",
+            listed(jobs)
+        ));
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    let message = format!(
+        "copper stack order is unknown: the copper layers are identified only by Allegro file \
+         headers or PADS file names, and {}",
+        reasons.join("; ")
+    );
+    Some(
+        paths
+            .iter()
+            .chain(jobs)
+            .fold(
+                Diagnostic::new(LayerCode::StackupOrderUnknown, message),
+                |diag, path| diag.with_span(file_span(path)),
+            )
+            .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT]),
+    )
+}
+
+/// 前 [`DIAG_OUTPUTS_LISTED_MAX`] 个 path 以 ", " 连接，超出时追加 " and N more"。
+pub(crate) fn listed(paths: &[&str]) -> String {
+    let shown = &paths[..paths.len().min(DIAG_OUTPUTS_LISTED_MAX)];
+    let mut text = shown.join(", ");
+    if paths.len() > shown.len() {
+        text.push_str(&format!(" and {} more", paths.len() - shown.len()));
+    }
+    text
 }
 
 /// 叠层位置排名；role 被阻断的层与 unknown 同列最后。

@@ -370,8 +370,9 @@ fn positive_int(text: &str) -> Option<u32> {
 /// 一个来源对层角色的声明。
 ///
 /// detail 约定：X2 / XNC / gbrjob 来源为 `.FileFunction` 原文（逗号分隔），user_override 为
-/// 覆盖值原文（冒号分隔），naming_rule 为 `"<vendor>:<rule>"`。weak 为 true 表示弱规则
-/// （例如含义因人而异的扩展名）。
+/// 覆盖值原文（冒号分隔），naming_rule 与 g04_metadata 为 `"<vendor>:<rule>"`（如 `kicad:F_Cu`、
+/// `allegro:ETCH/TOP`），规则名是固定文本，不含文件头原文。weak 为 true 表示弱规则（例如含义因人而异的
+/// 扩展名）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleClaim {
     pub source: Source,
@@ -393,7 +394,9 @@ pub struct RoleClaim {
 /// source / detail / confidence 取自追加在 claims 末尾、优先级最低的回退声明（naming_rule、
 /// confidence low、conflicted 为 true），不是 claims[0]，且 inferred 为 true。唯一的 GM<n>（n ≥ 2）层
 /// 闭合并包住全部铜时同样提升（见 `copperlens_engine::outline_infer`），追加的声明来源为
-/// geometry_evidence。
+/// geometry_evidence。没有任何声明的 DesignSpark Board Outline 文件闭合并包住全部可测的铜层时也同样
+/// 提升：source / detail 取自文件名声明（naming_rule、`designspark:Board Outline`），其后另有一条
+/// geometry_evidence 佐证。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LayerIdentity {
     pub role: ResultValue<LayerRole>,

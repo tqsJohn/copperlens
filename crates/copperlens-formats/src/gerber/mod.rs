@@ -45,11 +45,17 @@ mod macro_parse;
 pub mod overrides;
 
 use copperlens_model::diag::{assign_ids, sort_diagnostics, DiagId, Diagnostic};
-use copperlens_model::graphics::GerberDoc;
+use copperlens_model::graphics::{GerberDoc, GerberHeader, HeaderComment};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, SourceFile};
 
 use crate::importer::Importer;
+
+use self::lexer::Token;
+
+/// 文件头注释的条数上限与每条的字节数上限：超出即 [`GerberHeader::truncated`]。
+const HEADER_COMMENTS_MAX: usize = 256;
+const HEADER_COMMENT_BYTES_MAX: usize = 256;
 
 /// 解析一个 Gerber 文件。
 ///
@@ -73,11 +79,49 @@ pub fn parse(
         image_polarity: resolve(out.image_polarity, &keys.image_polarity, &diags),
         file_polarity: out.file_polarity,
         file_attrs: out.file_attrs,
+        header: header(&tokens),
         attrs: out.attrs,
         geometry: resolve(out.stream, &keys.geometry, &diags),
         stats: out.stats,
     };
     (Some(doc), diags)
+}
+
+/// 第一条非空命令或扩展块之前的普通 G04 注释。空命令（`*`）、空注释与 `#@!` 属性注释既不收入也不
+/// 结束文件头；文本删除 CR / LF 后按 UTF-8 有损解码，并去掉两端的 ASCII 空白。
+fn header(tokens: &[Token<'_>]) -> GerberHeader {
+    let mut header = GerberHeader::default();
+    for token in tokens {
+        let (text, pos) = match token {
+            Token::Comment { text, pos, .. } => (*text, *pos),
+            Token::X2Comment { .. } => continue,
+            Token::Word(word) if word.text.is_empty() => continue,
+            Token::Word(_) | Token::Extended { .. } => break,
+        };
+        let joined: Vec<u8> = text
+            .iter()
+            .copied()
+            .filter(|b| !matches!(b, b'\r' | b'\n'))
+            .collect();
+        let decoded = String::from_utf8_lossy(&joined);
+        let text = decoded.trim_matches(|c: char| c.is_ascii_whitespace());
+        if text.is_empty() {
+            continue;
+        }
+        if header.comments.len() == HEADER_COMMENTS_MAX {
+            header.truncated = true;
+            break;
+        }
+        if text.len() > HEADER_COMMENT_BYTES_MAX {
+            header.truncated = true;
+            continue;
+        }
+        header.comments.push(HeaderComment {
+            text: text.to_owned(),
+            pos,
+        });
+    }
+    header
 }
 
 /// 有诊断阻断 key 时为 Blocked（这些诊断的 id，按诊断顺序），否则为 Known(value)。

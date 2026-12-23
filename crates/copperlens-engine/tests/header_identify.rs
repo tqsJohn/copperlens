@@ -1,0 +1,1462 @@
+//! 由文件头识别层的端到端测试：X2 层属性末尾的空格，Allegro 识别记录，PADS 文件头加文件名，叠层
+//! 闭合检查，DesignSpark 的 Board Outline 推断，以及文件头原文不进入输出。输入全部为合成文本，写入临时目录；Allegro 底片的文件名与层
+//! 无关，只能由文件头识别。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use copperlens_engine::load::load_board;
+use copperlens_engine::{audit, diff, inspect, measure, query, render};
+use copperlens_model::source::FileOverride;
+use copperlens_spec::envelope::success_json;
+use copperlens_spec::request::{
+    AuditCheck, AuditParams, AuditRequest, DiffRequest, EdgeType, InspectRequest, MeasureKind,
+    MeasureRequest, ProfileId, QueryRequest, RenderFormat, RenderRequest, Side,
+};
+use serde_json::{json, Value};
+
+/// 一个包：(包内文件名, 文本)。
+type Files = Vec<(String, String)>;
+
+/// 单位 mm、4.6 格式（坐标即 nm）；D10 画线，D11 为焊盘。
+const SETUP: &str = "%FSLAX46Y46*%\n%MOMM*%\nG75*\n%ADD10C,0.1*%\n%ADD11C,1.0*%\n%LPD*%\nG01*\n";
+
+/// 文件头 head 之后为 [`SETUP`] 与 body。
+fn gerber(head: &str, body: &str) -> String {
+    format!("{head}{SETUP}{body}M02*\n")
+}
+
+/// (x, y) mm 处的一个焊盘。
+fn pad(x: u32, y: u32) -> String {
+    format!("D11*\nX{x}000000Y{y}000000D03*\n")
+}
+
+/// 从 (x0, y0) 到 (x1, y1) mm 的闭合矩形描边。
+fn rect(x0: u32, y0: u32, x1: u32, y1: u32) -> String {
+    let point = |x: u32, y: u32, op: &str| format!("X{x}000000Y{y}000000{op}*\n");
+    [
+        "D10*\n".to_owned(),
+        point(x0, y0, "D02"),
+        point(x1, y0, "D01"),
+        point(x1, y1, "D01"),
+        point(x0, y1, "D01"),
+        point(x0, y0, "D01"),
+    ]
+    .concat()
+}
+
+const BEGIN: &str = "G04 ================== begin FILE IDENTIFICATION RECORD ==================*\n";
+const END: &str = "G04 ================== end FILE IDENTIFICATION RECORD ====================*\n";
+const MODE: &str = "G04 Mode:             Positive*\n";
+const ORIGIN: &str = "G04 File Origin:  Cadence Allegro 17.4-S000*\n";
+
+/// Allegro 底片的文件头，layers 为各 Layer 行的内容。
+fn allegro_head(layers: &[&str]) -> String {
+    let layers: String = layers
+        .iter()
+        .map(|l| format!("G04 Layer:  {l}*\n"))
+        .collect();
+    format!(
+        "{BEGIN}G04 Layout Name:  D:\\proj\\leak-marker\\x.brd*\nG04 Film Name:    leak-film*\n\
+         {ORIGIN}G04 *\n{layers}G04 *\nG04 Mirror:           No*\n{MODE}{END}"
+    )
+}
+
+/// 导体名为 sub 的 Allegro 铜层，另带板框与图框内容；焊盘在 (x, 5) mm。
+fn etch(sub: &str, x: u32) -> String {
+    let [etch, pin, via] = ["ETCH", "PIN", "VIA CLASS"].map(|class| format!("{class}/{sub}"));
+    let layers = [
+        "DRAWING FORMAT/TITLE_BLOCK",
+        "BOARD GEOMETRY/OUTLINE",
+        &via,
+        &pin,
+        &etch,
+    ];
+    gerber(&allegro_head(&layers), &pad(x, 5))
+}
+
+/// Allegro 两层板：a.art 为顶层，b.art 为底层。
+fn allegro_board() -> Files {
+    files([("a.art", etch("TOP", 1)), ("b.art", etch("BOTTOM", 2))])
+}
+
+/// 内层导体名为 inner 的 Allegro 板：a.art 为顶层，z.art 为底层，内层依次为 m0.art、m1.art……
+fn allegro_stack(inner: &[&str]) -> Files {
+    let mut all = files([("a.art", etch("TOP", 1)), ("z.art", etch("BOTTOM", 2))]);
+    for (i, sub) in (3..).zip(inner) {
+        all.push((format!("m{}.art", i - 3), etch(sub, i)));
+    }
+    all
+}
+
+/// PADS 的文件，焊盘在 (x, 5) mm。
+fn pads(x: u32) -> String {
+    gerber(
+        "*\n*\nG04 PADS 9.5 Build Number: 000000 generated Gerber (RS-274-X) file*\nG04 PC Version=2.1*\n*\n",
+        &pad(x, 5),
+    )
+}
+
+/// PADS 两层板的两个铜层。
+fn pads_board() -> Files {
+    files([("01_top.pho", pads(1)), ("bottom.pho", pads(2))])
+}
+
+const DESIGNSPARK: &str =
+    "G04 DesignSpark PCB Gerber Version 0.0 Build 0000*\nG04 #@! TF.Part,Single*\n";
+
+/// DesignSpark 的文件；function 为空时没有 FileFunction。
+fn designspark(function: &str, body: &str) -> String {
+    let attribute = match function {
+        "" => String::new(),
+        _ => format!("G04 #@! TF.FileFunction,{function} *\n"),
+    };
+    gerber(&format!("{DESIGNSPARK}{attribute}"), body)
+}
+
+const TOP: &str = "x - Top Copper.gbr";
+const BOTTOM: &str = "x - Bottom Copper.gbr";
+const EDGE: &str = "x - Board Outline.gbr";
+
+/// DesignSpark 两层板，板框 40 mm × 30 mm；top / edge 为两个文件的绘图正文。
+fn designspark_with(top: &str, edge: &str) -> Files {
+    files([
+        (TOP, designspark("Copper,L1,Top", top)),
+        (BOTTOM, designspark("Copper,L2,Bot", &pad(20, 20))),
+        (EDGE, designspark("", edge)),
+    ])
+}
+
+fn designspark_board() -> Files {
+    designspark_with(&pad(10, 10), &rect(0, 0, 40, 30))
+}
+
+/// 文件 name 的文本换成 edit 的结果。
+fn edited(mut files: Files, name: &str, edit: impl Fn(&str) -> String) -> Files {
+    let (_, text) = files.iter_mut().find(|(n, _)| n == name).expect("file");
+    let new = edit(text);
+    assert_ne!(*text, new, "the edit changes {name}");
+    *text = new;
+    files
+}
+
+fn files<const N: usize>(list: [(&str, String); N]) -> Files {
+    list.map(|(name, text)| (name.to_owned(), text)).to_vec()
+}
+
+fn with<const N: usize>(mut base: Files, extra: [(&str, String); N]) -> Files {
+    base.extend(files(extra));
+    base
+}
+
+fn layer_role(file: &str, value: &str) -> FileOverride {
+    FileOverride {
+        file: format!("pkg/{file}"),
+        arg: "layer_role".to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+/// 写入 dir/pkg，返回包目录。
+fn write_pkg(dir: &Path, files: &Files) -> PathBuf {
+    let pkg = dir.join("pkg");
+    fs::create_dir_all(&pkg).expect("mkdir");
+    for (name, text) in files {
+        let path = pkg.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write test file");
+    }
+    pkg
+}
+
+fn inspect_pkg(pkg: PathBuf, overrides: &[FileOverride]) -> Value {
+    let out = inspect::run(&InspectRequest {
+        inputs: vec![pkg],
+        overrides: overrides.to_vec(),
+    })
+    .expect("inspect succeeds");
+    serde_json::from_str(&success_json("inspect", out).expect("serializes")).expect("JSON")
+}
+
+fn inspect_with(files: &Files, overrides: &[FileOverride]) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    inspect_pkg(write_pkg(dir.path(), files), overrides)
+}
+
+fn inspect(files: &Files) -> Value {
+    inspect_with(files, &[])
+}
+
+fn layer<'a>(out: &'a Value, name: &str) -> &'a Value {
+    let path = format!("pkg/{name}");
+    out["data"]["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .find(|l| l["path"] == path)
+        .unwrap_or_else(|| panic!("no layer {path}"))
+}
+
+fn diags<'a>(out: &'a Value, code: &str) -> Vec<&'a Value> {
+    out["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["code"] == code)
+        .collect()
+}
+
+/// (role, copper_index, role_source, role_detail, confidence)
+fn identity(out: &Value, name: &str) -> Value {
+    let l = layer(out, name);
+    json!([
+        l["role"],
+        l["copper_index"],
+        l["role_source"],
+        l["role_detail"],
+        l["confidence"]
+    ])
+}
+
+/// name 的第一条声明所指的原文。
+fn claim_text(files: &Files, name: &str) -> String {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let loaded = load_board(&[write_pkg(dir.path(), files)], &[]).expect("loads");
+    let path = format!("pkg/{name}");
+    let layer = loaded.board.layers.iter().find(|l| l.path == path);
+    let span = layer.expect("layer").identity.claims[0].span.clone();
+    let span = span.expect("the claim has a position");
+    let (_, text) = files.iter().find(|(n, _)| n == name).expect("file");
+    let at = |offset: u64| usize::try_from(offset).expect("offset");
+    text[at(span.byte_start)..at(span.byte_end)].to_owned()
+}
+
+fn copper_count(out: &Value) -> &Value {
+    &out["data"]["board"]["copper_layer_count"]
+}
+
+/// 没有任何来源时 layer_role_unknown 的消息。
+const NO_SOURCE: &str = "no X2 attribute, gbrjob entry or file name rule identifies the layer role";
+
+/// name 的 layer_role_unknown。
+fn unknown_diag<'a>(out: &'a Value, name: &str) -> &'a Value {
+    let path = format!("pkg/{name}");
+    diags(out, "layer_role_unknown")
+        .into_iter()
+        .find(|d| d["spans"][0]["path"] == path)
+        .unwrap_or_else(|| panic!("no layer_role_unknown for {path}"))
+}
+
+/// name 命中了某个生成器的规则但角色不能确定：没有声明，诊断给出原因并指向文件头注释。
+fn assert_undecided(out: &Value, name: &str, row: &str) {
+    assert_eq!(layer(out, name)["role"], "unknown", "{row}");
+    assert_eq!(layer(out, name)["claims"], json!([]), "{row}");
+    let diag = unknown_diag(out, name);
+    let message = diag["message"].as_str().expect("message");
+    assert_ne!(message, NO_SOURCE, "{row}");
+    assert!(
+        message.ends_with("; declare the layer with layer_role"),
+        "{row}: {message}"
+    );
+    assert_ne!(diag["spans"][0]["byte_end"], 0, "{row}");
+}
+
+/// 层数与叠层为 null，由唯一的 layer_stackup_order_unknown 登记，位置恰为 names。
+fn assert_stack_open(out: &Value, names: &[&str], row: &str) {
+    assert_eq!(copper_count(out), &Value::Null, "{row}");
+    assert_eq!(out["data"]["board"]["stackup"], Value::Null, "{row}");
+    let found = diags(out, "layer_stackup_order_unknown");
+    assert_eq!(found.len(), 1, "{row}");
+    assert_eq!(
+        found[0]["affected_outputs"],
+        json!(["board:board/stackup", "board:board/copper_layer_count"]),
+        "{row}"
+    );
+    let paths: Vec<String> = names.iter().map(|n| format!("pkg/{n}")).collect();
+    let spans = found[0]["spans"].as_array().expect("spans");
+    let spans: Vec<&str> = spans.iter().filter_map(|s| s["path"].as_str()).collect();
+    assert_eq!(spans, paths, "{row}");
+    let message = found[0]["message"].as_str().expect("message");
+    for path in &paths {
+        assert!(message.contains(path.as_str()), "{row}: {message}");
+    }
+}
+
+/// 注释形式的层属性，每条结尾的 `*` 之前都有一个空格（DesignSpark 的写法）。
+#[test]
+fn x2_trailing_space_board() {
+    let head = |function: &str, polarity: &str| {
+        format!("G04 #@! TF.FileFunction,{function} *\nG04 #@! TF.FilePolarity,{polarity} *\n")
+    };
+    let files = vec![
+        (
+            "a.gbr".to_owned(),
+            gerber(&head("Copper,L1,Top", "Positive"), &pad(1, 1)),
+        ),
+        (
+            "b.gbr".to_owned(),
+            gerber(&head("Copper,L2,Bot", "Positive"), &pad(2, 2)),
+        ),
+        (
+            "c.gbr".to_owned(),
+            gerber(&head("Soldermask,Top", "Negative"), &pad(3, 3)),
+        ),
+    ];
+    let out = inspect(&files);
+    assert_eq!(out["data"]["board"]["copper_layer_count"], 2, "{out}");
+    assert!(
+        diags(&out, "layer_file_function_invalid").is_empty(),
+        "{out}"
+    );
+
+    let bottom = layer(&out, "b.gbr");
+    assert_eq!(bottom["role"], "copper_bottom");
+    assert_eq!(bottom["copper_index"], 2);
+    assert_eq!(bottom["role_source"], "x2_comment");
+    assert_eq!(bottom["role_detail"], "Copper,L2,Bot");
+    let mask = layer(&out, "c.gbr");
+    assert_eq!(mask["role"], "soldermask_top");
+    assert_eq!(mask["file_polarity"], "negative");
+    // 属性原文保留空格
+    let raw: Vec<&Value> = mask["attributes"]
+        .as_array()
+        .expect("attributes")
+        .iter()
+        .map(|a| &a["fields"])
+        .collect();
+    assert_eq!(raw, [&json!(["Soldermask", "Top "]), &json!(["Negative "])]);
+}
+
+#[test]
+fn allegro_four_layer_board() {
+    let files = allegro_stack(&["L3_PWR1", "L2_GND1"]);
+    let out = inspect(&files);
+    assert_eq!(copper_count(&out), 4);
+    let expected = [
+        ("a.art", "copper_top", json!(1), "allegro:ETCH/TOP"),
+        ("m1.art", "copper_inner", json!(2), "allegro:ETCH/<n>"),
+        ("m0.art", "copper_inner", json!(3), "allegro:ETCH/<n>"),
+        ("z.art", "copper_bottom", Value::Null, "allegro:ETCH/BOTTOM"),
+    ];
+    let stackup = out["data"]["board"]["stackup"].as_array().expect("stackup");
+    for ((name, role, index, detail), entry) in expected.iter().zip(stackup) {
+        assert_eq!(
+            identity(&out, name),
+            json!([role, index, "g04_metadata", detail, "medium"])
+        );
+        assert_eq!(layer(&out, name)["inferred"], false);
+        assert_eq!(entry["path"], format!("pkg/{name}"));
+    }
+    assert_eq!(claim_text(&files, "a.art"), "G04 Layer:  ETCH/TOP*");
+    for code in ["layer_role_unknown", "layer_stackup_order_unknown"] {
+        assert_eq!(diags(&out, code).len(), 0, "{code}");
+    }
+}
+
+/// 内层名中写明的层号：字母后的两位编号，或 L 等前缀之后的数字。
+#[test]
+fn allegro_inner_layer_numbers() {
+    let two_digits = [
+        "GND02", "SIG03", "SIG04", "GND05", "PWR06", "PWR07", "GND08", "SIG09", "SIG10", "GND11",
+    ];
+    let prefixed = [
+        "L10_SIG3", "L2_GND1", "L3_SIG1", "L4_GND2", "L5_SIG2", "L6_GND3", "L7_PWR1", "L8_PWR2",
+        "L9_GND4",
+    ];
+    // 前缀写法中的两位电压 12、10 不是层号
+    let with_voltages = [
+        "GND_L2",
+        "SIG_L3",
+        "GND_L4",
+        "SIG_L5",
+        "PWR_L6",
+        "GND_L7",
+        "GND_L8",
+        "SIG_L9",
+        "VDD12_L10",
+        "GND_L11",
+        "VDD10_L12",
+        "GND_L13",
+    ];
+    let rows: [(&[&str], &[u32]); 4] = [
+        (&two_digits[..4], &[2, 3, 4, 5]),
+        (&two_digits, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        (&prefixed, &[10, 2, 3, 4, 5, 6, 7, 8, 9]),
+        (&with_voltages, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+    ];
+    for (names, expected) in rows {
+        let out = inspect(&allegro_stack(names));
+        assert_eq!(copper_count(&out), names.len() + 2, "{names:?}");
+        for (i, index) in expected.iter().enumerate() {
+            let inner = layer(&out, &format!("m{i}.art"));
+            assert_eq!(inner["copper_index"], *index, "{names:?} {i}");
+            assert_eq!(inner["role_detail"], "allegro:ETCH/<n>", "{names:?} {i}");
+        }
+    }
+}
+
+#[test]
+fn allegro_outline_film() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/OUTLINE"]),
+        &rect(0, 0, 40, 30),
+    );
+    let out = inspect(&with(allegro_board(), [("c.art", film)]));
+    assert_eq!(copper_count(&out), 2);
+    assert_eq!(
+        identity(&out, "c.art"),
+        json!(["profile", null, "g04_metadata", "allegro:OUTLINE", "medium"])
+    );
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["width_nm"], 40_000_000);
+    assert_eq!(outline["height_nm"], 30_000_000);
+    assert_eq!(outline["source"], "profile_layer");
+    assert_eq!(outline["inferred"], false);
+}
+
+/// 板框与尺寸画在同一张底片上：不是板框，也没有板框尺寸。
+#[test]
+fn allegro_mixed_outline_film() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE"]),
+        &rect(0, 0, 40, 30),
+    );
+    let out = inspect(&with(allegro_board(), [("c.art", film)]));
+    assert_eq!(copper_count(&out), 2);
+    assert_eq!(
+        identity(&out, "c.art"),
+        json!([
+            "other",
+            null,
+            "g04_metadata",
+            "allegro:OUTLINE+other",
+            "medium"
+        ])
+    );
+    assert_eq!(out["data"]["board"]["outline"], Value::Null);
+    let missing = diags(&out, "layer_outline_missing");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(
+        missing[0]["affected_outputs"],
+        json!(["board:board/outline"])
+    );
+}
+
+/// layer_outline_missing 的消息（没有混合底片时）。
+const NO_OUTLINE: &str =
+    "no layer is identified as Profile and no gbrjob declares the board size: \
+                          the board outline is unknown";
+
+fn resolve_values(diag: &Value) -> Vec<&str> {
+    let args = diag["resolve_with"].as_array().expect("resolve_with");
+    args.iter().filter_map(|a| a["value"].as_str()).collect()
+}
+
+/// 混合底片不能声明为板框：从建议中排除并说明原因，其他候选不变。
+#[test]
+fn mixed_outline_film_is_explained() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE"]),
+        &rect(0, 0, 40, 30),
+    );
+    let assembly = gerber(&allegro_head(&["REF DES/ASSEMBLY_TOP"]), &pad(6, 6));
+    let board = with(
+        allegro_board(),
+        [("d.art", assembly), ("e.gbr", gerber("", &pad(7, 7)))],
+    );
+
+    let out = inspect(&board);
+    let missing = diags(&out, "layer_outline_missing");
+    assert_eq!(missing[0]["message"], NO_OUTLINE);
+    let offered = ["pkg/d.art=Profile:NP", "pkg/e.gbr=Profile:NP"];
+    assert_eq!(resolve_values(missing[0]), offered);
+
+    let out = inspect(&with(board, [("c.art", film)]));
+    let missing = diags(&out, "layer_outline_missing");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(resolve_values(missing[0]), offered);
+    let message = missing[0]["message"].as_str().expect("message");
+    let note = message.strip_prefix(NO_OUTLINE).expect("same start");
+    assert!(note.contains("pkg/c.art"), "{note}");
+    assert!(note.contains("extent is not the board size"), "{note}");
+    assert_eq!(out["data"]["board"]["outline"], Value::Null);
+}
+
+/// 混合底片还有未列出的内容、角色不能确定时，同样不建议声明为板框。
+#[test]
+fn undecided_mixed_outline_film_is_explained() {
+    for extra in ["ROUTE KEEPOUT/ALL", "COMPONENT VALUE/SILKSCREEN", "PIN/TOP"] {
+        let head = allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE", extra]);
+        let film = gerber(&head, &(rect(0, 0, 40, 30) + &rect(1, 1, 55, 55)));
+        let out = inspect(&with(allegro_board(), [("c.art", film)]));
+        assert_undecided(&out, "c.art", extra);
+        let roles = resolve_values(diags(&out, "layer_role_unknown")[0]);
+        assert!(
+            !roles.contains(&"pkg/c.art=Profile:NP"),
+            "{extra}: {roles:?}"
+        );
+        assert!(roles.contains(&"pkg/c.art=Other"), "{extra}: {roles:?}");
+        assert_eq!(out["data"]["board"]["outline"], Value::Null, "{extra}");
+        let missing = diags(&out, "layer_outline_missing");
+        assert_eq!(missing.len(), 1, "{extra}");
+        assert_eq!(resolve_values(missing[0]), [""; 0], "{extra}");
+        let message = missing[0]["message"].as_str().expect("message");
+        let note = message.strip_prefix(NO_OUTLINE).expect("same start");
+        assert!(note.contains("pkg/c.art"), "{extra}: {note}");
+    }
+}
+
+/// 按 Protel 扩展名命名的 Allegro 两层板。
+fn protel_board() -> Files {
+    files([("b.GTL", etch("TOP", 1)), ("b.GBL", etch("BOTTOM", 2))])
+}
+
+/// GM<n> 只说明是机械层，与文件头认定的板框不矛盾。
+#[test]
+fn allegro_outline_film_named_as_mechanical_layer() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/OUTLINE"]),
+        &rect(0, 0, 40, 30),
+    );
+    for name in ["b.GM1", "b.GM2"] {
+        let out = inspect(&with(protel_board(), [(name, film.clone())]));
+        assert_eq!(out["status"], "ok", "{name}");
+        assert_eq!(copper_count(&out), 2, "{name}");
+        assert_eq!(
+            identity(&out, name),
+            json!(["profile", null, "g04_metadata", "allegro:OUTLINE", "medium"]),
+            "{name}"
+        );
+        assert_eq!(layer(&out, name)["conflicted"], false, "{name}");
+        let outline = &out["data"]["board"]["outline"];
+        assert_eq!(outline["width_nm"], 40_000_000, "{name}");
+        assert_eq!(outline["height_nm"], 30_000_000, "{name}");
+        assert_eq!(outline["inferred"], false, "{name}");
+    }
+
+    // 其余都是真正的矛盾：铜层或钻孔图的扩展名与板框内容，机械层的扩展名与铜层内容
+    let bottom = || files([("b.GBL", etch("BOTTOM", 2))]);
+    for (name, text, base) in [
+        ("b.GTL", film.clone(), bottom()),
+        ("b.GD1", film, protel_board()),
+        ("b.GM1", etch("L2", 3), protel_board()),
+    ] {
+        let out = inspect(&with(base, [(name, text)]));
+        assert_eq!(layer(&out, name)["role"], Value::Null, "{name}");
+        assert_eq!(diags(&out, "layer_role_ambiguous").len(), 1, "{name}");
+        assert_eq!(copper_count(&out), &Value::Null, "{name}");
+    }
+}
+
+/// 混合底片不是板框：无论文件名怎么说，都没有诊断建议把它声明为板框。
+#[test]
+fn mixed_outline_film_is_never_offered_as_profile() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE"]),
+        &(rect(0, 0, 40, 30) + &rect(1, 1, 55, 55)),
+    );
+    for (name, role, code) in [
+        ("b.GKO", json!("other"), "layer_role_conflict"),
+        ("b.GM1", json!("other"), ""),
+        ("b.GM2", json!("other"), ""),
+        ("b-Edge_Cuts.gbr", Value::Null, "layer_role_ambiguous"),
+        ("b.dim", Value::Null, "layer_role_ambiguous"),
+    ] {
+        let out = inspect(&with(protel_board(), [(name, film.clone())]));
+        assert_eq!(layer(&out, name)["role"], role, "{name}");
+        assert_eq!(out["data"]["board"]["outline"], Value::Null, "{name}");
+        assert_eq!(diags(&out, "layer_outline_missing").len(), 1, "{name}");
+        let text = out["diagnostics"].to_string();
+        assert!(!text.contains("Profile:NP"), "{name}: {text}");
+        if code.is_empty() {
+            assert_eq!(copper_count(&out), 2, "{name}");
+            continue;
+        }
+        // 可以确认它不是板框
+        let found = diags(&out, code);
+        assert_eq!(found.len(), 1, "{name}");
+        assert_eq!(
+            resolve_values(found[0]),
+            [format!("pkg/{name}=Other")],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn designspark_outline_is_inferred() {
+    let out = inspect(&designspark_board());
+    assert_eq!(copper_count(&out), 2);
+    assert_eq!(
+        identity(&out, EDGE),
+        json!([
+            "profile",
+            null,
+            "naming_rule",
+            "designspark:Board Outline",
+            "low"
+        ])
+    );
+    let edge = layer(&out, EDGE);
+    assert_eq!(edge["inferred"], true);
+    let claims = edge["claims"].as_array().expect("claims");
+    let claims: Vec<_> = claims
+        .iter()
+        .map(|c| (&c["source"], &c["detail"]))
+        .collect();
+    assert_eq!(
+        claims,
+        [
+            (&json!("naming_rule"), &json!("designspark:Board Outline")),
+            (
+                &json!("geometry_evidence"),
+                &json!("closed_outline_encloses_known_copper")
+            ),
+        ]
+    );
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["width_nm"], 40_000_000);
+    assert_eq!(outline["height_nm"], 30_000_000);
+    assert_eq!(outline["source"], "profile_layer");
+    assert_eq!(outline["inferred"], true);
+
+    let conflict = diags(&out, "layer_role_conflict");
+    assert_eq!(conflict.len(), 1);
+    assert_eq!(conflict[0]["chosen"], Value::Null);
+    assert_eq!(
+        resolve_values(conflict[0]),
+        [
+            format!("pkg/{EDGE}=Profile:NP"),
+            format!("pkg/{EDGE}=Other")
+        ]
+    );
+    let message = conflict[0]["message"].as_str().expect("message");
+    assert!(
+        message.contains("(2 of 2 copper layers checked)"),
+        "{message}"
+    );
+    assert!(!message.contains("not checked"), "{message}");
+    for code in ["layer_role_unknown", "layer_outline_missing"] {
+        assert_eq!(diags(&out, code).len(), 0, "{code}");
+    }
+}
+
+/// 一层铜不可测、其余可测：仍推断，诊断写明没有检查的层。
+#[test]
+fn designspark_outline_skips_unknown_copper() {
+    type Edit = fn(&str) -> String;
+    let rows: [(&str, Edit); 4] = [
+        ("no units", |t| t.replace("%MOMM*%\n", "")),
+        ("negative", |t| {
+            t.replace(
+                SETUP,
+                &format!("G04 #@! TF.FilePolarity,Negative *\n{SETUP}"),
+            )
+        }),
+        ("invalid region", |t| {
+            t.replace(
+                "M02*",
+                "G36*\nX12000000Y12000000D02*\nX13000000D01*\nX12000000D01*\nG37*\nM02*",
+            )
+        }),
+        ("no end", |t| t.replace("M02*\n", "")),
+    ];
+    for (row, edit) in rows {
+        let out = inspect(&edited(designspark_board(), BOTTOM, edit));
+        assert_eq!(layer(&out, EDGE)["inferred"], true, "{row}");
+        assert_eq!(out["data"]["board"]["outline"]["inferred"], true, "{row}");
+        let conflict = diags(&out, "layer_role_conflict");
+        assert_eq!(conflict.len(), 1, "{row}");
+        let message = conflict[0]["message"].as_str().expect("message");
+        assert!(
+            message.contains("(1 of 2 copper layers checked)"),
+            "{row}: {message}"
+        );
+        let (_, unchecked) = message.split_once("; ").expect("a second part");
+        assert!(unchecked.starts_with("1 "), "{row}: {unchecked}");
+        assert!(unchecked.contains("not checked"), "{row}: {unchecked}");
+        assert!(unchecked.contains(BOTTOM), "{row}: {unchecked}");
+        assert!(!unchecked.contains(TOP), "{row}: {unchecked}");
+    }
+}
+
+#[test]
+fn designspark_outline_confirmed() {
+    let role = layer_role(EDGE, "Profile:NP");
+    let out = inspect_with(&designspark_board(), &[role]);
+    assert_eq!(layer(&out, EDGE)["inferred"], false);
+    assert_eq!(layer(&out, EDGE)["role_source"], "user_override");
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["width_nm"], 40_000_000);
+    assert_eq!(outline["height_nm"], 30_000_000);
+    assert_eq!(outline["inferred"], false);
+    assert_eq!(diags(&out, "layer_role_conflict").len(), 0);
+}
+
+/// 证明不了，或文件不是唯一的候选：角色保持 unknown，没有板框。
+#[test]
+fn designspark_outline_not_inferred() {
+    let board = rect(0, 0, 40, 30);
+    let line = |y: u32| format!("D10*\nX0Y{y}000000D02*\nX40000000D01*\n");
+    let with_edge = |edge: &str| designspark_with(&pad(10, 10), edge);
+    let with_top = |top: &str| designspark_with(top, &board);
+    let no_units = |t: &str| t.replace("%MOMM*%\n", "");
+    let size = json!({
+        "Header": {"GenerationSoftware": {"Vendor": "Test"}},
+        "GeneralSpecs": {"Size": {"X": 40, "Y": 30}},
+    });
+    let rows = [
+        ("open", with_edge(&(line(0) + &line(30)))),
+        ("dimension line", with_edge(&(board.clone() + &line(35)))),
+        (
+            "frame around the board",
+            with_edge(&(board.clone() + &rect(1, 1, 39, 29) + &rect(2, 2, 60, 60))),
+        ),
+        (
+            "nested frame",
+            with_edge(&(board.clone() + &rect(50, 50, 60, 60))),
+        ),
+        ("copper outside", with_top(&pad(50, 10))),
+        ("copper on the outline", with_top(&pad(40, 10))),
+        (
+            "no copper layer",
+            files([
+                (
+                    "x - Top Mask.gbr",
+                    designspark("Soldermask,Top", &pad(5, 5)),
+                ),
+                (EDGE, designspark("", &board)),
+            ]),
+        ),
+        (
+            "no measurable copper",
+            edited(edited(designspark_board(), TOP, no_units), BOTTOM, no_units),
+        ),
+        (
+            "other generator",
+            edited(designspark_board(), EDGE, |t| {
+                t.replace("DesignSpark", "Other")
+            }),
+        ),
+        (
+            "invalid declaration",
+            edited(designspark_board(), EDGE, |t| {
+                t.replace(
+                    "TF.Part,Single*",
+                    "TF.Part,Single*\nG04 #@! TF.FileFunction,Outline*",
+                )
+            }),
+        ),
+        (
+            "another unknown layer",
+            with(
+                designspark_board(),
+                [("y.gbr", designspark("", &pad(5, 5)))],
+            ),
+        ),
+        (
+            "GM2",
+            with(designspark_board(), [("x.GM2", gerber("", &board))]),
+        ),
+        (
+            "two outlines",
+            with(
+                designspark_board(),
+                [(
+                    "y - Board Outline.gbr",
+                    designspark("", &rect(0, 0, 41, 30)),
+                )],
+            ),
+        ),
+        (
+            "outline without end",
+            edited(designspark_board(), EDGE, |t| t.replace("M02*\n", "")),
+        ),
+        (
+            "empty copper file",
+            edited(designspark_board(), BOTTOM, |_| String::new()),
+        ),
+        (
+            "copper file with other content",
+            edited(designspark_board(), BOTTOM, |_| {
+                "<html></html>\n".to_owned()
+            }),
+        ),
+        (
+            "copper file dropped as a duplicate",
+            with(
+                designspark_board(),
+                [
+                    ("a.GTS", designspark("", &pad(50, 10))),
+                    ("x - Inner.gbr", designspark("", &pad(50, 10))),
+                ],
+            ),
+        ),
+        (
+            "second outline not recognized",
+            with(
+                designspark_board(),
+                [("y - Board Outline.gbr", String::new())],
+            ),
+        ),
+        (
+            "gbrjob size",
+            with(designspark_board(), [("x.gbrjob", size.to_string())]),
+        ),
+    ];
+    for (row, files) in rows {
+        let out = inspect(&files);
+        assert_eq!(layer(&out, EDGE)["role"], "unknown", "{row}");
+        assert_eq!(layer(&out, EDGE)["inferred"], false, "{row}");
+        assert_eq!(unknown_diag(&out, EDGE)["message"], NO_SOURCE, "{row}");
+        let outline = &out["data"]["board"]["outline"];
+        if row == "gbrjob size" {
+            assert_eq!(outline["source"], "gbrjob");
+            assert_eq!(outline["inferred"], false);
+            continue;
+        }
+        assert_eq!(outline, &Value::Null, "{row}");
+        let missing = diags(&out, "layer_outline_missing");
+        assert_eq!(missing.len(), 1, "{row}");
+        assert_eq!(missing[0]["message"], NO_OUTLINE, "{row}");
+        assert_eq!(
+            missing[0]["affected_outputs"],
+            json!(["board:board/outline"]),
+            "{row}"
+        );
+    }
+}
+
+/// 丢弃的重复文件不是铜层，或就是已检查的那一层：不影响推断。
+#[test]
+fn designspark_outline_with_settled_duplicates() {
+    let mask = || designspark("Soldermask,Top", &pad(5, 5));
+    let board = with(
+        designspark_board(),
+        [
+            ("copy.gbr", designspark("Copper,L1,Top", &pad(10, 10))),
+            ("a.gbr", mask()),
+            ("b.gbr", mask()),
+            ("a.txt", "notes\n".to_owned()),
+            ("b.txt", "notes\n".to_owned()),
+        ],
+    );
+    let out = inspect(&board);
+    assert_eq!(diags(&out, "ingest_duplicate_content").len(), 3);
+    assert_eq!(layer(&out, EDGE)["inferred"], true);
+    assert_eq!(copper_count(&out), 2);
+}
+
+/// 每行为一块好的两层板加一张不能确定角色的底片。
+#[test]
+fn allegro_undecided_films() {
+    let head = |layers: &[&str]| allegro_head(layers);
+    let good = head(&["ETCH/L2"]);
+    let etch_and = |other: &str| head(&["ETCH/TOP", "PIN/TOP", other]);
+    let filler = "G04 filler*\n".repeat(257);
+    let long = format!("ETCH/{}", "L".repeat(100_000));
+    let rows = [
+        ("no end", good.replace(END, "")),
+        ("no begin", good.replace(BEGIN, "")),
+        (
+            "end before begin",
+            format!("{END}{}", good.replace(END, "")),
+        ),
+        ("two records", format!("{good}{}", head(&["ETCH/L3"]))),
+        (
+            "nested begin",
+            good.replace(MODE, &format!("{MODE}{BEGIN}")),
+        ),
+        ("negative", good.replace("Positive", "Negative")),
+        ("no mode", good.replace(MODE, "")),
+        ("two modes", good.replace(MODE, &format!("{MODE}{MODE}"))),
+        ("no layer", head(&[])),
+        ("no class", head(&["ETCH/L2", "TOP"])),
+        ("empty subclass", head(&["ETCH/L2", "PIN/"])),
+        (
+            "too many comments",
+            good.replace(MODE, &format!("{filler}{MODE}")),
+        ),
+        ("long subclass", head(&["ETCH/L2", &long])),
+        ("top and bottom", etch_and("ETCH/BOTTOM")),
+        ("two inner", head(&["ETCH/L2", "ETCH/L3"])),
+        ("pins of the other side", etch_and("PIN/BOTTOM")),
+        ("copper and mask", etch_and("PIN/SOLDERMASK_TOP")),
+        (
+            "copper and assembly",
+            etch_and("PACKAGE GEOMETRY/ASSEMBLY_TOP"),
+        ),
+        ("pins only", head(&["PIN/TOP", "VIA CLASS/TOP"])),
+        (
+            "legend and mask",
+            head(&["REF DES/SILKSCREEN_TOP", "PIN/SOLDERMASK_TOP"]),
+        ),
+        ("unlisted class", head(&["ROUTE KEEPOUT/ALL"])),
+    ];
+    for (row, head) in rows {
+        let bad = gerber(&head, &pad(3, 5));
+        let out = inspect(&with(allegro_board(), [("c.art", bad)]));
+        assert_undecided(&out, "c.art", row);
+        assert_stack_open(&out, &["c.art"], row);
+        assert_eq!(layer(&out, "a.art")["role"], "copper_top", "{row}");
+    }
+}
+
+/// 没有 Allegro 的 File Origin：规则不适用，诊断与没有任何来源时逐字相同。
+#[test]
+fn allegro_without_file_origin() {
+    for origin in ["", "G04 File Origin:  Other CAM 1.0*\n"] {
+        let top = etch("TOP", 1).replace(ORIGIN, origin);
+        let out = inspect(&files([("a.art", top)]));
+        assert_eq!(layer(&out, "a.art")["role"], "unknown");
+        let diag = unknown_diag(&out, "a.art");
+        assert_eq!(diag["message"], NO_SOURCE);
+        assert_eq!(diag["id"], "layer_role_unknown@pkg/a.art:0");
+    }
+}
+
+#[test]
+fn allegro_inner_names_without_unique_order() {
+    let undecided = gerber(&allegro_head(&["PIN/TOP"]), &pad(9, 9));
+    let two_tops = etch("TOP", 9);
+    let rows = [
+        ("no digits", allegro_stack(&["GND", "PWR"])),
+        ("numbered from 1", allegro_stack(&["GND1", "PWR2"])),
+        ("two orders", allegro_stack(&["L2_GND03", "L3_SIG02"])),
+        ("two notations", allegro_stack(&["L2_GND", "PWR03"])),
+        ("other numbers", allegro_stack(&["PWR03_IN2", "GND02_IN3"])),
+        ("voltages", allegro_stack(&["PWR_3V3", "PWR_2V5"])),
+        ("voltage and number", allegro_stack(&["VCC3V3", "GND2"])),
+        ("voltage decimals", allegro_stack(&["PWR_5V2", "PWR_4V3"])),
+        ("split voltages", allegro_stack(&["VCC_3_3", "VCC_2_5"])),
+        ("voltages before V", allegro_stack(&["P3_3V", "P2_5V"])),
+        ("rail numbers", allegro_stack(&["VDD_3", "VDD_2"])),
+        ("voltages after L", allegro_stack(&["L3V3", "L2V5"])),
+        ("gap", allegro_stack(&["L2", "L4"])),
+        (
+            "undecided film",
+            with(allegro_stack(&["L2", "L3"]), [("x.art", undecided)]),
+        ),
+        (
+            "two top layers",
+            with(allegro_stack(&["L2", "L3"]), [("x.art", two_tops)]),
+        ),
+        (
+            "no bottom layer",
+            files([
+                ("a.art", etch("TOP", 1)),
+                ("m0.art", etch("L2", 3)),
+                ("m1.art", etch("L3", 4)),
+            ]),
+        ),
+    ];
+    for (row, files) in rows {
+        let out = inspect(&files);
+        for name in ["m0.art", "m1.art"] {
+            assert_eq!(
+                identity(&out, name),
+                json!([
+                    "copper_inner",
+                    null,
+                    "g04_metadata",
+                    "allegro:ETCH/<name>",
+                    "medium"
+                ]),
+                "{row}"
+            );
+        }
+        assert_eq!(copper_count(&out), &Value::Null, "{row}");
+        assert_eq!(out["data"]["board"]["stackup"], Value::Null, "{row}");
+        let open = diags(&out, "layer_stackup_order_unknown");
+        assert_eq!(open.len(), 1, "{row}");
+    }
+}
+
+/// 文件头与其他来源矛盾：X2 与 gbrjob 优先，弱文件名规则让位，同级的文件名规则阻断角色。
+#[test]
+fn header_conflicts() {
+    let conflict = |out: &Value| {
+        let found = diags(out, "layer_role_conflict");
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].clone()
+    };
+
+    let x2 = etch("TOP", 1).replace(SETUP, &format!("%TF.FileFunction,Copper,L2,Bot*%\n{SETUP}"));
+    let out = inspect(&files([("a.art", x2)]));
+    assert_eq!(
+        identity(&out, "a.art"),
+        json!(["copper_bottom", 2, "x2_attribute", "Copper,L2,Bot", "high"])
+    );
+    assert_ne!(conflict(&out)["chosen"], Value::Null);
+
+    let job = json!({
+        "Header": {"GenerationSoftware": {"Vendor": "Test"}},
+        "GeneralSpecs": {},
+        "FilesAttributes": [{"Path": "a.art", "FileFunction": "Copper,L2,Bot"}],
+    });
+    let out = inspect(&files([
+        ("a.art", etch("TOP", 1)),
+        ("x.gbrjob", job.to_string()),
+    ]));
+    assert_eq!(
+        identity(&out, "a.art"),
+        json!(["copper_bottom", 2, "gbrjob", "Copper,L2,Bot", "high"])
+    );
+    assert_eq!(conflict(&out)["chosen"], Value::Null);
+
+    let out = inspect(&files([("a.GKO", etch("TOP", 1))]));
+    assert_eq!(
+        identity(&out, "a.GKO"),
+        json!([
+            "copper_top",
+            1,
+            "g04_metadata",
+            "allegro:ETCH/TOP",
+            "medium"
+        ])
+    );
+    assert_eq!(conflict(&out)["chosen"], Value::Null);
+
+    let out = inspect(&files([("a.GBL", etch("TOP", 1))]));
+    assert_eq!(layer(&out, "a.GBL")["role"], Value::Null);
+    let ambiguous = diags(&out, "layer_role_ambiguous");
+    assert_eq!(ambiguous.len(), 1);
+    assert_eq!(
+        ambiguous[0]["affected_outputs"],
+        json!(["layer:pkg/a.GBL/role"])
+    );
+
+    // 相容的来源不冲突
+    let out = inspect(&files([("a.GTL", etch("TOP", 1))]));
+    assert_eq!(layer(&out, "a.GTL")["role_source"], "g04_metadata");
+    assert_eq!(layer(&out, "a.GTL")["conflicted"], false);
+}
+
+#[test]
+fn pads_two_layer_board() {
+    let out = inspect(&with(
+        pads_board(),
+        [
+            ("Top_soldermask.pho", pads(3)),
+            ("Bottom_soldermask.pho", pads(4)),
+            ("Top_pastemask.pho", pads(5)),
+            ("Bottom_pastemask.pho", pads(6)),
+            ("Top_silkscreen.pho", pads(7)),
+            ("Bottom_silkscreen.pho", pads(8)),
+        ],
+    ));
+    assert_eq!(copper_count(&out), 2);
+    for (name, role, index, rule) in [
+        ("01_top.pho", "copper_top", json!(1), "top"),
+        ("bottom.pho", "copper_bottom", Value::Null, "bottom"),
+        (
+            "Top_soldermask.pho",
+            "soldermask_top",
+            Value::Null,
+            "top_soldermask",
+        ),
+        (
+            "Bottom_soldermask.pho",
+            "soldermask_bottom",
+            Value::Null,
+            "bottom_soldermask",
+        ),
+        (
+            "Top_pastemask.pho",
+            "paste_top",
+            Value::Null,
+            "top_pastemask",
+        ),
+        (
+            "Bottom_pastemask.pho",
+            "paste_bottom",
+            Value::Null,
+            "bottom_pastemask",
+        ),
+        (
+            "Top_silkscreen.pho",
+            "legend_top",
+            Value::Null,
+            "top_silkscreen",
+        ),
+        (
+            "Bottom_silkscreen.pho",
+            "legend_bottom",
+            Value::Null,
+            "bottom_silkscreen",
+        ),
+    ] {
+        assert_eq!(
+            identity(&out, name),
+            json!([role, index, "naming_rule", format!("pads:{rule}"), "low"])
+        );
+    }
+    assert_eq!(
+        claim_text(&pads_board(), "bottom.pho"),
+        "G04 PADS 9.5 Build Number: 000000 generated Gerber (RS-274-X) file*"
+    );
+}
+
+#[test]
+fn pads_unclear_names() {
+    for name in ["bot.pho", "top_copper.pho", "inner1.pho", "02_gnd.pho"] {
+        let out = inspect(&with(pads_board(), [(name, pads(3))]));
+        assert_undecided(&out, name, name);
+        assert_stack_open(&out, &[name], name);
+    }
+
+    // 同一侧有两个：都不认
+    let out = inspect(&with(pads_board(), [("02_top.pho", pads(3))]));
+    assert_undecided(&out, "01_top.pho", "first");
+    assert_undecided(&out, "02_top.pho", "second");
+    assert_eq!(layer(&out, "bottom.pho")["role"], "copper_bottom");
+    assert_stack_open(&out, &["01_top.pho", "02_top.pho"], "two top files");
+
+    // 没有 PADS 文件头：规则不适用
+    let out = inspect(&files([("top.pho", gerber("G04 other*\n", &pad(1, 1)))]));
+    assert_eq!(layer(&out, "top.pho")["role"], "unknown");
+    let diag = unknown_diag(&out, "top.pho");
+    assert_eq!(diag["message"], NO_SOURCE);
+    assert_eq!(diag["id"], "layer_role_unknown@pkg/top.pho:0");
+}
+
+/// 用 layer_role 声明未识别的层之后，叠层重新可知。
+#[test]
+fn overrides_reopen_the_stack() {
+    let files = with(
+        pads_board(),
+        [("02_gnd.pho", pads(3)), ("03_pwr.pho", pads(4))],
+    );
+    assert_stack_open(
+        &inspect(&files),
+        &["02_gnd.pho", "03_pwr.pho"],
+        "undeclared",
+    );
+    let gnd = layer_role("02_gnd.pho", "Copper:L2:Inr");
+    let pwr = layer_role("03_pwr.pho", "Copper:L3:Inr");
+    let out = inspect_with(&files, std::slice::from_ref(&gnd));
+    assert_stack_open(&out, &["03_pwr.pho"], "one declared");
+    let out = inspect_with(&files, &[gnd, pwr]);
+    assert_eq!(copper_count(&out), 4);
+    assert_eq!(diags(&out, "layer_stackup_order_unknown").len(), 0);
+}
+
+/// 没有成为层的 .art / .pho 可能是铜层。
+#[test]
+fn stack_open_for_unseen_inputs() {
+    let out = inspect(&with(pads_board(), [("03_pwr.pho", String::new())]));
+    assert_stack_open(&out, &["03_pwr.pho"], "empty .pho");
+    let out = inspect(&with(
+        allegro_board(),
+        [("L2.ART", "not a film\n".to_owned())],
+    ));
+    assert_stack_open(&out, &["L2.ART"], "unrecognized .art");
+
+    // 与 01_top.pho 内容相同的 bottom.pho 被去重丢弃
+    let out = inspect(&files([("01_top.pho", pads(1)), ("bottom.pho", pads(1))]));
+    assert_stack_open(&out, &["bottom.pho"], "copper duplicate");
+    let out = inspect(&with(pads_board(), [("gnd.pho", pads(2))]));
+    assert_stack_open(&out, &["gnd.pho"], "unclear duplicate");
+    // 保留的是另一个无法识别的文件
+    let out = inspect(&with(
+        allegro_board(),
+        [("a.log", String::new()), ("m.art", String::new())],
+    ));
+    assert_stack_open(&out, &["m.art"], "duplicate of an unrecognized file");
+
+    let out = inspect(&with(pads_board(), [("readme.txt", "notes\n".to_owned())]));
+    assert_eq!(copper_count(&out), 2);
+
+    // 消息只逐个列出前 100 个
+    let mut many = pads_board();
+    many.extend((0..101).map(|i| (format!("n{i:03}.pho"), format!("notes {i}\n"))));
+    let out = inspect(&many);
+    let found = diags(&out, "layer_stackup_order_unknown");
+    let message = found[0]["message"].as_str().expect("message");
+    assert!(message.contains("pkg/n099.pho and 1 more; "), "{message}");
+}
+
+/// 不限 .art / .pho：扩展名与某个 Gerber 层相同的文件、按另一层命名的重复文件同样可能是铜层。
+#[test]
+fn stack_open_for_unseen_gerber_extension() {
+    let gbr = || files([("a.gbr", etch("TOP", 1)), ("b.gbr", etch("BOTTOM", 2))]);
+    let out = inspect(&with(
+        gbr(),
+        [
+            ("l2.gbr", String::new()),
+            ("l3.GBR", "<html>\n".to_owned()),
+            ("readme.txt", "notes\n".to_owned()),
+        ],
+    ));
+    assert_stack_open(&out, &["l2.gbr", "l3.GBR"], "unrecognized .gbr");
+
+    let empty = || pads(1).replace(&pad(1, 5), "");
+    let board = || files([("01_top.gbr", pads(1)), ("04_bottom.gbr", pads(4))]);
+    let paste = || with(board(), [("Bottom_pastemask.gbr", empty())]);
+    let out = inspect(&with(paste(), [("gnd.gbr", empty())]));
+    assert_stack_open(&out, &["gnd.gbr"], "unclear duplicate");
+    // 主干相同、扩展名不同的是另一层
+    let out = inspect(&with(board(), [("b.GBP", empty()), ("b.GP1", empty())]));
+    assert_stack_open(&out, &["b.GP1"], "duplicate with the same stem");
+    let out = inspect(&with(board(), [("b.G1", empty()), ("b.G2", empty())]));
+    assert_stack_open(&out, &["b.G2"], "another inner layer");
+
+    // 已知不是铜层，或就是保留的那一层
+    let settled = [
+        with(paste(), [("Bottom_silkscreen.gbr", empty())]),
+        with(paste(), [("old/Bottom_pastemask.gbr", empty())]),
+        with(board(), [("bottom.gbr", pads(4))]),
+        with(gbr(), [("copy.gbr", etch("BOTTOM", 2))]),
+    ];
+    for files in settled {
+        let out = inspect(&files);
+        assert_eq!(diags(&out, "ingest_duplicate_content").len(), 1);
+        assert_eq!(copper_count(&out), 2, "{}", files[files.len() - 1].0);
+    }
+}
+
+/// 每层各用一个扩展名时，按文件名规则是铜层的文件即使无法识别也可能是铜层；其他文件不是，包括与铜层
+/// 主干相同的报告。
+#[test]
+fn stack_open_for_unseen_copper_name() {
+    let html = || "<html>\n".to_owned();
+    let empty = String::new;
+    let out = inspect(&with(
+        protel_board(),
+        [("b.G1", empty()), ("b.G2", empty())],
+    ));
+    assert_stack_open(&out, &["b.G1", "b.G2"], "empty Protel layers");
+    for name in ["b.G1", "b.GP1", "b.ly2", "b-In1_Cu.txt"] {
+        let out = inspect(&with(pads_board(), [(name, html())]));
+        assert_stack_open(&out, &[name], name);
+    }
+
+    let pads_pair = files([("top.pho", pads(1)), ("bottom.pho", pads(2))]);
+    for (board, name, text) in [
+        (pads_pair, "top.rep", "report\n".to_owned()),
+        (pads_board(), "bottom.rep", empty()),
+        (protel_board(), "b.GTS", empty()),
+        (protel_board(), "b.html", html()),
+    ] {
+        let out = inspect(&with(board, [(name, text)]));
+        assert_eq!(diags(&out, "ingest_unrecognized_file").len(), 1, "{name}");
+        assert_eq!(copper_count(&out), 2, "{name}");
+    }
+}
+
+/// gbrjob 声明的铜层与识别出的对不上：还有没见到的铜层。
+#[test]
+fn stack_open_for_gbrjob_mismatch() {
+    let job = |specs: Value, paths: &[&str]| {
+        let attributes: Vec<Value> = paths
+            .iter()
+            .map(|path| json!({"Path": path, "FileFunction": "Copper,L2,Bot"}))
+            .collect();
+        let job = json!({
+            "Header": {"GenerationSoftware": {"Vendor": "Test"}},
+            "GeneralSpecs": specs,
+            "FilesAttributes": attributes,
+        });
+        // copy.art 与 b.art 内容相同，被丢弃
+        let copy = [
+            ("copy.art", etch("BOTTOM", 2)),
+            ("x.gbrjob", job.to_string()),
+        ];
+        inspect(&with(allegro_board(), copy))
+    };
+    for (row, specs, paths) in [
+        ("layer number", json!({"LayerNumber": 4}), vec!["copy.art"]),
+        ("missing copper file", json!({}), vec!["l2.art"]),
+    ] {
+        assert_stack_open(&job(specs, &paths), &["x.gbrjob"], row);
+    }
+    let out = job(json!({"LayerNumber": 2}), &["copy.art"]);
+    assert_eq!(copper_count(&out), 2);
+    assert_eq!(diags(&out, "layer_stackup_order_unknown").len(), 0);
+}
+
+/// 不跟随的符号链接没有读到内容（Windows 创建符号链接需要特权，只在 unix 上测）。
+#[cfg(unix)]
+fn with_symlink(files: &Files, target: &str, link: &str) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pkg = write_pkg(dir.path(), files);
+    std::os::unix::fs::symlink(pkg.join(target), pkg.join(link)).expect("symlink");
+    inspect_pkg(pkg, &[])
+}
+
+#[cfg(unix)]
+#[test]
+fn stack_open_for_skipped_symlink() {
+    for (link, open) in [("L2.art", true), ("b.G1", true), ("latest.txt", false)] {
+        let out = with_symlink(&allegro_board(), "a.art", link);
+        if open {
+            assert_stack_open(&out, &[link], link);
+        } else {
+            assert_eq!(copper_count(&out), 2, "{link}");
+        }
+    }
+    let gbr = files([("a.gbr", etch("TOP", 1)), ("b.gbr", etch("BOTTOM", 2))]);
+    let out = with_symlink(&gbr, "a.gbr", "l2.gbr");
+    assert_stack_open(&out, &["l2.gbr"], "l2.gbr");
+}
+
+#[cfg(unix)]
+#[test]
+fn designspark_outline_not_inferred_for_skipped_symlink() {
+    for (link, inferred) in [("x - Inner.gbr", false), ("latest.txt", true)] {
+        let out = with_symlink(&designspark_board(), TOP, link);
+        assert_eq!(layer(&out, EDGE)["inferred"], inferred, "{link}");
+        assert_eq!(out["data"]["board"]["outline"].is_null(), !inferred);
+    }
+}
+
+/// 空的钢网与丝印内容相同，只留一份：文件名表明丢弃的不是铜层。
+#[test]
+fn empty_duplicate_non_copper_pho_is_ignored() {
+    let empty = pads(1).replace(&pad(1, 5), "");
+    let out = inspect(&with(
+        pads_board(),
+        [
+            ("Bottom_pastemask.pho", empty.clone()),
+            ("Bottom_silkscreen.pho", empty),
+        ],
+    ));
+    assert_eq!(diags(&out, "ingest_duplicate_content").len(), 1);
+    assert_eq!(copper_count(&out), 2);
+}
+
+/// 铜层由 X2 声明时不做闭合检查：层数与原来相同。
+#[test]
+fn stack_stays_known_for_declared_copper() {
+    let x2 =
+        |function: &str, x: u32| gerber(&format!("%TF.FileFunction,{function}*%\n"), &pad(x, 5));
+    let copper = || {
+        files([
+            ("a.gbr", x2("Copper,L1,Top", 1)),
+            ("b.gbr", x2("Copper,L2,Bot", 2)),
+        ])
+    };
+    for (name, text) in [
+        ("c.gbr", gerber("", &pad(3, 5))),
+        ("c.art", String::new()),
+        ("bottom.pho", x2("Copper,L1,Top", 1)),
+    ] {
+        let out = inspect(&with(copper(), [(name, text)]));
+        assert_eq!(copper_count(&out), 2, "{name}");
+        assert_eq!(
+            diags(&out, "layer_stackup_order_unknown").len(),
+            0,
+            "{name}"
+        );
+    }
+}
+
+/// 六个命令的输出文本。
+fn all_outputs(files: &Files) -> Vec<(&'static str, String)> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let inputs = vec![write_pkg(dir.path(), files)];
+    let query = query::run(&QueryRequest {
+        inputs: inputs.clone(),
+        overrides: Vec::new(),
+        layer: Vec::new(),
+        role: Vec::new(),
+        bbox: None,
+        aperture: Vec::new(),
+        tool: Vec::new(),
+        net: Vec::new(),
+        component: Vec::new(),
+        pin: Vec::new(),
+        aper_function: Vec::new(),
+        limit: 1000,
+        cursor: None,
+    });
+    let audit = audit::run(&AuditRequest {
+        params: AuditParams {
+            inputs: inputs.clone(),
+            overrides: Vec::new(),
+            profile: Some(ProfileId::Jlcpcb),
+            profile_file: None,
+            copper_weight: None,
+            mask_color: None,
+            edge_type: Some(EdgeType::Routed),
+            checks: vec![AuditCheck::CopperToEdge],
+            layer: Vec::new(),
+        },
+    });
+    let render = render::run(&RenderRequest {
+        inputs: inputs.clone(),
+        overrides: Vec::new(),
+        out: dir.path().join("out.png"),
+        format: RenderFormat::Png,
+        layer: Vec::new(),
+        side: Side::Top,
+        dpi: 200,
+        bbox: None,
+        force: false,
+    });
+    let measure = measure::run(&MeasureRequest {
+        inputs: inputs.clone(),
+        overrides: Vec::new(),
+        only: MeasureKind::ALL.to_vec(),
+        layer: Vec::new(),
+    });
+    let diff = diff::run(&DiffRequest {
+        old: inputs.clone(),
+        new: inputs.clone(),
+        old_overrides: Vec::new(),
+        new_overrides: Vec::new(),
+        pairs: Vec::new(),
+        align: None,
+        limit: 1000,
+        cursor: None,
+    });
+    let inspect = inspect::run(&InspectRequest {
+        inputs,
+        overrides: Vec::new(),
+    });
+    [
+        ("inspect", inspect),
+        ("query", query),
+        ("measure", measure),
+        ("audit", audit),
+        ("render", render),
+        ("diff", diff),
+    ]
+    .into_iter()
+    .map(|(command, out)| {
+        let out = out.unwrap_or_else(|e| panic!("{command}: {e:?}"));
+        (command, success_json(command, out).expect("serializes"))
+    })
+    .collect()
+}
+
+/// 布局文件路径、底片名、自定义的 SUBCLASS 与不合法的 Layer 行都不进入任何输出，已识别与未识别的
+/// 底片都是。
+#[test]
+fn header_text_never_leaks() {
+    let bad = gerber(
+        &allegro_head(&["ETCH/LEAK_A", "leak-row", "PIN/LEAK_B"]),
+        &pad(4, 5),
+    );
+    let conflict = etch("LEAK_C", 5);
+    let outline = gerber(
+        &allegro_head(&["BOARD GEOMETRY/OUTLINE", "BOARD GEOMETRY/LEAK_D"]),
+        &rect(0, 0, 40, 30),
+    );
+    let packages = [
+        with(allegro_stack(&["L2_LEAK", "L3_LEAK"]), [("o.art", outline)]),
+        with(
+            allegro_stack(&["LEAK_X", "LEAK_Y"]),
+            [
+                ("bad.art", bad),
+                ("x.GKO", conflict.clone()),
+                ("x.GBL", conflict),
+            ],
+        ),
+    ];
+    for files in packages {
+        for (command, text) in all_outputs(&files) {
+            assert!(!text.to_lowercase().contains("leak"), "{command}");
+        }
+    }
+}

@@ -9,21 +9,25 @@ crate::diag_codes! {
         /// 例外（板框回退，见 `copperlens_engine::identify::identify_layers_with_job`）：采用的是
         /// 优先级最低的推断 Profile（文件名回退声明），chosen 为 null，candidates[0] 为该推断；
         /// resolve_with 同时给出确认（Profile:NP）与拒绝（Other）。由几何推断的 GM<n>（见
-        /// `copperlens_engine::outline_infer`）相同，只是采用的声明来自 geometry_evidence。
+        /// `copperlens_engine::outline_infer`）相同，只是采用的声明来自 geometry_evidence；由几何证明的
+        /// DesignSpark Board Outline 文件也相同，message 另写明没有检查的铜层。
         RoleConflict => ("layer_role_conflict", Warning, ["layer_role"]),
         /// 同一优先级的来源不一致：层角色被阻断。
         RoleAmbiguous => ("layer_role_ambiguous", Ambiguous, ["layer_role"]),
-        /// 没有任何来源能识别层角色。
+        /// 没有任何来源能识别层角色。文件头表明是 Allegro 或 PADS 而不能确定角色时，message 说明原因，
+        /// span 指向相关注释。
         RoleUnknown => ("layer_role_unknown", Warning, ["layer_role"]),
         /// `.FileFunction`、gbrjob FileFunction 或 layer_role 覆盖值不合法。
         FileFunctionInvalid => ("layer_file_function_invalid", Warning, ["layer_role"]),
-        /// 铜层叠层顺序无法确定（内层缺序号或铜层位置重复）。
+        /// 铜层叠层顺序无法确定：内层缺序号、铜层位置重复，或铜层只由 Allegro 文件头 / PADS 文件名识别，
+        /// 而输入中还有可能是铜层的未识别文件。
         StackupOrderUnknown => ("layer_stackup_order_unknown", Warning, ["layer_role"]),
         /// gbrjob 声明的铜层数与识别出的铜层数不一致。
         JobLayerCountMismatch => ("layer_job_layer_count_mismatch", Warning, []),
         /// 多个文件的层功能相同（PITFALLS Z3）。
         RoleDuplicate => ("layer_role_duplicate", Warning, ["layer_role"]),
-        /// 没有 Profile 层，gbrjob 也没有声明 Size：板框未知。
+        /// 没有 Profile 层，gbrjob 也没有声明 Size：板框未知。板框与其他内容画在同一张 Allegro 底片上时，
+        /// message 说明该底片，resolve_with 不建议把它声明为板框。
         OutlineMissing => ("layer_outline_missing", Degraded, ["layer_role"]),
         /// 多个层被识别为 Profile：板框有歧义。
         OutlineMultiple => ("layer_outline_multiple", Ambiguous, ["layer_role"]),

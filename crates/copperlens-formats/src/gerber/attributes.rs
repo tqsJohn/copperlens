@@ -127,14 +127,20 @@ fn decode_field(raw: &[u8]) -> Result<String, String> {
     Ok(out)
 }
 
-/// `.FilePolarity` 的值；其他属性或取值返回 None。
+/// `.FilePolarity` 的值；其他属性或取值返回 None。唯一字段末尾的空格不计（DesignSpark 在结尾的 `*`
+/// 之前加空格）。
 pub(crate) fn file_polarity(cmd: &AttrCmd) -> Option<FilePolarity> {
     if cmd.kind != AttrKind::File || cmd.name != ".FilePolarity" {
         return None;
     }
-    match cmd.fields.first().map(String::as_str) {
-        Some("Positive") => Some(FilePolarity::Positive),
-        Some("Negative") => Some(FilePolarity::Negative),
+    let value = match cmd.fields.as_slice() {
+        [] => return None,
+        [only] => only.trim_end_matches(' '),
+        [first, ..] => first,
+    };
+    match value {
+        "Positive" => Some(FilePolarity::Positive),
+        "Negative" => Some(FilePolarity::Negative),
         _ => None,
     }
 }
