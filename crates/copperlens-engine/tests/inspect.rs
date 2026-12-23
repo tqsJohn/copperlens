@@ -738,7 +738,8 @@ fn inspect_layer_recognition_altium_gm1_outline_fallback() {
     assert!(diags(&out, "layer_outline_missing").is_empty());
 }
 
-/// 单独输入一个 GM1 文件（不是整板）：不回退，role 保持 other，唯一的诊断是没有铜层。
+/// 单独输入一个 GM1 文件（不是整板）：不回退，role 保持 other，唯一的诊断是没有铜层，其 resolve_with
+/// 同样列出角色为 other 的层。
 #[test]
 fn inspect_layer_recognition_single_gm1_stays_other() {
     let out = inspect(&[layer_recognition("altium-gm1").join("board.GM1")]);
@@ -753,6 +754,16 @@ fn inspect_layer_recognition_single_gm1_stays_other() {
         "{out}"
     );
     assert_eq!(blocking_codes(&out), ["layer_copper_missing"], "{out}");
+    assert_eq!(
+        diags(&out, "layer_copper_missing")[0]["resolve_with"],
+        json!([{
+            "arg": "layer_role",
+            "value": "board.GM1=Copper:L1:Top",
+            "cli": "--layer-role board.GM1=Copper:L1:Top",
+            "mcp": {"layer_role": ["board.GM1=Copper:L1:Top"]},
+        }]),
+        "{out}"
+    );
 }
 
 #[test]
