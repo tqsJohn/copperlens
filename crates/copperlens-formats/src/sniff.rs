@@ -52,6 +52,13 @@ pub fn detect(bytes: &[u8]) -> Option<FormatKind> {
     None
 }
 
+/// 无法识别格式的内容是否像钻孔文件：前 [`SNIFF_WINDOW`] 字节内没有 NUL，且至少有一行整行为坐标
+/// `X<数>Y<数>`。只作提示，不参与 [`detect`]。
+pub fn looks_like_drill(bytes: &[u8]) -> bool {
+    let window = &bytes[..bytes.len().min(SNIFF_WINDOW)];
+    !window.contains(&0) && lines(window).any(is_coordinate_pair)
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -83,9 +90,54 @@ fn is_coordinate_line(line: &[u8]) -> bool {
     rest.first().is_some_and(u8::is_ascii_digit)
 }
 
+/// 整行（去掉行尾空白）恰为 `X<数>Y<数>`；数为可选符号 + 数字，至多一个小数点。
+fn is_coordinate_pair(line: &[u8]) -> bool {
+    let number = |text: &[u8]| {
+        let text = text
+            .strip_prefix(b"+")
+            .or_else(|| text.strip_prefix(b"-"))
+            .unwrap_or(text);
+        text.iter().any(u8::is_ascii_digit)
+            && text.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+            && text.iter().filter(|b| **b == b'.').count() <= 1
+    };
+    let Some(rest) = line.trim_ascii_end().strip_prefix(b"X") else {
+        return false;
+    };
+    let mut parts = rest.splitn(2, |b| *b == b'Y');
+    matches!((parts.next(), parts.next()), (Some(x), Some(y)) if number(x) && number(y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_like_drill_needs_a_whole_line_coordinate_pair() {
+        for text in [
+            "X1Y2",
+            "X-1.5Y+2.5",
+            "X.5Y1.",
+            "%\rG90\rX1Y2\rM30\r",
+            "; note\r\n  X001000Y002000 \t\r\nM30\r\n",
+        ] {
+            assert!(looks_like_drill(text.as_bytes()), "{text:?}");
+        }
+        for text in [
+            "", "X1", "Y1", "XY", "X1Y", "X.Y1", "X1 Y2", "X1Y2D03*", "X1Y2 a", "XaY1", "X1.2.3Y1",
+            "X1Y2Y3", "X1Y2\n\0",
+        ] {
+            assert!(!looks_like_drill(text.as_bytes()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn looks_like_drill_only_reads_the_window() {
+        let mut bytes = vec![b'\n'; SNIFF_WINDOW];
+        bytes.extend_from_slice(b"X1Y2\n");
+        assert!(!looks_like_drill(&bytes));
+        assert!(looks_like_drill(&bytes[5..]));
+    }
 
     #[test]
     fn bom_and_leading_whitespace_are_skipped() {

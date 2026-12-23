@@ -373,11 +373,12 @@ fn job_summary(job: &JobFacts) -> JobSummary {
 }
 
 /// 全部钻孔层的孔数与孔径分布：按 (孔径, 镀铜) 分组，孔径升序、null 在最后；没有孔的 tool 不计。
+/// 有疑似钻孔而格式未识别的文件时孔数不可信：其中的孔没有计入。
 fn holes(board: &BoardModel) -> HoleSummary {
     let mut summary = HoleSummary {
         total_hits: 0,
         total_slots: 0,
-        counts_trusted: true,
+        counts_trusted: !board.files.iter().any(|f| f.suspected_drill),
         by_diameter: Vec::new(),
     };
     let mut buckets: BTreeMap<(bool, Option<Nm>, Plating), (u64, u64)> = BTreeMap::new();

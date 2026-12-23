@@ -375,7 +375,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   diagnostics with candidates and copyable resolve arguments; affected fields \
                   are null and status is \"blocked\". affected_outputs entries may contain a \
                   \"*\" segment that matches exactly one path segment; the fields actually \
-                  blocked are those that are null in data.",
+                  blocked are those that are null in data. holes.counts_trusted is false when the \
+                  hole counts may be incomplete, for example when a suspected drill file is not \
+                  recognized (ingest_suspected_drill).",
         args: &[
             INPUTS,
             EXCELLON_FORMAT,

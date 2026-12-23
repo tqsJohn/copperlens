@@ -6,7 +6,10 @@
 //! 2. 校验按文件覆盖参数（先于任何解析）：file 逐字节等于某个输入 path，参数适用于该文件的格式，
 //!    取值合法，同一 (file, arg) 只出现一次；任一不满足 → invalid_args；
 //! 3. 按嗅探格式调用 Gerber / Excellon / gbrjob 的 Importer（只传本文件的覆盖），无法识别的文件
-//!    只登记为 BoardFile；
+//!    只登记为 BoardFile。其中扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含整行坐标的文件是疑似
+//!    钻孔，各出一条 ingest_suspected_drill；但只凭扩展名命中、且同一目录（含 zip 内目录）有主干
+//!    同名（不区分大小写）的 Excellon 文件时，视为同一批孔的另一种编码（Altium 的 .TXT 与二进制
+//!    .DRL），不算疑似；
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
@@ -35,6 +38,7 @@ use copperlens_formats::gbrjob::paths::match_paths;
 use copperlens_formats::gbrjob::{GbrJobDoc, GbrJobImporter, GbrJobSyntax, JobFile};
 use copperlens_formats::gerber::GerberImporter;
 use copperlens_formats::importer::Importer;
+use copperlens_formats::sniff::looks_like_drill;
 use copperlens_formats::{excellon, gerber};
 use copperlens_geom::expand::{
     expand_layer_metered, ExpandBudget, Expanded, Item, ItemKind, ItemOrigin, Shape, WorkMeter,
@@ -67,6 +71,9 @@ const LAYER_ROLE: &str = "layer_role";
 /// region 填充规则覆盖参数（只用于 Gerber，由多边形化使用，解析器不读取）。
 const REGION_FILL: &str = "region_fill";
 const REGION_FILL_VALUES: [&str; 3] = ["nonzero", "evenodd", "skip"];
+
+/// 只用于钻孔文件的扩展名（不区分大小写）。不含 txt：说明与报告也用它。
+const DRILL_EXTENSIONS: [&str; 5] = ["drl", "xln", "exc", "ncd", "drd"];
 
 /// L3 几何坐标（nm）的绝对值上限（定义在 `copperlens_model::json`）：超出的层几何在 L2→L3
 /// 边界被阻断。
@@ -244,11 +251,21 @@ pub fn load_board(
     diagnostics.extend(stack_diags);
 
     diagnostics.extend(layer_diags.into_iter().flatten());
+    let excellon = excellon_paths(&files, &duplicates);
+    let board_files = files
+        .iter()
+        .map(|file| {
+            let suspected = suspected_drill(file, &duplicates, &excellon);
+            let board_file = board_file(file, suspected.is_some());
+            diagnostics.extend(suspected);
+            board_file
+        })
+        .collect();
     sort_diagnostics(&mut diagnostics);
     assign_ids(&mut diagnostics);
     Ok(LoadedBoard {
         board: BoardModel {
-            files: files.iter().map(board_file).collect(),
+            files: board_files,
             layers,
             stack_order,
             job,
@@ -633,6 +650,85 @@ fn names_job(path: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gbrjob"))
 }
 
+fn names_drill(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        DRILL_EXTENSIONS
+            .iter()
+            .any(|drill| ext.eq_ignore_ascii_case(drill))
+    })
+}
+
+/// 该文件的 path 与因内容重复被丢弃的各份拷贝的 path。
+fn all_paths<'a>(
+    file: &'a SourceFile,
+    duplicates: &'a [Duplicate],
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(file.path.as_str()).chain(
+        duplicates
+            .iter()
+            .filter(|d| d.kept == file.id)
+            .map(|d| d.path.as_str()),
+    )
+}
+
+/// 识别为 Excellon 的全部 path，含被丢弃的拷贝（它们的孔由保留的那份计入）。
+fn excellon_paths<'a>(files: &'a [SourceFile], duplicates: &'a [Duplicate]) -> Vec<&'a str> {
+    files
+        .iter()
+        .filter(|f| f.format == Some(FormatKind::Excellon))
+        .flat_map(|f| all_paths(f, duplicates))
+        .collect()
+}
+
+/// path 拆为（目录，去掉扩展名的文件名）。
+fn dir_and_stem(path: &str) -> (&str, &str) {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    (dir, name.rsplit_once('.').map_or(name, |(stem, _)| stem))
+}
+
+/// 同一目录内有主干同名的 Excellon 文件。
+fn has_excellon_companion(path: &str, excellon: &[&str]) -> bool {
+    let (dir, stem) = dir_and_stem(path);
+    excellon.iter().any(|other| {
+        let (other_dir, other_stem) = dir_and_stem(other);
+        other_dir == dir && other_stem.eq_ignore_ascii_case(stem)
+    })
+}
+
+/// 格式未识别而像钻孔的文件的 ingest_suspected_drill（判据见模块文档步骤 3）。扩展名看该文件的全部
+/// 拷贝：只看保留的那份会漏掉与别的文件同为 0 字节的 .drl。
+fn suspected_drill(
+    file: &SourceFile,
+    duplicates: &[Duplicate],
+    excellon: &[&str],
+) -> Option<Diagnostic> {
+    if file.format.is_some() {
+        return None;
+    }
+    let by_content = looks_like_drill(&file.bytes);
+    let named = all_paths(file, duplicates)
+        .find(|path| names_drill(path) && !has_excellon_companion(path, excellon));
+    let reason = match (named, by_content) {
+        (Some(_), false) => "its extension is used only for drill files",
+        (None, true) => "it has lines that are only X/Y coordinates",
+        (Some(_), true) => {
+            "its extension is used only for drill files and it has lines that are only X/Y \
+             coordinates"
+        }
+        (None, false) => return None,
+    };
+    Some(
+        Diagnostic::new(
+            IngestCode::SuspectedDrill,
+            format!(
+                "the file looks like a drill file ({reason}) but its format is not recognized: \
+                 its holes are not included in the hole counts"
+            ),
+        )
+        .with_span(file_start(named.unwrap_or(&file.path))),
+    )
+}
+
 /// job 声明为铜或板框的文件都在：已成为层，或（铜）是某个铜层的重复拷贝。只看 FileFunction 的首个
 /// 字段，其余字段不合法时同样算声明。
 fn declared_layers_present(
@@ -967,13 +1063,14 @@ fn copper_pads(layers: &[BoardLayer]) -> Vec<Point> {
         .collect()
 }
 
-fn board_file(file: &SourceFile) -> BoardFile {
+fn board_file(file: &SourceFile, suspected_drill: bool) -> BoardFile {
     BoardFile {
         id: file.id,
         path: file.path.clone(),
         format: file.format,
         sha256_hex: file.sha256.iter().map(|b| format!("{b:02x}")).collect(),
         byte_len: file.bytes.len() as u64,
+        suspected_drill,
     }
 }
 
