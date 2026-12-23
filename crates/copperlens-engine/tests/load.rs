@@ -364,3 +364,26 @@ fn sidecar_and_rerank_keep_chosen_null() {
     assert!(sources.contains(&Source::Sidecar), "{sources:?}");
     assert!(sources.contains(&Source::GeometryEvidence), "{sources:?}");
 }
+
+/// 没有铜层由 inspect 与 measure 各自报告：装载结果由 audit / render / query / diff 共用，在这里输出
+/// 会改变它们的 status。
+#[test]
+fn load_board_does_not_report_missing_copper() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let inputs: Vec<PathBuf> = ["EtchLayerTop.gdo", "SoldermaskTop.gdo"]
+        .iter()
+        .zip(1..)
+        .map(|(name, i)| {
+            let path = dir.path().join(name);
+            let text = format!(
+                "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n%ADD10C,0.1*%\nD10*\nX0Y0D02*\nX{i}000000Y0D01*\nM02*\n"
+            );
+            fs::write(&path, text).expect("write test file");
+            path
+        })
+        .collect();
+    let loaded = load(&inputs, &[]);
+    assert_eq!(loaded.board.layers.len(), 2);
+    let codes: Vec<&str> = loaded.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(!codes.contains(&"layer_copper_missing"), "{codes:?}");
+}

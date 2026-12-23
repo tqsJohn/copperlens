@@ -19,7 +19,8 @@ use copperlens_model::attrs::FileAttribute;
 use copperlens_model::board::{BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::decimal::{decimal_to_nm, Decimal, LengthUnit};
 use copperlens_model::diag::{
-    BlockFolder, CommonCode, Confidence, DiagId, Diagnostic, DIAG_PER_CODE_MAX,
+    assign_ids, BlockFolder, CommonCode, Confidence, DiagId, Diagnostic, LayerCode, ResolveArg,
+    DIAG_PER_CODE_MAX,
 };
 use copperlens_model::drill::{DrillDoc, ExcellonFormat, NumberFormat, Plating};
 use copperlens_model::graphics::{
@@ -33,6 +34,7 @@ use copperlens_model::source::{FormatKind, Provenance, Source};
 use serde::Serialize;
 
 use super::pii::Redactor;
+use crate::identify::COPPER_COUNT_OUTPUT;
 use crate::load::{hole_bbox, slot_bbox, tool_label, BBoxJson, LayerGeometry};
 use crate::x2::LayerX2;
 
@@ -221,8 +223,9 @@ pub(super) struct ToolSummary {
     pub slots: u64,
 }
 
-/// 组装 inspect 的 data；返回值第二项为 layer_pii_redacted（每层最多一条）与光圈尺寸的
-/// json_integer_out_of_range（每层前 100 个越界 D 码各一条，其余汇总为一条）诊断。
+/// 组装 inspect 的 data；返回值第二项为 layer_pii_redacted（每层最多一条）、光圈尺寸的
+/// json_integer_out_of_range（每层前 100 个越界 D 码各一条，其余汇总为一条）与
+/// layer_copper_missing（[`copper_missing`]）诊断。
 /// geometry 与 board.layers 下标对齐。
 pub(super) fn inspect_data(
     board: &BoardModel,
@@ -269,10 +272,49 @@ pub(super) fn inspect_data(
         },
         layers,
     };
+    diags.extend(copper_missing(board));
     (data, diags)
 }
 
-/// 铜层角色已知的层数；任一层 role 为 Blocked 或叠层顺序为 Blocked 时为 Blocked。
+/// 没有角色已知为铜的层时的 layer_copper_missing：没有识别出铜层不等于铜层数为 0，单个层文件与
+/// 空包也不例外。resolve_with 建议把角色未知或为 other 的 Gerber 层声明为铜。
+///
+/// 只由 inspect 与 measure 输出：放进 load_board 会改变 audit / render / query / diff 的 status。
+pub(crate) fn copper_missing(board: &BoardModel) -> Option<Diagnostic> {
+    let role = |l: &BoardLayer| l.identity.role.known().copied();
+    if board
+        .layers
+        .iter()
+        .any(|l| role(l).is_some_and(|r| r.is_copper()))
+    {
+        return None;
+    }
+    let missing = Diagnostic::new(
+        LayerCode::CopperMissing,
+        "no layer is identified as copper: the copper layer count is unknown; declare every \
+         copper layer with layer_role",
+    )
+    .blocking([COPPER_COUNT_OUTPUT]);
+    Some(
+        board
+            .layers
+            .iter()
+            .filter(|l| {
+                matches!(l.content, LayerContent::Gerber(_))
+                    && matches!(role(l), Some(LayerRole::Unknown | LayerRole::Other))
+            })
+            .fold(missing, |diag, l| {
+                diag.with_resolve(ResolveArg::file_override(
+                    "layer_role",
+                    &l.path,
+                    "Copper:L1:Top",
+                ))
+            }),
+    )
+}
+
+/// 铜层角色已知的层数；任一层 role 为 Blocked、叠层顺序为 Blocked 或没有角色已知为铜的层
+/// （[`copper_missing`]）时为 Blocked。
 pub(crate) fn copper_layer_count(board: &BoardModel) -> ResultValue<usize> {
     let mut blocked: Vec<DiagId> = Vec::new();
     let mut any_blocked = false;
@@ -285,6 +327,11 @@ pub(crate) fn copper_layer_count(board: &BoardModel) -> ResultValue<usize> {
     if let ResultValue::Blocked(ids) = &board.stack_order {
         any_blocked = true;
         blocked.extend(ids.iter().cloned());
+    }
+    if let Some(mut missing) = copper_missing(board) {
+        assign_ids(std::slice::from_mut(&mut missing));
+        any_blocked = true;
+        blocked.push(missing.id);
     }
     if any_blocked {
         return ResultValue::Blocked(blocked);
@@ -326,11 +373,12 @@ fn job_summary(job: &JobFacts) -> JobSummary {
 }
 
 /// 全部钻孔层的孔数与孔径分布：按 (孔径, 镀铜) 分组，孔径升序、null 在最后；没有孔的 tool 不计。
+/// 有疑似钻孔而格式未识别的文件时孔数不可信：其中的孔没有计入。
 fn holes(board: &BoardModel) -> HoleSummary {
     let mut summary = HoleSummary {
         total_hits: 0,
         total_slots: 0,
-        counts_trusted: true,
+        counts_trusted: !board.files.iter().any(|f| f.suspected_drill),
         by_diameter: Vec::new(),
     };
     let mut buckets: BTreeMap<(bool, Option<Nm>, Plating), (u64, u64)> = BTreeMap::new();

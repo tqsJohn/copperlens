@@ -37,6 +37,10 @@
 //! annular_ring 时各层的图元在该层测完后立即释放。
 //!
 //! 层被拒绝时 annular_ring 中该层的 min 同样为 null（同一条诊断登记 `layer:<path>/annular_ring`）。
+//!
+//! 没有识别出任何铜层时 layers 为空，由 layer_copper_missing（与 inspect 共用 [`copper_missing`]）登记
+//! `board:board/copper_layer_count`，所以无论请求哪些字段 status 都不为 ok；请求了 annular_ring 时它为
+//! null 并登记在同一条诊断中。有铜层而 --layer 没有匹配到时不属于这种情况。
 
 pub mod area;
 pub mod certificate;
@@ -68,6 +72,7 @@ use copperlens_spec::request::{MeasureKind, MeasureRequest};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
+use crate::inspect::data::copper_missing;
 use crate::load::{load_board, LoadedBoard};
 
 use self::annular::{AnnularRing, CopperLayer};
@@ -379,6 +384,7 @@ pub fn run_with_limits(req: &MeasureRequest, limits: &budget::Limits) -> Measure
         ..
     } = tally;
 
+    let missing = copper_missing(&board);
     let annular_ring = wants.annular.then(|| {
         let copper: Vec<CopperLayer<'_>> = expanded
             .iter()
@@ -394,10 +400,18 @@ pub fn run_with_limits(req: &MeasureRequest, limits: &budget::Limits) -> Measure
         excluded.nonplated_holes = outcome.nonplated_holes;
         outcome
             .ring
+            .filter(|_| missing.is_none())
             .map_or(MeasureValue::Blocked, MeasureValue::Known)
     });
 
     diagnostics.extend(produced);
+    diagnostics.extend(missing.map(|d| {
+        if wants.annular {
+            d.blocking([annular::OUTPUT])
+        } else {
+            d
+        }
+    }));
     sort_diagnostics(&mut diagnostics);
     assign_ids(&mut diagnostics);
     let data = MeasureData {

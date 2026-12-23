@@ -18,6 +18,8 @@ pub struct BoardFile {
     pub format: Option<FormatKind>,
     pub sha256_hex: String,
     pub byte_len: u64,
+    /// 格式无法识别，但扩展名或内容像钻孔文件：其中的孔没有计入任何孔数。
+    pub suspected_drill: bool,
 }
 
 /// 一层的解析结果。

@@ -695,6 +695,7 @@ mod tests {
                 format: None,
                 sha256_hex: "00".repeat(32),
                 byte_len: 0,
+                suspected_drill: false,
             }],
             layers: Vec::new(),
             stack_order: copperlens_model::result::ResultValue::Known(Vec::new()),

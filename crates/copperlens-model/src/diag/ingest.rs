@@ -14,5 +14,7 @@ crate::diag_codes! {
         DuplicateContent => ("ingest_duplicate_content", Info, []),
         /// 按内容无法识别格式，文件保留但 format 为 null。
         UnrecognizedFile => ("ingest_unrecognized_file", Info, []),
+        /// 格式无法识别，但扩展名或内容像钻孔文件：其中的孔没有计入孔数（message 含判定依据）。
+        SuspectedDrill => ("ingest_suspected_drill", Warning, []),
     }
 }

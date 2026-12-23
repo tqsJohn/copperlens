@@ -2,6 +2,7 @@
 //! PII 脱敏与板框诊断。输出经 success_json 序列化后按 JSON 检查（与 CLI --json 相同）。所有者：TASK-014
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use std::collections::BTreeSet;
@@ -279,8 +280,150 @@ fn inspect_missing_fs_blocked() {
     assert_eq!(diags(&out, "gerber_fs_missing").len(), 1);
 }
 
+/// 可读的 Excellon（Siemens 习惯的 .ncd）：一个孔。
+const READABLE_DRILL: &str = "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nX1.0Y1.0\nM30\n";
+
+/// 3 个没有 X2 属性、文件名也无法识别的 Gerber 层加一个可读钻孔：没有任何铜层。
+fn no_copper_package(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = [
+        "EtchLayerTop.gdo",
+        "EtchLayerBottom.gdo",
+        "SoldermaskTop.gdo",
+    ]
+    .iter()
+    .zip(1..)
+    .map(|(name, i)| write(dir, name, &gerber(&[], &[(i * 1_000_000, 0)])))
+    .collect();
+    paths.push(write(dir, "ThruHoles.ncd", READABLE_DRILL));
+    paths
+}
+
+/// affected_outputs 非空的诊断的 code。
+fn blocking_codes(out: &Value) -> Vec<&str> {
+    out["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["affected_outputs"] != json!([]))
+        .map(|d| d["code"].as_str().expect("code"))
+        .collect()
+}
+
+/// 没有角色已知为铜的层（包括单个层文件、空包与角色冲突）：层数为 null 并登记，不是 0。
 #[test]
-fn inspect_override_resolves_status_ok() {
+fn no_copper_layer_count_is_null() {
+    type Build = fn(&Path) -> Vec<PathBuf>;
+    let cases: [(&str, Build); 6] = [
+        ("unknown layers and a readable drill", no_copper_package),
+        ("single layer file", |dir| {
+            vec![write(dir, "a.gdo", &gerber(&[], &[(1_000_000, 0)]))]
+        }),
+        ("empty directory", |dir| vec![dir.to_owned()]),
+        ("only a README", |dir| {
+            vec![write(dir, "README.txt", "fabrication notes\n")]
+        }),
+        ("role conflict in the only file", |dir| {
+            let attrs = [
+                "%TF.FileFunction,Copper,L1,Top*%",
+                "%TF.FileFunction,Soldermask,Top*%",
+            ];
+            vec![write(dir, "a.gbr", &gerber(&attrs, &[(1_000_000, 0)]))]
+        }),
+        ("only a drill file", |dir| {
+            vec![write(dir, "ThruHoles.ncd", READABLE_DRILL)]
+        }),
+    ];
+    for (name, build) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = inspect(&build(dir.path()));
+        assert_eq!(
+            out["data"]["board"]["copper_layer_count"],
+            Value::Null,
+            "{name}: {out}"
+        );
+        assert_eq!(out["status"], "blocked", "{name}: {out}");
+        let missing = diags(&out, "layer_copper_missing");
+        assert_eq!(missing.len(), 1, "{name}: {out}");
+        assert_eq!(
+            missing[0]["affected_outputs"],
+            json!(["board:board/copper_layer_count"]),
+            "{name}"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = inspect(&no_copper_package(dir.path()));
+    let holes = &out["data"]["board"]["holes"];
+    assert_eq!(holes["total_hits"], 1, "{out}");
+    assert_eq!(holes["counts_trusted"], true, "{out}");
+}
+
+/// resolve_with 列出每个角色未知的 Gerber 层（不含钻孔），照抄并改正取值即可解除。
+#[test]
+fn copper_missing_resolve_with_is_usable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let inputs = no_copper_package(dir.path());
+    let out = inspect(&inputs);
+    let missing = diags(&out, "layer_copper_missing");
+    assert_eq!(missing.len(), 1, "{out}");
+    let values: BTreeSet<&str> = missing[0]["resolve_with"]
+        .as_array()
+        .expect("resolve_with")
+        .iter()
+        .map(|r| {
+            assert_eq!(r["arg"], "layer_role");
+            r["value"].as_str().expect("value")
+        })
+        .collect();
+    assert_eq!(
+        values,
+        BTreeSet::from([
+            "EtchLayerBottom.gdo=Copper:L1:Top",
+            "EtchLayerTop.gdo=Copper:L1:Top",
+            "SoldermaskTop.gdo=Copper:L1:Top",
+        ])
+    );
+
+    let role = |file: &str, value: &str| FileOverride {
+        file: file.to_owned(),
+        arg: "layer_role".to_owned(),
+        value: value.to_owned(),
+    };
+    let text = inspect_text(
+        &inputs,
+        &[
+            role("EtchLayerTop.gdo", "Copper:L1:Top"),
+            role("EtchLayerBottom.gdo", "Copper:L2:Bot"),
+        ],
+    );
+    let out: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(out["data"]["board"]["copper_layer_count"], 2, "{out}");
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+}
+
+/// 反例：有角色已知为铜的层时层数照常给出，其余层未知也不影响。
+#[test]
+fn copper_known_has_no_copper_missing() {
+    let out = inspect(&[fixture("generated/packages/kicad-style.zip")]);
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["data"]["board"]["copper_layer_count"], 2);
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut inputs = no_copper_package(dir.path());
+    inputs.push(write(
+        dir.path(),
+        "top.gbr",
+        &gerber(&["%TF.FileFunction,Copper,L1,Top*%"], &[(9_000_000, 0)]),
+    ));
+    let out = inspect(&inputs);
+    assert_eq!(out["data"]["board"]["copper_layer_count"], 1, "{out}");
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+}
+
+/// 覆盖参数消除钻孔格式的阻断；只有钻孔文件，剩下的唯一阻断来自没有铜层。
+#[test]
+fn inspect_override_resolves_drill_format() {
     let item = FileOverride {
         file: "excellon-headless.drl".to_owned(),
         arg: "excellon_format".to_owned(),
@@ -291,7 +434,7 @@ fn inspect_override_resolves_status_ok() {
         &[item],
     );
     let out: Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(blocking_codes(&out), ["layer_copper_missing"], "{out}");
     let l = layer(&out, "excellon-headless.drl");
     assert_eq!(l["drill"]["format"], "inch,tz,2:4");
     assert!(!l["bbox_nm"].is_null());
@@ -595,17 +738,32 @@ fn inspect_layer_recognition_altium_gm1_outline_fallback() {
     assert!(diags(&out, "layer_outline_missing").is_empty());
 }
 
-/// 单独输入一个 GM1 文件（不是整板）：不回退，role 保持 other，且无任何诊断。
+/// 单独输入一个 GM1 文件（不是整板）：不回退，role 保持 other，唯一的诊断是没有铜层，其 resolve_with
+/// 同样列出角色为 other 的层。
 #[test]
 fn inspect_layer_recognition_single_gm1_stays_other() {
     let out = inspect(&[layer_recognition("altium-gm1").join("board.GM1")]);
-    assert_eq!(out["status"], "ok", "{out}");
     let layers = out["data"]["layers"].as_array().expect("layers");
     assert_eq!(layers.len(), 1, "{out}");
     assert_eq!(layers[0]["role"], "other");
     assert_eq!(layers[0]["role_detail"], "altium:GM<n>");
     assert_eq!(layers[0]["conflicted"], false);
-    assert_eq!(out["diagnostics"], json!([]), "{out}");
+    assert_eq!(
+        out["diagnostics"].as_array().expect("diagnostics").len(),
+        1,
+        "{out}"
+    );
+    assert_eq!(blocking_codes(&out), ["layer_copper_missing"], "{out}");
+    assert_eq!(
+        diags(&out, "layer_copper_missing")[0]["resolve_with"],
+        json!([{
+            "arg": "layer_role",
+            "value": "board.GM1=Copper:L1:Top",
+            "cli": "--layer-role board.GM1=Copper:L1:Top",
+            "mcp": {"layer_role": ["board.GM1=Copper:L1:Top"]},
+        }]),
+        "{out}"
+    );
 }
 
 #[test]
@@ -767,4 +925,282 @@ fn inspect_layer_recognition_gm1_job_size_keeps_gbrjob_outline() {
     assert_eq!(outline["height_nm"], 40_000_000);
     assert_eq!(layer(&out, "pkg/board.GM1")["role"], "other");
     assert!(diags(&out, "layer_role_conflict").is_empty(), "{out}");
+}
+
+/// kicad-style.zip（层数 2、孔数 10、status ok）加上给定的文件。
+fn with_kicad(files: &[PathBuf]) -> Value {
+    let mut inputs = vec![fixture("generated/packages/kicad-style.zip")];
+    inputs.extend(files.iter().cloned());
+    inspect(&inputs)
+}
+
+/// kicad-style.zip 自身的孔数、层数与 status 都不变，只有可信度可能不同。
+fn assert_kicad_counts(out: &Value, trusted: bool, case: &str) {
+    assert_eq!(out["status"], "ok", "{case}: {out}");
+    let board = &out["data"]["board"];
+    assert_eq!(board["copper_layer_count"], 2, "{case}");
+    assert_eq!(board["holes"]["total_hits"], 10, "{case}");
+    assert_eq!(board["holes"]["counts_trusted"], trusted, "{case}: {out}");
+}
+
+/// ingest_suspected_drill 所指的 path，按诊断顺序。
+fn suspected_paths(out: &Value) -> Vec<&str> {
+    diags(out, "ingest_suspected_drill")
+        .iter()
+        .map(|d| d["spans"][0]["path"].as_str().expect("path"))
+        .collect()
+}
+
+/// 没有 M48 与 T 行的 Allegro 风格钻孔：`;` 注释、坐标行、M00 换刀、R 重复。
+const TOOLLESS_DRILL: &str = "; plated\n%\nG90\nX001000Y002000\nM00\nR3X01Y00\nM30\n";
+
+const BY_EXTENSION: &str = "its extension is used only for drill files";
+const BY_CONTENT: &str = "it has lines that are only X/Y coordinates";
+
+/// 格式未识别但扩展名或内容像钻孔的文件：孔数不可信，诊断指向该文件并说明原因。
+#[test]
+fn suspected_drill_makes_counts_untrusted() {
+    let cases: [(&str, &str, &[&str]); 11] = [
+        ("a.drl", TOOLLESS_DRILL, &[BY_EXTENSION, BY_CONTENT]),
+        ("B.DRL", "\u{1}\0\u{2}\0binary", &[BY_EXTENSION]),
+        ("zero.drl", "", &[BY_EXTENSION]),
+        ("junk.xln", "plain text 1\n", &[BY_EXTENSION]),
+        ("junk.exc", "plain text 2\n", &[BY_EXTENSION]),
+        ("junk.ncd", "plain text 3\n", &[BY_EXTENSION]),
+        ("junk.DRD", "plain text 4\n", &[BY_EXTENSION]),
+        ("junk.tap", "plain text 5\n", &[BY_EXTENSION]),
+        ("junk.ROU", "plain text 6\n", &[BY_EXTENSION]),
+        ("holes", "X1.5Y-2.5\nM30\n", &[BY_CONTENT]),
+        ("prog.nc", "%\rG90\rX10Y20\rM30\r", &[BY_CONTENT]),
+    ];
+    for (name, text, reasons) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = with_kicad(&[write(dir.path(), name, text)]);
+        assert_kicad_counts(&out, false, name);
+        assert_eq!(suspected_paths(&out), [name], "{out}");
+        let diag = diags(&out, "ingest_suspected_drill")[0];
+        assert_eq!(diag["affected_outputs"], json!([]), "{name}");
+        let message = diag["message"].as_str().expect("message");
+        assert!(
+            message.contains("not included in the hole counts"),
+            "{message}"
+        );
+        for reason in [BY_EXTENSION, BY_CONTENT] {
+            assert_eq!(
+                message.contains(reason),
+                reasons.contains(&reason),
+                "{name}: {message}"
+            );
+        }
+        let unrecognized = diags(&out, "ingest_unrecognized_file");
+        assert!(
+            unrecognized.iter().any(|d| d["spans"][0]["path"] == name),
+            "{name}: {out}"
+        );
+    }
+}
+
+/// 反例：说明文字、BOM、钻孔报告、IPC-D-356、光绘等未识别的文件不算疑似钻孔。
+#[test]
+fn suspected_drill_ignores_other_files() {
+    let cases = [
+        ("README", "X1 crystal\nX1\nX1Y2 marker\n"),
+        ("bom.csv", "X1,Crystal\nY1,Crystal\n"),
+        ("report.txt", "Tool  Size  Count\nT1    0.3mm   120\n"),
+        ("drill.txt", "Drill all holes from the top side.\n"),
+        ("nc_param.txt", "FORMAT 2.4\nCOORDINATES ABSOLUTE\n"),
+        ("notes.txt", ""),
+        (
+            "net.ipc",
+            "P  UNITS CUST 0\n317GND  VIA  D0118PA00X+012500Y+009500X0236Y0000R000S0\n999\n",
+        ),
+        ("old.pho", "D10*\nX0100Y0100D03*\nM02*\n"),
+    ];
+    assert_kicad_counts(&with_kicad(&[]), true, "kicad-style");
+    for (name, text) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = with_kicad(&[write(dir.path(), name, text)]);
+        assert_kicad_counts(&out, true, name);
+        assert!(suspected_paths(&out).is_empty(), "{name}: {out}");
+        assert_eq!(diags(&out, "ingest_unrecognized_file").len(), 1, "{name}");
+    }
+}
+
+/// 内容重复的文件只保留一份：扩展名要看全部拷贝，否则 0 字节的 z.drl 会随 README.txt 被忽略。
+#[test]
+fn suspected_drill_seen_through_duplicates() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = with_kicad(&[
+        write(dir.path(), "README.txt", ""),
+        write(dir.path(), "z.drl", ""),
+    ]);
+    assert_kicad_counts(&out, false, "README.txt + z.drl");
+    assert_eq!(suspected_paths(&out), ["z.drl"], "{out}");
+
+    let out = with_kicad(&[
+        write(dir.path(), "a.drl", TOOLLESS_DRILL),
+        write(dir.path(), "b.drl", TOOLLESS_DRILL),
+    ]);
+    assert_kicad_counts(&out, false, "two copies");
+    assert_eq!(suspected_paths(&out), ["a.drl"], "{out}");
+}
+
+#[test]
+fn suspected_drill_without_copper() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = inspect(&[write(dir.path(), "a.drl", TOOLLESS_DRILL)]);
+    let holes = &out["data"]["board"]["holes"];
+    assert_eq!(holes["total_hits"], 0, "{out}");
+    assert_eq!(holes["counts_trusted"], false, "{out}");
+    assert_eq!(suspected_paths(&out), ["a.drl"], "{out}");
+    assert_eq!(diags(&out, "layer_copper_missing").len(), 1, "{out}");
+}
+
+/// Altium 的二进制 .DRL（合成内容）：格式未识别，内容判据不命中。
+const BINARY_DRILL: &str = "\u{1}\0\u{2}\0EIA binary";
+
+/// 只有文件头的 Excellon：识别得出格式，但没有孔也没有槽。
+const HEADER_ONLY_DRILL: &str = "M48\nMETRIC\nT01C0.3\n%\nM30\n";
+
+/// 只有一个槽、没有孔的 Excellon。
+const SLOT_ONLY_DRILL: &str =
+    "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nX1.0Y1.0G85X3.0Y1.0\nM30\n";
+
+/// 按相对路径写出一个目录包，返回其 inspect 输出（path 以 `pkg/` 开头）。
+fn inspect_pkg(files: &[(&str, &str)]) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("pkg");
+    for (name, text) in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        fs::write(&path, text).expect("write test file");
+    }
+    inspect(&[root])
+}
+
+/// 同一目录内主干同名的 .TXT 已给出同一批孔（Altium）：只凭扩展名命中的 .DRL 是它的副本，不算疑似。
+#[test]
+fn suspected_drill_skips_companion_copy() {
+    let cases: [&[(&str, &str)]; 4] = [
+        &[("Board.TXT", READABLE_DRILL), ("Board.DRL", BINARY_DRILL)],
+        &[("board.txt", READABLE_DRILL), ("BOARD.drl", BINARY_DRILL)],
+        &[
+            ("nc/Board.TXT", READABLE_DRILL),
+            ("nc/Board.DRL", BINARY_DRILL),
+        ],
+        // Board.TXT 与 A.TXT 内容相同而被丢弃：它的孔仍由 A.TXT 计入
+        &[
+            ("A.TXT", READABLE_DRILL),
+            ("Board.TXT", READABLE_DRILL),
+            ("Board.DRL", BINARY_DRILL),
+        ],
+    ];
+    for files in cases {
+        let out = inspect_pkg(files);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["total_hits"], 1, "{files:?}: {out}");
+        assert_eq!(holes["counts_trusted"], true, "{files:?}: {out}");
+        assert!(suspected_paths(&out).is_empty(), "{files:?}: {out}");
+    }
+
+    // 同一 zip 内的目录
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("board.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).expect("create zip"));
+    for (name, text) in [
+        ("nc/Board.TXT", READABLE_DRILL),
+        ("nc/Board.DRL", BINARY_DRILL),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .expect("start member");
+        zip.write_all(text.as_bytes()).expect("write member");
+    }
+    zip.finish().expect("finish zip");
+    let out = inspect(&[path]);
+    let holes = &out["data"]["board"]["holes"];
+    assert_eq!(holes["total_hits"], 1, "{out}");
+    assert_eq!(holes["counts_trusted"], true, "{out}");
+    assert!(suspected_paths(&out).is_empty(), "{out}");
+}
+
+/// 同名 Excellon 只有槽时同样已给出那批槽，.DRL 仍是副本。
+#[test]
+fn suspected_drill_skips_companion_with_only_slots() {
+    let out = inspect_pkg(&[("B.TXT", SLOT_ONLY_DRILL), ("B.DRL", BINARY_DRILL)]);
+    let holes = &out["data"]["board"]["holes"];
+    assert_eq!(holes["total_hits"], 0, "{out}");
+    assert_eq!(holes["total_slots"], 1, "{out}");
+    assert_eq!(holes["counts_trusted"], true, "{out}");
+    assert!(suspected_paths(&out).is_empty(), "{out}");
+}
+
+/// 同名 Excellon 没有孔也没有槽（包括它是另一份文件的重复拷贝）：.DRL 的孔没有计入，仍为疑似。
+#[test]
+fn suspected_drill_companion_without_holes_does_not_exempt() {
+    let cases: [&[(&str, &str)]; 2] = [
+        &[("B.TXT", HEADER_ONLY_DRILL), ("B.DRL", BINARY_DRILL)],
+        &[
+            ("A.TXT", HEADER_ONLY_DRILL),
+            ("B.TXT", HEADER_ONLY_DRILL),
+            ("B.DRL", BINARY_DRILL),
+        ],
+    ];
+    for files in cases {
+        let out = inspect_pkg(files);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["total_hits"], 0, "{files:?}: {out}");
+        assert_eq!(holes["counts_trusted"], false, "{files:?}: {out}");
+        assert_eq!(suspected_paths(&out), ["pkg/B.DRL"], "{files:?}: {out}");
+    }
+}
+
+/// 主干或目录不同、同名文件不是 Excellon、内容判据命中、扩展名不是 .TXT 配 .DRL：仍为疑似。
+#[test]
+fn suspected_drill_companion_rule_is_narrow() {
+    let copper = gerber(&["%TF.FileFunction,Copper,L1,Top*%"], &[(1_000_000, 0)]);
+    let cases: [(&[(&str, &str)], &str); 8] = [
+        (
+            &[("Board.TXT", READABLE_DRILL), ("Other.DRL", BINARY_DRILL)],
+            "pkg/Other.DRL",
+        ),
+        (
+            &[
+                ("a/Board.TXT", READABLE_DRILL),
+                ("b/Board.DRL", BINARY_DRILL),
+            ],
+            "pkg/b/Board.DRL",
+        ),
+        (
+            &[("Board.gbr", &copper), ("Board.DRL", BINARY_DRILL)],
+            "pkg/Board.DRL",
+        ),
+        (
+            &[("Board.TXT", "drill notes\n"), ("Board.DRL", BINARY_DRILL)],
+            "pkg/Board.DRL",
+        ),
+        (
+            &[("Board.TXT", READABLE_DRILL), ("Board.DRL", TOOLLESS_DRILL)],
+            "pkg/Board.DRL",
+        ),
+        (
+            &[("B.drl", READABLE_DRILL), ("B.rou", BINARY_DRILL)],
+            "pkg/B.rou",
+        ),
+        (
+            &[("B.xln", READABLE_DRILL), ("B.drl", BINARY_DRILL)],
+            "pkg/B.drl",
+        ),
+        (
+            &[("B.TXT", READABLE_DRILL), ("B.rou", BINARY_DRILL)],
+            "pkg/B.rou",
+        ),
+    ];
+    for (files, path) in cases {
+        let out = inspect_pkg(files);
+        assert_eq!(
+            out["data"]["board"]["holes"]["counts_trusted"], false,
+            "{files:?}: {out}"
+        );
+        assert_eq!(suspected_paths(&out), [path], "{files:?}: {out}");
+    }
 }

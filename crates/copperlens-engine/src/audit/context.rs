@@ -522,13 +522,14 @@ mod tests {
             ctx.edge_type,
             SelectorValue::known(EdgeType::Vcut, Basis::Cli)
         );
-        assert_eq!(ctx.layer_count, SelectorValue::known(0, Basis::Identify));
+        // 没有铜层：层数未知，不是 0
+        assert_eq!(ctx.layer_count, SelectorValue::unknown());
         let sel = ctx.selectors(layer_position(LayerRole::CopperInner), Some(HoleClass::Pth));
         assert_eq!(
             sel,
             Selectors {
                 copper_weight: Some(CopperWeight::Oz2),
-                layer_count: Some(0),
+                layer_count: None,
                 layer_position: Some(LayerPosition::Inner),
                 mask_color: None,
                 edge_type: Some(EdgeType::Vcut),
@@ -545,7 +546,11 @@ mod tests {
         );
         assert_eq!(layer_position(LayerRole::SoldermaskTop), None);
         // 叠层顺序 Blocked → 层数未知
-        let mut blocked = board(None);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/packages/kicad-style");
+        let mut blocked = load_board(&[dir], &[]).unwrap().board;
+        let ctx = selector_context(&blocked, &params(None, None), &mut Vec::new());
+        assert_eq!(ctx.layer_count, SelectorValue::known(2, Basis::Identify));
         blocked.stack_order = ResultValue::Blocked(Vec::new());
         let ctx = selector_context(&blocked, &params(None, None), &mut Vec::new());
         assert_eq!(ctx.layer_count, SelectorValue::unknown());
