@@ -1,0 +1,14 @@
+M48
+;LEADER: 12
+;FILE  : demo-board-1-4.drl
+;DESIGN: demo-board.brd
+;T01 Holesize 1. = 10.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 6
+INCH,TZ
+T01C.010
+%
+G90
+T01
+X5000Y10000
+R03X250
+R02Y-500
+M30

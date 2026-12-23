@@ -1,6 +1,6 @@
-//! 钻孔 / 路由状态机（PITFALLS E5 / E9 / E11）：选刀、hit、G85 槽孔、G00 → M15 → G01 / G02 / G03 → M16 路由
-//! （XNC 的 A 半径取 ≤ 180° 的圆心，或方言 I / J 相对圆心）、重复码 / 图案 / 镜像等罕见命令，以及按 tool 的
-//! hit / slot 计数。
+//! 钻孔 / 路由状态机（PITFALLS E5 / E9 / E11）：选刀、hit、R 重复码（按增量展开）、G85 槽孔、
+//! G00 → M15 → G01 / G02 / G03 → M16 路由（XNC 的 A 半径取 ≤ 180° 的圆心，或方言 I / J 相对圆心）、
+//! 图案 / 镜像等罕见命令，以及按 tool 的 hit / slot 计数（孔数先按每文件上限计费再保存孔位）。
 //!
 //! 格式未定时（format = None）仍完整执行以统计 counts，但不解码坐标、不构造 DrillHit / DrillSlot；
 //! 不依赖格式的诊断（选刀、路由结构、罕见命令）在两种模式下相同。
@@ -21,6 +21,9 @@ use super::coord::{self, Axis, CoordError};
 /// 合理孔径的下限与上限（PITFALLS E6）：超出时告警，不自动换算。
 const MIN_DIAMETER: Nm = Nm(50_000);
 const MAX_DIAMETER: Nm = Nm(10_000_000);
+
+/// 每个文件的孔数上限（原始孔 + R 展开）：先计费再保存孔位，越过上限后不再保存。
+const HITS_PER_FILE_MAX: u64 = 2_000_000;
 
 /// 一条可执行的语句及其位置（行内代码部分）。
 #[derive(Debug, Clone)]
@@ -56,7 +59,15 @@ pub(super) enum StmtKind<'a> {
     UnitSwitch(LengthUnit),
     /// `M30`。
     End,
-    /// 影响孔数且未实现的命令：R 重复码、M25 / M01 / M02 / M08 图案、M97 / M98 文字。
+    /// R<n>：按 X / Y 增量再钻 n 个孔（缺省轴为 0）。
+    Repeat {
+        count: u32,
+        x: Option<&'a [u8]>,
+        y: Option<&'a [u8]>,
+    },
+    /// M48 头中的 R（含体中再次进入的头）：不展开，孔数不可信。
+    RepeatInHeader,
+    /// 影响孔数且未实现的命令：M25 / M01 / M02 / M08 图案、M97 / M98 文字、格式不对的 R。
     Untrusted(&'static str),
     /// 影响几何且未实现的命令：M70 / M80 / M90、非零 G93、钻孔固定循环。
     Unsupported(&'static str),
@@ -197,7 +208,10 @@ pub(super) fn parse_stmt(code: &[u8]) -> StmtKind<'_> {
         b'M' => m_code(first.value, rest),
         b'G' => g_code(first.value, rest),
         b'X' | b'Y' => coord(None, &words),
-        b'R' if integer(first.value).is_some() && only(rest, b"XY") => StmtKind::Untrusted("R"),
+        b'R' if only(rest, b"XY") => match integer(first.value) {
+            Some(count) => repeat(count, rest),
+            None => StmtKind::Unknown,
+        },
         b'F' | b'S' if only(&words, b"FS") => StmtKind::NoOp,
         _ => StmtKind::Unknown,
     }
@@ -206,6 +220,19 @@ pub(super) fn parse_stmt(code: &[u8]) -> StmtKind<'_> {
 /// 所有字的字母都在 letters 中。
 fn only(words: &[Word<'_>], letters: &[u8]) -> bool {
     words.iter().all(|w| letters.contains(&w.letter))
+}
+
+/// `R<n>[X<dx>][Y<dy>]`：每个轴至多一次且值非空，否则为格式不对的 R。
+fn repeat<'a>(count: u32, rest: &[Word<'a>]) -> StmtKind<'a> {
+    let (mut x, mut y) = (None, None);
+    for w in rest {
+        let axis = if w.letter == b'X' { &mut x } else { &mut y };
+        if axis.is_some() || w.value.is_empty() {
+            return StmtKind::Untrusted("R");
+        }
+        *axis = Some(w.value);
+    }
+    StmtKind::Repeat { count, x, y }
 }
 
 fn tool<'a>(value: &[u8], rest: &[Word<'a>]) -> StmtKind<'a> {
@@ -458,6 +485,15 @@ struct Route {
     tool: Option<u32>,
 }
 
+/// 最近一次落刀的几何（R 重复码只在上一次是钻孔时展开）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    None,
+    Hit,
+    Slot,
+    Route,
+}
+
 /// 去重后的诊断：同一 (code, 类别) 只出一条，位置取第一次出现，message 附出现次数。
 type Notes = BTreeMap<(DiagCode, &'static str), (SrcPos, String, u32)>;
 
@@ -476,6 +512,11 @@ struct Machine<'p> {
     x: Axis,
     y: Axis,
     tool: Option<u32>,
+    last: Last,
+    /// 已计费的孔数（含 R 展开，与格式无关）。
+    holes: u64,
+    /// 已越过 HITS_PER_FILE_MAX：此后不再保存孔位。
+    over_budget: bool,
     out: Exec,
     /// excellon_tool_change_missing 在 out.diags 中的下标。
     missing_tool: Option<usize>,
@@ -496,6 +537,9 @@ impl<'p> Machine<'p> {
             x: Axis::ORIGIN,
             y: Axis::ORIGIN,
             tool: None,
+            last: Last::None,
+            holes: 0,
+            over_budget: false,
             out: Exec {
                 counts_trusted: true,
                 ..Exec::default()
@@ -535,12 +579,26 @@ impl<'p> Machine<'p> {
             StmtKind::RouteUp => self.route_up(pos),
             StmtKind::UnitSwitch(unit) => self.unit_switch(*unit, pos),
             StmtKind::End => self.abandon_route(),
-            StmtKind::Untrusted(what) => self.note(
+            StmtKind::Repeat { count, x, y } => self.repeat(*count, *x, *y, pos),
+            StmtKind::RepeatInHeader => self.note(
                 ExcellonCode::HitCountUntrusted.into(),
-                what,
+                "R inside the M48 header",
                 pos,
-                format!("{what} (repeat code, pattern or text) is not supported; hole counts are not trusted and hit positions are withheld"),
+                "R inside the M48 header is not expanded; hole counts are not trusted and hit positions are withheld".to_owned(),
             ),
+            StmtKind::Untrusted(what) => {
+                let kind = match *what {
+                    "M97" | "M98" => "text",
+                    "R" => "malformed repeat code",
+                    _ => "pattern",
+                };
+                self.note(
+                    ExcellonCode::HitCountUntrusted.into(),
+                    what,
+                    pos,
+                    format!("{what} ({kind}) is not supported; hole counts are not trusted and hit positions are withheld"),
+                );
+            }
             StmtKind::Unsupported(what) => self.note(
                 ExcellonCode::UnsupportedCommand.into(),
                 what,
@@ -609,6 +667,9 @@ impl<'p> Machine<'p> {
         } else {
             from
         };
+        if c.motion.is_some() {
+            self.last = Last::Route;
+        }
         match c.motion {
             Some(Motion::Rapid) => {
                 self.route_mode = true;
@@ -674,15 +735,7 @@ impl<'p> Machine<'p> {
                 valid = false;
                 continue;
             };
-            if coord::shape(text) != coord::Shape::Zero {
-                // scale ≤ decimal::MAX_DIGITS，转换不会失败；u8::MAX 兜底只会让 diff 容差溢出而被阻断
-                let s = u8::try_from(value.scale).unwrap_or(u8::MAX);
-                self.out
-                    .coord_decimals
-                    .entry(unit)
-                    .and_modify(|d| *d = (*d).max(s))
-                    .or_insert(s);
-            }
+            self.record_decimals(text, value, unit);
             let incremental = self.incremental;
             let axis = if is_x { &mut self.x } else { &mut self.y };
             let result = if incremental {
@@ -706,6 +759,19 @@ impl<'p> Machine<'p> {
                 self.decimal_note(e, b"", pos);
                 None
             }
+        }
+    }
+
+    /// 记录成功解码的非零坐标数字串的小数位数（见 `Exec::coord_decimals`）。
+    fn record_decimals(&mut self, text: &[u8], value: Decimal, unit: LengthUnit) {
+        if coord::shape(text) != coord::Shape::Zero {
+            // scale ≤ decimal::MAX_DIGITS，转换不会失败；u8::MAX 兜底只会让 diff 容差溢出而被阻断
+            let s = u8::try_from(value.scale).unwrap_or(u8::MAX);
+            self.out
+                .coord_decimals
+                .entry(unit)
+                .and_modify(|d| *d = (*d).max(s))
+                .or_insert(s);
         }
     }
 
@@ -769,13 +835,134 @@ impl<'p> Machine<'p> {
     }
 
     fn hit(&mut self, at: Option<Point>, pos: SrcPos) {
+        self.last = Last::Hit;
+        let store = self.charge(1, pos);
         let Some(tool) = self.tool else {
             self.tool_missing(pos, false);
             return;
         };
         self.out.counts.entry(tool).or_default().hits += 1;
-        if let Some(at) = at {
+        if let (Some(at), true) = (at, store) {
             self.out.hits.push(DrillHit { tool, at, pos });
+        }
+    }
+
+    /// 孔数上限计费（在保存任何孔位之前）：返回这一批 n 个孔是否可以保存。越过上限的那一批及其后的
+    /// 孔都不保存，只出一条 excellon_hit_budget_exceeded；孔数仍照常精确统计。
+    fn charge(&mut self, n: u64, pos: SrcPos) -> bool {
+        let total = self.holes.checked_add(n);
+        self.holes = total.unwrap_or(u64::MAX);
+        let store = !self.over_budget && total.is_some_and(|t| t <= HITS_PER_FILE_MAX);
+        if !store && !self.over_budget {
+            self.over_budget = true;
+            self.note(
+                ExcellonCode::HitBudgetExceeded.into(),
+                "budget",
+                pos,
+                format!(
+                    "the file produces more than {HITS_PER_FILE_MAX} holes (including R repeats); \
+                     positions beyond the limit are not stored, so hits are withheld; hole counts \
+                     stay exact"
+                ),
+            );
+        }
+        store
+    }
+
+    /// `R<n>`：从当前位置起按 (dx, dy) 在文件网格上再钻 n 个孔（G90 下同样是增量，缺省轴为 0，换刀不
+    /// 重置位置）；展开的孔属于当前 tool、共用 R 行的位置，之后的当前位置是最后一个展开的孔。孔数与格式
+    /// 无关；R0、没有 X / Y、尚无孔、槽孔或路由之后的 R 不展开，孔数不可信。
+    fn repeat(&mut self, count: u32, x: Option<&[u8]>, y: Option<&[u8]>, pos: SrcPos) {
+        let untrusted: Option<(&'static str, &str)> = if count == 0 {
+            Some(("R0", "R0 repeats no hole"))
+        } else if x.is_none() && y.is_none() {
+            Some(("R without X / Y", "R without an X or Y increment"))
+        } else if self.route_mode
+            || self.route.is_some()
+            || matches!(self.last, Last::Slot | Last::Route)
+        {
+            Some((
+                "R after a slot or route",
+                "R after a G85 slot or a route (G00–G03 / M15) is not expanded",
+            ))
+        } else if self.last == Last::None {
+            Some((
+                "R before any hole",
+                "R before any hole has been drilled has no start position",
+            ))
+        } else {
+            None
+        };
+        if let Some((key, reason)) = untrusted {
+            self.note(
+                ExcellonCode::HitCountUntrusted.into(),
+                key,
+                pos,
+                format!("{reason}; hole counts are not trusted and hit positions are withheld"),
+            );
+            return;
+        }
+        let n = u64::from(count);
+        let store = self.charge(n, pos);
+        match self.tool {
+            Some(tool) => {
+                let counts = self.out.counts.entry(tool).or_default();
+                counts.hits = counts.hits.saturating_add(n);
+            }
+            None => self.tool_missing(pos, false),
+        }
+        self.last = Last::Hit;
+        let Some((number, unit)) = self.grid() else {
+            return;
+        };
+        let mut deltas = Vec::with_capacity(2);
+        for (text, is_x) in [(x, true), (y, false)] {
+            let Some(text) = text else {
+                continue;
+            };
+            let value = self.decode_value(text, number, pos);
+            let Some(value) = value else {
+                return;
+            };
+            self.record_decimals(text, value, unit);
+            deltas.push((text, is_x, value));
+        }
+        match self.tool {
+            Some(tool) if store => {
+                for _ in 0..count {
+                    for &(text, is_x, delta) in &deltas {
+                        let axis = if is_x { &mut self.x } else { &mut self.y };
+                        if let Err(e) = axis.add(delta) {
+                            self.decimal_note(e, text, pos);
+                            return;
+                        }
+                    }
+                    match (self.x.nm(unit), self.y.nm(unit)) {
+                        (Ok(x), Ok(y)) => self.out.hits.push(DrillHit {
+                            tool,
+                            at: Point { x, y },
+                            pos,
+                        }),
+                        (Err(e), _) | (_, Err(e)) => {
+                            self.decimal_note(e, b"", pos);
+                            return;
+                        }
+                    }
+                }
+            }
+            // 不保存孔位：一次跳到最后一个孔
+            _ => {
+                for &(text, is_x, delta) in &deltas {
+                    let axis = if is_x { &mut self.x } else { &mut self.y };
+                    let moved = delta
+                        .checked_mul_int(i64::from(count))
+                        .ok_or(DecimalError::Overflow)
+                        .and_then(|total| axis.add(total));
+                    if let Err(e) = moved {
+                        self.decimal_note(e, text, pos);
+                    }
+                }
+            }
         }
     }
 
@@ -787,6 +974,7 @@ impl<'p> Machine<'p> {
         end_y: Option<&[u8]>,
         pos: SrcPos,
     ) {
+        self.last = Last::Slot;
         let to = self.apply_axes(end_x, end_y, pos);
         let Some(tool) = self.tool else {
             self.tool_missing(pos, true);
@@ -804,6 +992,7 @@ impl<'p> Machine<'p> {
 
     fn route_down(&mut self, pos: SrcPos) {
         self.route_mode = true;
+        self.last = Last::Route;
         if self.route.is_none() {
             self.route = Some(Route {
                 start: self.point(),
@@ -1104,6 +1293,7 @@ impl<'p> Machine<'p> {
             let blocked: &[&str] = match code {
                 DiagCode::Excellon(ExcellonCode::HitCountUntrusted) => &["hits", "counts"],
                 DiagCode::Excellon(ExcellonCode::SlotUnsupported) => &[],
+                DiagCode::Excellon(ExcellonCode::HitBudgetExceeded) => &["hits"],
                 _ => &["hits", "slots"],
             };
             self.out
@@ -1244,7 +1434,35 @@ mod tests {
             parse_stmt(b"G93X1Y0"),
             StmtKind::Unsupported("G93")
         ));
-        assert!(matches!(parse_stmt(b"R3X1.0"), StmtKind::Untrusted("R")));
+        assert!(matches!(
+            parse_stmt(b"R3X1.0"),
+            StmtKind::Repeat {
+                count: 3,
+                x: Some(b"1.0"),
+                y: None
+            }
+        ));
+        assert!(matches!(
+            parse_stmt(b"R03Y-10000"),
+            StmtKind::Repeat {
+                count: 3,
+                x: None,
+                y: Some(b"-10000")
+            }
+        ));
+        assert!(matches!(
+            parse_stmt(b"R3"),
+            StmtKind::Repeat {
+                count: 3,
+                x: None,
+                y: None
+            }
+        ));
+        // 重复的轴或空值：格式不对的 R
+        assert!(matches!(parse_stmt(b"R3X1X2"), StmtKind::Untrusted("R")));
+        assert!(matches!(parse_stmt(b"R3X"), StmtKind::Untrusted("R")));
+        // 非整数次数仍是未知命令
+        assert!(matches!(parse_stmt(b"R3.5X1"), StmtKind::Unknown));
         assert!(matches!(parse_stmt(b"M97,ABC"), StmtKind::Untrusted("M97")));
         assert!(matches!(parse_stmt(b"METRIC"), StmtKind::Unknown));
         assert!(matches!(parse_stmt(b"G04X1"), StmtKind::Unknown));
@@ -1259,6 +1477,27 @@ mod tests {
         assert!(matches!(c.center, Some(Center::Radius(b"2.0"))));
         assert!(matches!(parse_stmt(b"X1Y2X3"), StmtKind::Unknown));
         assert!(matches!(parse_stmt(b"X1G85"), StmtKind::Unknown));
+    }
+
+    #[test]
+    fn repeat_budget_charged_before_allocation() {
+        use super::super::{header, lexer};
+        let text = b"M48\nMETRIC\nT1C0.100\n%\nT1\nX0Y0\nR999999999X0.001\nM30\n";
+        let scan = header::scan(&lexer::lex(text), "t.drl", lexer::eof_pos(text));
+        let format = ExcellonFormat {
+            unit: LengthUnit::Mm,
+            number: NumberFormat::Decimal,
+        };
+        let exec = execute(&scan.stmts, Some(format), "t.drl");
+        // 越过上限的那一批孔一个也不保存
+        assert_eq!(exec.hits.len(), 1);
+        assert_eq!(exec.counts[&1].hits, 1_000_000_000);
+        let budget = exec
+            .diags
+            .iter()
+            .filter(|d| d.code.as_str() == "excellon_hit_budget_exceeded")
+            .count();
+        assert_eq!(budget, 1);
     }
 
     /// 解析一个 Excellon 文本，返回 DrillDoc.coord_decimals。

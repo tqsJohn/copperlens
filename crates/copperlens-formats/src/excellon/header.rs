@@ -152,6 +152,11 @@ impl<'a> Scanner<'a, '_> {
                         self.push(kind, pos)
                     }
                     StmtKind::Unknown => self.unknown(code, pos),
+                    // 头中的 R（含体中再次进入的头）同样结束头，但不展开，X / Y 也不计入位数
+                    StmtKind::Repeat { .. } => {
+                        self.section = Section::Body;
+                        self.push(StmtKind::RepeatInHeader, pos);
+                    }
                     // 缺少 `%` 的头：第一条体语句结束头
                     _ => {
                         self.section = Section::Body;
@@ -175,6 +180,12 @@ impl<'a> Scanner<'a, '_> {
                 kind => {
                     if let StmtKind::Coord(coord) = &kind {
                         for text in coord.numbers() {
+                            self.out.digits.add(text, pos);
+                        }
+                        self.out.first_dependent.get_or_insert(pos);
+                    }
+                    if let StmtKind::Repeat { x, y, .. } = &kind {
+                        for text in [*x, *y].into_iter().flatten() {
                             self.out.digits.add(text, pos);
                         }
                         self.out.first_dependent.get_or_insert(pos);
@@ -716,6 +727,17 @@ mod tests {
         assert_eq!(unit_line(b"METRICS"), None);
         assert_eq!(command_key(b"G04X1"), "G04");
         assert_eq!(command_key(b"DETECT,ON"), "DETECT");
+    }
+
+    #[test]
+    fn repeat_numbers_count_as_digits() {
+        let scan = scan_text(b"M48\nINCH,TZ\nT01C.010\n%\nT01\nX125000Y125000\nR02X0250\nM30\n");
+        assert_eq!(scan.digits.count, 3);
+        assert_eq!(scan.digits.min_len, 4);
+        assert_eq!(
+            scan.digits.lead_zero.map(|(len, pos)| (len, pos.line)),
+            Some((4, 7))
+        );
     }
 
     #[test]

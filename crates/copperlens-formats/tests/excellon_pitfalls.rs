@@ -598,20 +598,227 @@ fn tool_diameter_suspicious_no_autoconvert() {
 }
 
 #[test]
-fn repeat_code_marks_counts_untrusted() {
+fn repeat_code_expands_holes() {
     let file = excellon("repeat-code.drl");
     let (doc, diags) = run(&file, &[]);
-    let diag = only(&diags, "excellon_hit_count_untrusted");
-    assert_eq!(diag.severity, Severity::Degraded);
+    assert!(
+        !codes(&diags).contains(&"excellon_hit_count_untrusted"),
+        "{:?}",
+        codes(&diags)
+    );
+    assert!(doc.counts_trusted);
+    assert_eq!(doc.counts[&1].hits, 4);
     assert_eq!(
-        diag.affected_outputs,
+        points(&doc),
         [
-            format!("file:{}/hits", file.path),
-            format!("file:{}/counts", file.path)
+            pt(1_000_000, 1_000_000),
+            pt(2_000_000, 1_000_000),
+            pt(3_000_000, 1_000_000),
+            pt(4_000_000, 1_000_000)
         ]
     );
+    let hits = known(&doc.hits);
+    assert_eq!(hits[0].pos.line, 6);
+    // 展开的孔共用 R 行的位置
+    assert!(hits[1..].iter().all(|h| h.pos.line == 7));
+}
+
+/// tool 的孔位（按文件顺序）。
+fn tool_points(doc: &DrillDoc, tool: u32) -> Vec<Point> {
+    known(&doc.hits)
+        .iter()
+        .filter(|h| h.tool == tool)
+        .map(|h| h.at)
+        .collect()
+}
+
+#[test]
+fn repeat_fixed_width_with_override() {
+    let file = excellon("allegro-repeat-fixed.drl");
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:5");
+    let (doc, diags) = run(&file, &[ovr]);
+    assert!(!codes(&diags).contains(&"excellon_hit_count_untrusted"));
+    // R 只沿 X 或只沿 Y 增量；换刀不重置位置
+    assert_eq!(
+        tool_points(&doc, 1),
+        [
+            pt(25_400_000, 50_800_000),
+            pt(27_940_000, 50_800_000),
+            pt(30_480_000, 50_800_000),
+            pt(33_020_000, 50_800_000)
+        ]
+    );
+    assert_eq!(
+        tool_points(&doc, 2),
+        [
+            pt(33_020_000, 54_610_000),
+            pt(33_020_000, 58_420_000),
+            pt(101_600_000, 58_420_000)
+        ]
+    );
+    let counts: Vec<(u32, u64)> = doc.counts.iter().map(|(&t, c)| (t, c.hits)).collect();
+    assert_eq!(counts, [(1, 4), (2, 3)]);
+}
+
+#[test]
+fn repeat_counts_trusted_while_format_undetermined() {
+    // D-7：R 展开后的孔数与坐标格式无关
+    let file = excellon("allegro-repeat-fixed.drl");
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(doc.hits.is_blocked());
+    assert_eq!(doc.counts[&1].hits, 4);
+    assert_eq!(doc.counts[&2].hits, 3);
+    assert!(doc.counts_trusted);
+    assert!(!codes(&diags).contains(&"excellon_hit_count_untrusted"));
+    let recommended: Vec<&Candidate> = diag.candidates.iter().filter(|c| c.recommended).collect();
+    assert_eq!(recommended.len(), 1, "{:?}", diag.candidates);
+    assert_eq!(reading(recommended[0]), "inch,tz,2:5");
+    assert!(diag.chosen.is_none());
+}
+
+#[test]
+fn repeat_tz_increments() {
+    let file = excellon("allegro-repeat-tz.drl");
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:4");
+    let (doc, _) = run(&file, &[ovr]);
+    assert_eq!(
+        points(&doc),
+        [
+            pt(12_700_000, 25_400_000),
+            pt(13_335_000, 25_400_000),
+            pt(13_970_000, 25_400_000),
+            pt(14_605_000, 25_400_000),
+            pt(14_605_000, 24_130_000),
+            pt(14_605_000, 22_860_000)
+        ]
+    );
+    assert_eq!(doc.counts[&1].hits, 6);
+}
+
+#[test]
+fn repeat_conservative_cases_stay_untrusted() {
+    let (doc, diags) = run(&excellon("repeat-edge-cases.drl"), &[]);
+    let untrusted: Vec<&Diagnostic> = diags
+        .iter()
+        .filter(|d| d.code.as_str() == "excellon_hit_count_untrusted")
+        .collect();
+    assert_eq!(untrusted.len(), 4, "{:?}", codes(&diags));
+    let mut starts = Vec::new();
+    for prefix in [
+        "R before any hole",
+        "R0 repeats no hole",
+        "R without an X or Y increment",
+        "R after a G85 slot or a route",
+    ] {
+        let found: Vec<&&Diagnostic> = untrusted
+            .iter()
+            .filter(|d| d.message.starts_with(prefix))
+            .collect();
+        assert_eq!(found.len(), 1, "{prefix}: {untrusted:?}");
+        starts.push(found[0]);
+    }
+    assert!(
+        starts[3].message.contains("(2 occurrences"),
+        "{}",
+        starts[3].message
+    );
+    assert_eq!(doc.counts[&1].hits, 1);
+    assert_eq!(doc.counts[&1].slots, 2);
     assert!(!doc.counts_trusted);
-    assert_eq!(doc.hits, ResultValue::Blocked(vec![diag.id.clone()]));
+    assert!(doc.hits.is_blocked());
+}
+
+#[test]
+fn repeat_in_header_is_not_expanded() {
+    // 第一个头中的 R
+    let file = source(
+        "r-header.drl",
+        b"M48\nMETRIC\nR2X1.0\nT1C0.800\n%\nT1\nX1.0Y1.0\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_hit_count_untrusted");
+    assert!(
+        diag.message.starts_with("R inside the M48 header"),
+        "{}",
+        diag.message
+    );
+    assert_eq!(diag.spans[0].line, 3);
+    assert_eq!(doc.counts[&1].hits, 1);
+    assert!(!doc.counts_trusted);
+
+    // 钻过孔之后再次进入的头中的 R：已有孔与 tool 也不展开
+    let file = source(
+        "r-reenter.drl",
+        b"M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\nM48\nR2X1.0\n%\nX2.0Y1.0\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_hit_count_untrusted");
+    assert!(
+        diag.message.starts_with("R inside the M48 header"),
+        "{}",
+        diag.message
+    );
+    assert_eq!(diag.spans[0].line, 8);
+    assert_eq!(doc.counts[&1].hits, 2);
+    assert!(!doc.counts_trusted);
+    assert!(doc.hits.is_blocked());
+}
+
+#[test]
+fn repeat_without_tool_reports_tool_change_missing() {
+    let file = source("r-notool.drl", b"M48\nMETRIC\n%\nX1.0Y1.0\nR2X1.0\nM30\n");
+    let (doc, diags) = run(&file, &[]);
+    let found = codes(&diags);
+    assert!(found.contains(&"excellon_tool_change_missing"), "{found:?}");
+    assert!(
+        !found.contains(&"excellon_hit_count_untrusted"),
+        "{found:?}"
+    );
+    assert!(doc.counts.is_empty());
+    assert!(!doc.counts_trusted);
+}
+
+#[test]
+fn repeat_budget_blocks_hits_keeps_counts() {
+    let file = source(
+        "r-budget.drl",
+        b"M48\nMETRIC\nT1C0.100\n%\nT1\nX0Y0\nR999999999X0.001\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert_eq!(doc.counts[&1].hits, 1_000_000_000);
+    let budget = only(&diags, "excellon_hit_budget_exceeded");
+    assert_eq!(budget.severity, Severity::Degraded);
+    assert_eq!(
+        budget.affected_outputs,
+        [format!("file:{}/hits", file.path)]
+    );
+    assert!(doc.counts_trusted);
+    // 没有格式诊断：孔位只被孔数上限阻断
+    assert_eq!(doc.hits, ResultValue::Blocked(vec![budget.id.clone()]));
+    assert!(doc.slots.known().is_some());
+}
+
+#[test]
+fn repeat_increment_digits_feed_format_evidence() {
+    let file = source(
+        "r-digits.drl",
+        b"M48\nINCH,TZ\nT01C.010\n%\nT01\nX125000Y125000\nR02X0250\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    let c = candidate(diag, "inch,tz,2:4");
+    assert!(
+        c.evidence.iter().any(|e| e.stance == Stance::Contradicts
+            && e.provenance.span.as_ref().is_some_and(|s| s.line == 7)
+            && e.provenance
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("leading zero has only 4 of 6 digits"))),
+        "{:?}",
+        c.evidence
+    );
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
 }
 
 #[test]
@@ -756,7 +963,7 @@ fn chosen_never_from_hint_or_geometry() {
         .filter(|name| name.ends_with(".drl"))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 18);
     let mut files: Vec<SourceFile> = names.iter().map(|name| excellon(name)).collect();
     files.push(fixture(HEADLESS));
     let nc_param = source(
