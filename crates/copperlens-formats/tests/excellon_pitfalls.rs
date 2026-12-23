@@ -485,6 +485,11 @@ fn full_width_exemption_negatives() {
     zeros_undeclared(&inserted(7, "R2X1X2"));
     zeros_undeclared(&inserted(7, "G81X00125000Y00250000"));
     zeros_undeclared(&inserted(7, "G05X00125000"));
+    // (d'') 只带 Y 的、小写的、字母与数值之间有空白的、以小写 r 加数字开头的无法解析坐标行（RV2-COR-001）
+    zeros_undeclared(&inserted(7, "G81Y00250000"));
+    zeros_undeclared(&inserted(7, "x00125000y00250000"));
+    zeros_undeclared(&inserted(7, "G81 X 0125 Y 0250"));
+    zeros_undeclared(&inserted(7, "r02"));
     // (e) 没有位数声明
     let mut missing = lines.to_vec();
     missing.remove(1);
@@ -1204,11 +1209,17 @@ fn repeat_conservative_cases_stay_untrusted() {
 fn repeat_after_undrilled_line_stays_untrusted() {
     // 钻孔模式下带 A / I / J 的行按不支持的槽处理、不钻孔却移动了位置，无法解析的坐标行可能移动了位置：
     // 其后的 R 都不展开，孔数不可信、孔位被阻断（COR-003）
+    // 轴字母不区分大小写，字母与数值之间可有空白，只带 Y 也算（RV2-COR-001、RV2-TEST-001）
     for line in [
         "X2.0Y1.0A0.5",
         "X2.0Y1.0I0.5J0",
         "X2.0Y1.0X3.0",
         "G81X2.0Y1.0",
+        "G81Y1.0",
+        "x2.0y1.0",
+        "G81 X 2.0 Y 1.0",
+        "g81 y 1.0",
+        "r2",
     ] {
         let text = format!("M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n{line}\nR2X1.0\nM30\n");
         let (doc, diags) = run(&source("r-undrilled.drl", text.as_bytes()), &[]);
@@ -1223,6 +1234,33 @@ fn repeat_after_undrilled_line_stays_untrusted() {
         assert_eq!(doc.counts[&1].hits, 1, "{line}");
         assert!(!doc.counts_trusted, "{line}");
         assert!(doc.hits.is_blocked(), "{line}");
+    }
+}
+
+#[test]
+fn reset_commands_are_not_coordinate_lines() {
+    // R,T / R,C / R,H 等复位命令不是 R 重复码：不阻止满位豁免，任何孔之前的 R 仍按“R before any hole”
+    // 报告（RV2-MAINT-002）
+    for line in ["R,T", "R,C", "R,H"] {
+        let text = format!(
+            "M48\n;FILE_FORMAT=4:4\nMETRIC\n{line}\nT1C0.8000\n%\nT1\nX00125000Y00250000\nM30\n"
+        );
+        let (doc, diags) = run(&source("rt.drl", text.as_bytes()), &[]);
+        no_format_diagnostic(&diags);
+        assert_eq!(*known(&doc.format), mm_tz(4, 4), "{line}");
+        assert_eq!(points(&doc), [pt(12_500_000, 25_000_000)], "{line}");
+
+        let text = format!("M48\nMETRIC\n{line}\nT1C0.800\n%\nT1\nR2X1.0\nX1.0Y1.0\nM30\n");
+        let (doc, diags) = run(&source("rt.drl", text.as_bytes()), &[]);
+        let diag = only(&diags, "excellon_hit_count_untrusted");
+        assert!(
+            diag.message.starts_with("R before any hole"),
+            "{line}: {}",
+            diag.message
+        );
+        assert_eq!(diag.spans[0].line, 7, "{line}");
+        assert_eq!(doc.counts[&1].hits, 1, "{line}");
+        assert!(!doc.counts_trusted, "{line}");
     }
 }
 

@@ -616,13 +616,18 @@ fn kicad_format(fields: &[u8]) -> Option<KicadFormat> {
     })
 }
 
-/// 形如坐标的行：以 X / Y / R 开头，以 G0–G3（1–2 位数字，其后不再是数字）开头，或含带数字的 X / Y 字
-/// （`G81X..Y..`、`G05X..` 等）。这样的行无法解析时，其中的数字串无法计入位数分布（D-1 不按满位豁免），
-/// 当前位置也可能已被它改变（其后的 R 不展开）。
+/// 形如坐标的行：以 X / Y 开头，以 R 加数字（重复码的计数）开头，以 G0–G3（1–2 位数字，其后不再是数字）
+/// 开头，或含带数字的 X / Y 字（`G81X..Y..`、`G05X..` 等）。字母不区分大小写，字母与数值之间可有空白；
+/// `R,T` 等复位命令不算。这样的行无法解析时，其中的数字串无法计入位数分布（D-1 不按满位豁免），当前位置
+/// 也可能已被它改变（其后的 R 不展开）。
 fn coordinate_like(code: &[u8]) -> bool {
-    let leading = match code {
-        [b'X' | b'Y' | b'R', ..] => true,
-        [b'G', rest @ ..] => {
+    let leading = match code.first().map(u8::to_ascii_uppercase) {
+        Some(b'X' | b'Y') => true,
+        Some(b'R') => after_letter(code, 0)
+            .first()
+            .is_some_and(u8::is_ascii_digit),
+        Some(b'G') => {
+            let rest = after_letter(code, 0);
             let len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
             (1..=2).contains(&len)
                 && rest[..len]
@@ -635,15 +640,21 @@ fn coordinate_like(code: &[u8]) -> bool {
     leading || has_axis_number(code)
 }
 
-/// 行中有 X 或 Y 紧跟一段数值字符（数字、符号、小数点），且这段数值含数字。
+/// 行中有 X 或 Y（不区分大小写，其后可有空白）跟着一段数值字符（数字、符号、小数点），且这段数值含数字。
 fn has_axis_number(code: &[u8]) -> bool {
-    code.iter().enumerate().any(|(i, &letter)| {
-        matches!(letter, b'X' | b'Y')
-            && code[i + 1..]
+    code.iter().enumerate().any(|(i, letter)| {
+        matches!(letter.to_ascii_uppercase(), b'X' | b'Y')
+            && after_letter(code, i)
                 .iter()
                 .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.'))
                 .any(u8::is_ascii_digit)
     })
+}
+
+/// code[i] 处字母之后、跳过 ASCII 空白的其余部分。
+fn after_letter(code: &[u8], i: usize) -> &[u8] {
+    let rest = &code[i + 1..];
+    &rest[rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..]
 }
 
 /// 未知命令的归并键：逗号之前的部分；以字母 + 数字开头时只取到数字结束（`G04X1` → `G04`）。
@@ -794,6 +805,37 @@ mod tests {
         assert_eq!(unit_line(b"METRICS"), None);
         assert_eq!(command_key(b"G04X1"), "G04");
         assert_eq!(command_key(b"DETECT,ON"), "DETECT");
+    }
+
+    #[test]
+    fn coordinate_like_ignores_case_and_spacing() {
+        // 字母不区分大小写，字母与数值之间可有空白；以 R 开头时其后须是数字（RV2-COR-001 / RV2-MAINT-002）
+        for code in [
+            &b"X1.0"[..],
+            b"x2.0y1.0",
+            b"G81Y1.0",
+            b"G81 X 2.0 Y 1.0",
+            b"g81 y 1.0",
+            b"R2",
+            b"r 2",
+            b"g01",
+            b"G 3",
+        ] {
+            assert!(coordinate_like(code), "{}", String::from_utf8_lossy(code));
+        }
+        for code in [
+            &b"R,T"[..],
+            b"r,h",
+            b"R",
+            b"G81",
+            b"g04",
+            b"G 04",
+            b"M00",
+            b"G81 X",
+            b"DETECT,ON",
+        ] {
+            assert!(!coordinate_like(code), "{}", String::from_utf8_lossy(code));
+        }
     }
 
     #[test]
