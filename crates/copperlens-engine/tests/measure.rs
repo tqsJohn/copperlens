@@ -622,3 +622,121 @@ fn area_certificate_fail_falls_back_empirical() {
     assert_eq!(produced[0].code.as_str(), "measure_area_certificate_failed");
     assert!(produced[0].affected_outputs.is_empty());
 }
+
+/// 3 个没有 X2 属性、文件名也无法识别的 Gerber 层：没有任何铜层；with_drill 时另加一个可读钻孔。
+fn no_copper_package(dir: &Path, with_drill: bool) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = [
+        "EtchLayerTop.gdo",
+        "EtchLayerBottom.gdo",
+        "SoldermaskTop.gdo",
+    ]
+    .iter()
+    .zip(1..)
+    .map(|(name, i)| {
+        let body = region(0, 0, i * 1_000_000, 1_000_000);
+        let text = format!("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n{body}M02*\n");
+        write(dir, name, &text)
+    })
+    .collect();
+    if with_drill {
+        let text = drill(None, &[(1, "0.300")], &[(1, "X1.0Y1.0")]);
+        paths.push(write(dir, "ThruHoles.ncd", &text));
+    }
+    paths
+}
+
+/// 没有铜层：status 为 blocked，layer_copper_missing 登记层数，请求了 annular_ring 时该字段为 null
+/// 并一同登记。
+fn assert_copper_missing(out: &Value, annular: bool, case: &str) {
+    assert_eq!(out["status"], "blocked", "{case}: {out}");
+    assert_eq!(out["data"]["layers"], serde_json::json!([]), "{case}");
+    let mut outputs = vec!["board:board/copper_layer_count"];
+    if annular {
+        assert_eq!(
+            out["data"].get("annular_ring"),
+            Some(&Value::Null),
+            "{case}: {out}"
+        );
+        outputs.push("board:board/annular_ring");
+    } else {
+        assert_eq!(out["data"].get("annular_ring"), None, "{case}: {out}");
+    }
+    let missing = diags(out, "layer_copper_missing");
+    assert_eq!(missing.len(), 1, "{case}: {out}");
+    let mut affected: Vec<&str> = missing[0]["affected_outputs"]
+        .as_array()
+        .expect("affected_outputs")
+        .iter()
+        .map(|o| o.as_str().expect("output"))
+        .collect();
+    affected.sort_unstable();
+    outputs.sort_unstable();
+    assert_eq!(affected, outputs, "{case}");
+}
+
+/// 没有识别出铜层时 status 不为 ok，与 --only 的取值和有没有可读钻孔无关。
+#[test]
+fn measure_without_copper_is_blocked() {
+    let selections: [&[MeasureKind]; 5] = [
+        &[],
+        &[MeasureKind::CopperArea],
+        &[MeasureKind::MinWidth],
+        &[MeasureKind::MinSpacing],
+        &[MeasureKind::AnnularRing],
+    ];
+    for with_drill in [true, false] {
+        let dir = scratch();
+        let inputs = no_copper_package(dir.path(), with_drill);
+        for only in selections {
+            let out: Value =
+                serde_json::from_str(&measure_text(&inputs, &[], only)).expect("envelope is JSON");
+            let annular = only.is_empty() || only.contains(&MeasureKind::AnnularRing);
+            assert_copper_missing(&out, annular, &format!("drill={with_drill} only={only:?}"));
+        }
+    }
+}
+
+#[test]
+fn measure_without_copper_role_conflict_and_empty() {
+    let dir = scratch();
+    let text = copper(&region(0, 0, 1_000_000, 1_000_000)).replacen(
+        "%FSLAX46Y46*%",
+        "%TF.FileFunction,Soldermask,Top*%\n%FSLAX46Y46*%",
+        1,
+    );
+    let conflict = write(dir.path(), "a.gbr", &text);
+    assert_copper_missing(&measure(&[conflict]), true, "role conflict");
+
+    let empty = scratch();
+    assert_copper_missing(
+        &measure(&[empty.path().to_owned()]),
+        true,
+        "empty directory",
+    );
+}
+
+/// 反例：有铜层时不输出 layer_copper_missing；--layer 没有匹配到铜层也不算“没有识别出铜层”。
+#[test]
+fn measure_with_copper_has_no_copper_missing() {
+    let dir = scratch();
+    let mut inputs = no_copper_package(dir.path(), true);
+    inputs.push(write(
+        dir.path(),
+        "top.gbr",
+        &copper(&region(0, 0, 9_000_000, 1_000_000)),
+    ));
+    let out = measure(&inputs);
+    assert_eq!(layer(&out)["path"], "top.gbr");
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+
+    let out = run(&MeasureRequest {
+        inputs,
+        overrides: Vec::new(),
+        only: MeasureKind::ALL.to_vec(),
+        layer: vec!["nope".to_owned()],
+    })
+    .expect("measure succeeds");
+    let text = success_json("measure", out).expect("envelope serializes");
+    let out: Value = serde_json::from_str(&text).expect("envelope is JSON");
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+}

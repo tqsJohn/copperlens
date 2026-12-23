@@ -698,14 +698,16 @@ fn skipped_symlink_named_as_layer_blocks_inference() {
     }
 }
 
-/// 单独输入一个 GM2 文件（不是整板）：保持 other，无任何诊断。
+/// 单独输入一个 GM2 文件（不是整板）：保持 other，唯一的诊断是没有铜层。
 #[test]
 fn single_gm2_file_stays_other() {
     let out = inspect(&vec![("board.GM2", outline(40))]);
     assert_eq!(layers(&out).len(), 1, "{out}");
     assert_eq!(layer(&out, "board.GM2")["role"], "other");
     assert_eq!(layer(&out, "board.GM2")["inferred"], false);
-    assert_eq!(out["diagnostics"], json!([]), "{out}");
+    let diagnostics = out["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(diagnostics.len(), 1, "{out}");
+    assert_eq!(diagnostics[0]["code"], "layer_copper_missing", "{out}");
 }
 
 #[test]

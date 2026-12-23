@@ -51,7 +51,7 @@ const LAYER_ROLE: &str = "layer_role";
 
 /// layer_stackup_order_unknown 阻断的输出。
 const STACKUP_OUTPUT: &str = "board:board/stackup";
-const COPPER_COUNT_OUTPUT: &str = "board:board/copper_layer_count";
+pub(crate) const COPPER_COUNT_OUTPUT: &str = "board:board/copper_layer_count";
 
 /// 没有任何声明时给出的 layer_role 示例值（常见的层功能，均可直接使用）。
 const GERBER_EXAMPLES: [&str; 9] = [

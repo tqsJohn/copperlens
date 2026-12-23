@@ -75,7 +75,16 @@ fn inspect_cli_json_equals_mcp_text() {
         "pcb_inspect",
         json!({"inputs": [headless], "excellon_format": ["excellon-headless.drl=inch,tz,2:4"]}),
     );
-    assert_eq!(envelope(&text)["status"], "ok");
+    // 钻孔格式的阻断已消除；只有钻孔文件，剩下的唯一阻断来自没有铜层
+    let out = envelope(&text);
+    let blocking: Vec<&Value> = out["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["affected_outputs"] != json!([]))
+        .map(|d| &d["code"])
+        .collect();
+    assert_eq!(blocking, ["layer_copper_missing"], "{out}");
 
     // 覆盖参数指向不存在的 path：两侧都是 invalid_args
     let text = assert_parity(

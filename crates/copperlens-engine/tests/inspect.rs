@@ -279,8 +279,150 @@ fn inspect_missing_fs_blocked() {
     assert_eq!(diags(&out, "gerber_fs_missing").len(), 1);
 }
 
+/// 可读的 Excellon（Siemens 习惯的 .ncd）：一个孔。
+const READABLE_DRILL: &str = "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nX1.0Y1.0\nM30\n";
+
+/// 3 个没有 X2 属性、文件名也无法识别的 Gerber 层加一个可读钻孔：没有任何铜层。
+fn no_copper_package(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = [
+        "EtchLayerTop.gdo",
+        "EtchLayerBottom.gdo",
+        "SoldermaskTop.gdo",
+    ]
+    .iter()
+    .zip(1..)
+    .map(|(name, i)| write(dir, name, &gerber(&[], &[(i * 1_000_000, 0)])))
+    .collect();
+    paths.push(write(dir, "ThruHoles.ncd", READABLE_DRILL));
+    paths
+}
+
+/// affected_outputs 非空的诊断的 code。
+fn blocking_codes(out: &Value) -> Vec<&str> {
+    out["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["affected_outputs"] != json!([]))
+        .map(|d| d["code"].as_str().expect("code"))
+        .collect()
+}
+
+/// 没有角色已知为铜的层（包括单个层文件、空包与角色冲突）：层数为 null 并登记，不是 0。
 #[test]
-fn inspect_override_resolves_status_ok() {
+fn no_copper_layer_count_is_null() {
+    type Build = fn(&Path) -> Vec<PathBuf>;
+    let cases: [(&str, Build); 6] = [
+        ("unknown layers and a readable drill", no_copper_package),
+        ("single layer file", |dir| {
+            vec![write(dir, "a.gdo", &gerber(&[], &[(1_000_000, 0)]))]
+        }),
+        ("empty directory", |dir| vec![dir.to_owned()]),
+        ("only a README", |dir| {
+            vec![write(dir, "README.txt", "fabrication notes\n")]
+        }),
+        ("role conflict in the only file", |dir| {
+            let attrs = [
+                "%TF.FileFunction,Copper,L1,Top*%",
+                "%TF.FileFunction,Soldermask,Top*%",
+            ];
+            vec![write(dir, "a.gbr", &gerber(&attrs, &[(1_000_000, 0)]))]
+        }),
+        ("only a drill file", |dir| {
+            vec![write(dir, "ThruHoles.ncd", READABLE_DRILL)]
+        }),
+    ];
+    for (name, build) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = inspect(&build(dir.path()));
+        assert_eq!(
+            out["data"]["board"]["copper_layer_count"],
+            Value::Null,
+            "{name}: {out}"
+        );
+        assert_eq!(out["status"], "blocked", "{name}: {out}");
+        let missing = diags(&out, "layer_copper_missing");
+        assert_eq!(missing.len(), 1, "{name}: {out}");
+        assert_eq!(
+            missing[0]["affected_outputs"],
+            json!(["board:board/copper_layer_count"]),
+            "{name}"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = inspect(&no_copper_package(dir.path()));
+    let holes = &out["data"]["board"]["holes"];
+    assert_eq!(holes["total_hits"], 1, "{out}");
+    assert_eq!(holes["counts_trusted"], true, "{out}");
+}
+
+/// resolve_with 列出每个角色未知的 Gerber 层（不含钻孔），照抄并改正取值即可解除。
+#[test]
+fn copper_missing_resolve_with_is_usable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let inputs = no_copper_package(dir.path());
+    let out = inspect(&inputs);
+    let missing = diags(&out, "layer_copper_missing");
+    assert_eq!(missing.len(), 1, "{out}");
+    let values: BTreeSet<&str> = missing[0]["resolve_with"]
+        .as_array()
+        .expect("resolve_with")
+        .iter()
+        .map(|r| {
+            assert_eq!(r["arg"], "layer_role");
+            r["value"].as_str().expect("value")
+        })
+        .collect();
+    assert_eq!(
+        values,
+        BTreeSet::from([
+            "EtchLayerBottom.gdo=Copper:L1:Top",
+            "EtchLayerTop.gdo=Copper:L1:Top",
+            "SoldermaskTop.gdo=Copper:L1:Top",
+        ])
+    );
+
+    let role = |file: &str, value: &str| FileOverride {
+        file: file.to_owned(),
+        arg: "layer_role".to_owned(),
+        value: value.to_owned(),
+    };
+    let text = inspect_text(
+        &inputs,
+        &[
+            role("EtchLayerTop.gdo", "Copper:L1:Top"),
+            role("EtchLayerBottom.gdo", "Copper:L2:Bot"),
+        ],
+    );
+    let out: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(out["data"]["board"]["copper_layer_count"], 2, "{out}");
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+}
+
+/// 反例：有角色已知为铜的层时层数照常给出，其余层未知也不影响。
+#[test]
+fn copper_known_has_no_copper_missing() {
+    let out = inspect(&[fixture("generated/packages/kicad-style.zip")]);
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["data"]["board"]["copper_layer_count"], 2);
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut inputs = no_copper_package(dir.path());
+    inputs.push(write(
+        dir.path(),
+        "top.gbr",
+        &gerber(&["%TF.FileFunction,Copper,L1,Top*%"], &[(9_000_000, 0)]),
+    ));
+    let out = inspect(&inputs);
+    assert_eq!(out["data"]["board"]["copper_layer_count"], 1, "{out}");
+    assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+}
+
+/// 覆盖参数消除钻孔格式的阻断；只有钻孔文件，剩下的唯一阻断来自没有铜层。
+#[test]
+fn inspect_override_resolves_drill_format() {
     let item = FileOverride {
         file: "excellon-headless.drl".to_owned(),
         arg: "excellon_format".to_owned(),
@@ -291,7 +433,7 @@ fn inspect_override_resolves_status_ok() {
         &[item],
     );
     let out: Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(blocking_codes(&out), ["layer_copper_missing"], "{out}");
     let l = layer(&out, "excellon-headless.drl");
     assert_eq!(l["drill"]["format"], "inch,tz,2:4");
     assert!(!l["bbox_nm"].is_null());
@@ -595,17 +737,21 @@ fn inspect_layer_recognition_altium_gm1_outline_fallback() {
     assert!(diags(&out, "layer_outline_missing").is_empty());
 }
 
-/// 单独输入一个 GM1 文件（不是整板）：不回退，role 保持 other，且无任何诊断。
+/// 单独输入一个 GM1 文件（不是整板）：不回退，role 保持 other，唯一的诊断是没有铜层。
 #[test]
 fn inspect_layer_recognition_single_gm1_stays_other() {
     let out = inspect(&[layer_recognition("altium-gm1").join("board.GM1")]);
-    assert_eq!(out["status"], "ok", "{out}");
     let layers = out["data"]["layers"].as_array().expect("layers");
     assert_eq!(layers.len(), 1, "{out}");
     assert_eq!(layers[0]["role"], "other");
     assert_eq!(layers[0]["role_detail"], "altium:GM<n>");
     assert_eq!(layers[0]["conflicted"], false);
-    assert_eq!(out["diagnostics"], json!([]), "{out}");
+    assert_eq!(
+        out["diagnostics"].as_array().expect("diagnostics").len(),
+        1,
+        "{out}"
+    );
+    assert_eq!(blocking_codes(&out), ["layer_copper_missing"], "{out}");
 }
 
 #[test]

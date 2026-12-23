@@ -501,10 +501,11 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   interval {value, lower, upper, bound_kind} with an uncertain flag; a result \
                   that does not apply is {\"not_applicable\": \"<reason>\"} (no_round_draws, \
                   fewer_than_two_islands, no_measured_holes); a result that cannot be \
-                  determined is null and a diagnostic lists it in affected_outputs. Work is \
-                  budgeted before computing: a layer whose estimated composition or \
-                  area-certificate work exceeds the budget yields null for the affected fields \
-                  with measure_work_budget_exceeded.",
+                  determined is null and a diagnostic lists it in affected_outputs. When no \
+                  layer is identified as copper, layers is empty and status is \"blocked\" \
+                  (layer_copper_missing). Work is budgeted before computing: a layer whose \
+                  estimated composition or area-certificate work exceeds the budget yields null \
+                  for the affected fields with measure_work_budget_exceeded.",
         args: &[
             INPUTS,
             ArgSpec {

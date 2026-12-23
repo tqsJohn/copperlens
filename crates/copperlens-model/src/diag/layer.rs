@@ -27,6 +27,8 @@ crate::diag_codes! {
         OutlineMissing => ("layer_outline_missing", Degraded, ["layer_role"]),
         /// 多个层被识别为 Profile：板框有歧义。
         OutlineMultiple => ("layer_outline_multiple", Ambiguous, ["layer_role"]),
+        /// 没有角色已知为铜的层：铜层数未知（不是 0），也没有可测量的铜层。
+        CopperMissing => ("layer_copper_missing", Degraded, ["layer_role"]),
         /// Profile 层的线段端点存在奇数度点：板框没有闭合。
         OutlineOpen => ("layer_outline_open", Warning, []),
         /// 输入中有多个 job 文件：只采用 path 字节序最前者。

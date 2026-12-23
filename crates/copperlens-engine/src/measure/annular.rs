@@ -50,7 +50,7 @@ use super::width::draw_positions;
 use super::{id_list, Candidate, Length, MeasureValue, MinTracker, NotApplicable};
 
 /// annular_ring 的输出路径。
-const OUTPUT: &str = "board:board/annular_ring";
+pub(super) const OUTPUT: &str = "board:board/annular_ring";
 const PLATED_OUTPUT: &str = "board:board/annular_ring/plated";
 const UNKNOWN_OUTPUT: &str = "board:board/annular_ring/unknown_plating";
 
