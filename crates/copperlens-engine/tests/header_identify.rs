@@ -351,6 +351,29 @@ fn allegro_four_layer_board() {
     }
 }
 
+/// 内层名中写明的层号：两位且以 0 开头的编号，或 L 等前缀之后的数字。
+#[test]
+fn allegro_inner_layer_numbers() {
+    let zero_padded = ["GND02", "SIG03", "SIG04", "POWER05"];
+    let prefixed = [
+        "L10_SIG3", "L2_GND1", "L3_SIG1", "L4_GND2", "L5_SIG2", "L6_GND3", "L7_PWR1", "L8_PWR2",
+        "L9_GND4",
+    ];
+    let rows: [(&[&str], &[u32]); 2] = [
+        (&zero_padded, &[2, 3, 4, 5]),
+        (&prefixed, &[10, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ];
+    for (names, expected) in rows {
+        let out = inspect(&allegro_stack(names));
+        assert_eq!(copper_count(&out), names.len() + 2, "{names:?}");
+        for (i, index) in expected.iter().enumerate() {
+            let inner = layer(&out, &format!("m{i}.art"));
+            assert_eq!(inner["copper_index"], *index, "{names:?} {i}");
+            assert_eq!(inner["role_detail"], "allegro:ETCH/<n>", "{names:?} {i}");
+        }
+    }
+}
+
 #[test]
 fn allegro_outline_film() {
     let film = gerber(
@@ -730,7 +753,13 @@ fn allegro_inner_names_without_unique_order() {
     let rows = [
         ("no digits", allegro_stack(&["GND", "PWR"])),
         ("numbered from 1", allegro_stack(&["GND1", "PWR2"])),
-        ("two orders", allegro_stack(&["GND3_L2", "SIG2_L3"])),
+        ("two orders", allegro_stack(&["L2_GND03", "L3_SIG02"])),
+        ("voltages", allegro_stack(&["PWR_3V3", "PWR_2V5"])),
+        ("voltage and number", allegro_stack(&["VCC3V3", "GND2"])),
+        ("voltage decimals", allegro_stack(&["PWR_5V2", "PWR_4V3"])),
+        ("split voltages", allegro_stack(&["VCC_3_3", "VCC_2_5"])),
+        ("voltages before V", allegro_stack(&["P3_3V", "P2_5V"])),
+        ("rail numbers", allegro_stack(&["VDD_3", "VDD_2"])),
         ("gap", allegro_stack(&["L2", "L4"])),
         (
             "undecided film",
@@ -1126,7 +1155,7 @@ fn header_text_never_leaks() {
         &rect(0, 0, 40, 30),
     );
     let packages = [
-        with(allegro_stack(&["LEAK2", "LEAK3"]), [("o.art", outline)]),
+        with(allegro_stack(&["L2_LEAK", "L3_LEAK"]), [("o.art", outline)]),
         with(
             allegro_stack(&["LEAK_X", "LEAK_Y"]),
             [

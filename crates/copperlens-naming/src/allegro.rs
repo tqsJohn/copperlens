@@ -45,6 +45,9 @@ const MIXED_OUTLINE_RULE: &str = "OUTLINE+other";
 /// 按 SUBCLASS 中的数字给出序号的内层铜（见 [`inner_indices`]）的规则名。
 pub const NUMBERED_INNER_RULE: &str = "ETCH/<n>";
 
+/// 紧邻其后的数字是层号的前缀（见 [`layer_numbers`]）。
+const LAYER_PREFIXES: [&str; 6] = ["L", "LY", "LYR", "LAY", "LAYER", "ART"];
+
 const NO_RECORD: &str =
     "the Allegro file header does not contain exactly one complete FILE IDENTIFICATION RECORD";
 const TRUNCATED: &str = "the Allegro file header is longer than the limit for reading it";
@@ -122,18 +125,10 @@ pub fn inner_layer_name(header: &GerberHeader) -> Option<&str> {
 
 /// 由全部内层的 SUBCLASS 推出各层的 X2 序号，与 names 一一对应。
 ///
-/// 每个名字从左取数字串；某一列上每个名字都有数字，且数值恰为 2..=k+1 的一个排列（k 为内层数）时，
-/// 该列给出一种顺序。没有这样的列，或两列给出不同的顺序时为 None。
+/// 每个名字从左取写明的层号（[`layer_numbers`]）；某一列上每个名字都有层号，且数值恰为 2..=k+1 的一个
+/// 排列（k 为内层数）时，该列给出一种顺序。没有这样的列，或两列给出不同的顺序时为 None。
 pub fn inner_indices(names: &[&str]) -> Option<Vec<u32>> {
-    let numbers: Vec<Vec<Option<u32>>> = names
-        .iter()
-        .map(|name| {
-            name.split(|c: char| !c.is_ascii_digit())
-                .filter(|run| !run.is_empty())
-                .map(|run| run.parse().ok())
-                .collect()
-        })
-        .collect();
+    let numbers: Vec<Vec<Option<u32>>> = names.iter().map(|name| layer_numbers(name)).collect();
     let columns = numbers.iter().map(Vec::len).min()?;
     let mut orders = (0..columns).filter_map(|j| {
         let column: Vec<u32> = numbers.iter().map(|runs| runs[j]).collect::<Option<_>>()?;
@@ -147,6 +142,27 @@ pub fn inner_indices(names: &[&str]) -> Option<Vec<u32>> {
     });
     let first = orders.next()?;
     orders.all(|order| order == first).then_some(first)
+}
+
+/// 名字中写明是层号的数字，从左到右；数值溢出时为 None。
+///
+/// 名字按非字母数字切分，分段开头恰为 [`LAYER_PREFIXES`] 之一时，紧邻其后的数字是层号（`LAY4`）；恰为
+/// 两位且以 0 开头的数字也是（`GND02`）。其余数字可能是电压（`PWR_3V3`）或同类层的编号（`GND2`）。
+fn layer_numbers(name: &str) -> Vec<Option<u32>> {
+    let segments = name.split(|c: char| !c.is_alphanumeric());
+    segments
+        .flat_map(|segment| {
+            let head = segment.split(|c: char| c.is_ascii_digit()).next();
+            let prefixed = head.is_some_and(|head| contains(&LAYER_PREFIXES, head));
+            let runs = segment.split(|c: char| !c.is_ascii_digit());
+            runs.filter(|run| !run.is_empty())
+                .enumerate()
+                .filter(move |&(i, run)| {
+                    i == 0 && prefixed || run.len() == 2 && run.starts_with('0')
+                })
+                .map(|(_, run)| run.parse().ok())
+        })
+        .collect()
 }
 
 /// 注释 `<键>: <值>`。

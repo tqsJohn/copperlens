@@ -822,22 +822,47 @@ fn allegro_inner_layer_names() {
         assert_eq!(inner_layer_name(&allegro_record(&layers)), None);
     }
 
-    let cases: [(&[&str], Option<&[u32]>); 13] = [
+    let cases: [(&[&str], Option<&[u32]>); 26] = [
         (&["L2_GND1", "L3_SIG1"], Some(&[2, 3])),
         (&["GND02", "ART03", "GND04", "POWER05"], Some(&[2, 3, 4, 5])),
         (&["GND", "PWR"], None),
         (&["GND1", "PWR2"], None),
         (&["L2", "L4"], None),
         (&["GND2", "GND2"], None),
-        (&["GND3_L2", "SIG2_L3"], None),
+        // 只有写明是层号的数字才参与：GND3、SIG2 中的数字是普通编号
+        (&["GND3_L2", "SIG2_L3"], Some(&[2, 3])),
+        (&["L2_GND03", "L3_SIG02"], None),
         (&["L4", "L2", "L3"], Some(&[4, 2, 3])),
-        // 两列给出相同的顺序；序号在第二列
+        // 两列给出相同的顺序；层号之外的数字不参与
+        (&["L2_ART02", "L3_ART03"], Some(&[2, 3])),
         (&["L2_P2", "L3_P3"], Some(&[2, 3])),
         (&["1V8_L3", "1V8_L2"], Some(&[3, 2])),
         // 一个名字没有数字；数值溢出的列不计
         (&["L2", "GND"], None),
         (&["L2_99999999999", "L3_1"], Some(&[2, 3])),
         (&["99999999999"], None),
+        (&["L99999999999"], None),
+        // 电压
+        (&["PWR_3V3", "PWR_2V5"], None),
+        (&["VCC3V3", "GND2"], None),
+        (&["PWR_5V2", "PWR_4V3"], None),
+        (&["VCC_3_3", "VCC_2_5"], None),
+        (&["P3_3V", "P2_5V"], None),
+        (&["VDD_3", "VDD_2"], None),
+        // 层号的前缀须为整个字母串，且在分段开头
+        (&["VL3", "VL2"], None),
+        (&["1L3", "1L2"], None),
+        (
+            &["lyr2", "Layer3", "LAY4-PWR1", "LY5", "art6", "SIG_L7"],
+            Some(&[2, 3, 4, 5, 6, 7]),
+        ),
+        (
+            &[
+                "L2_GND1", "L3_SIG1", "L4_GND2", "L5_SIG2", "L6_GND3", "L7_PWR1", "L8_PWR2",
+                "L9_GND4", "L10_SIG3",
+            ],
+            Some(&[2, 3, 4, 5, 6, 7, 8, 9, 10]),
+        ),
     ];
     for (names, expected) in cases {
         assert_eq!(inner_indices(names).as_deref(), expected, "{names:?}");
