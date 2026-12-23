@@ -21,8 +21,9 @@
 //!    格式候选追加证据、调整 confidence，chosen 与 Blocked 字段不变（D4 + C3）；
 //! 8. 仍没有 Profile 层时，唯一的 Altium GM<n>（n ≥ 2）经几何证明闭合并包住全部铜后推断为板框
 //!    （[`crate::outline_infer`]；晚于步骤 7，推断的板框不作钻孔格式的证据；没有成为层的文件与 job
-//!    的声明表明可能有没检查到的铜或板框时不推断），然后求叠层顺序；铜层取自文件头或弱文件名规则时，
-//!    还要求没有角色未知的 Gerber 层与没有成为层的 .art / .pho（`identify::open_stack_diag`）；
+//!    的声明表明可能有没检查到的铜或板框时不推断）；DesignSpark 的 Board Outline 文件同样推断，此时
+//!    去掉它已有的 layer_role_unknown。然后求叠层顺序；铜层取自文件头或弱文件名规则时，还要求没有角色
+//!    未知的 Gerber 层与没有成为层的 .art / .pho（`identify::open_stack_diag`）；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -254,11 +255,15 @@ pub fn load_board(
         })
         .map(|(layer, _)| layer.file)
         .collect();
-    diagnostics.extend(outline_infer::infer(
-        &mut layers,
-        inputs_settled,
-        &truncated,
-    ));
+    if let Some(diag) = outline_infer::infer(&mut layers, inputs_settled, &truncated) {
+        // 角色已由推断给出，识别时报的“角色未知”不再成立
+        let same_file = |d: &Diagnostic| {
+            let path = |d: &Diagnostic| d.spans.first().map(|span| span.path.clone());
+            path(d) == path(&diag)
+        };
+        diagnostics.retain(|d| d.code != LayerCode::RoleUnknown.into() || !same_file(d));
+        diagnostics.push(diag);
+    }
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (mut stack_order, mut stack_diags) =

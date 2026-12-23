@@ -1,19 +1,27 @@
-//! 板框推断：唯一的 Altium GM<n>（n ≥ 2）闭合并包住全部铜时推断为板框。
+//! 板框推断：唯一的 Altium GM<n>（n ≥ 2）闭合并包住全部铜时，或唯一的 DesignSpark Board Outline 文件
+//! 闭合并包住全部可测的铜层时，推断为板框。
 //!
 //! 前置条件（`infer`，由 `load_board` 在各层解析之后调用），任一不满足就不展开几何：
 //!
 //! - 至少两个层文件；没有 Profile 层；没有角色被阻断的层，也没有角色未知的层（都可能是铜），文件名不是
-//!   铜或板框的钻孔内容层除外；
+//!   铜或板框的钻孔内容层、Board Outline 候选除外；
 //! - 每个 gbrjob 都导入无诊断，都没有声明 Size 的 X 或 Y，声明为铜或板框的文件都在包内，声明的
 //!   LayerNumber 与识别出的铜层数相同；
 //! - 没有成为层的输入文件从文件名看都不是铜、板框、GM<n>（n ≥ 1）或 gbrjob。无法识别格式的文件与
 //!   跳过的符号链接没有读到内容；内容重复而被丢弃的文件看保留的那份：铜的保留的是铜层、GM<n> 的保留
 //!   的是候选层时已检查过，不阻止推断（同一套文件在两个目录里各放一份很常见）；
 //! - 候选层与铜层都有结束标记（没有 gerber_end_missing）：缺少时内容可能被截断；
-//! - 角色为 Other、只有文件名声明的 GM<n>（n ≥ 1）恰好一层，且 n ≥ 2。只按文件名计数，几何不参与
-//!   挑选；用 layer_role 等声明过的层不计。GM1 另有不看几何的回退（见 [`crate::identify`]）。
+//! - 候选恰好一层：角色为 Other、只有文件名声明的 GM<n>（n ≥ 1）与 Board Outline 文件合计，且 GM<n> 的
+//!   n ≥ 2。只按文件名计数，几何不参与挑选；用 layer_role 等声明过的层不计。GM1 另有不看几何的回退（见
+//!   [`crate::identify`]）；
+//! - Board Outline 文件指命中 `copperlens_naming::board_outline`、角色未知且没有任何声明的层；不合法的
+//!   .FileFunction 也算声明。
 //!
-//! 几何判据（[`encloses_copper`]）：证明不了（含整数溢出、求值次数超限）一律返回 [`Rejection`]。
+//! 两种候选的几何判据相同，只是对不可测的铜层处理不同。GM<n> 只有文件名线索，有一个铜层几何未知或被
+//! 截断就拒绝（[`encloses_copper`]）。Board Outline 已由文件名写明用途，几何只用来排除混在一起的尺寸线
+//! 与图框，所以跳过不可测的铜层，至少一层通过即可（[`encloses_known_copper`]），诊断列出没有检查的层。
+//!
+//! 几何判据：证明不了（含整数溢出、求值次数超限）一律返回 [`Rejection`]。
 //! 全程为精确整数，没有吸附容差：
 //!
 //! 1. 候选层为正片，展开后全部图元是 Dark 的直线或圆弧描边，且非空；
@@ -44,17 +52,31 @@ use copperlens_geom::spacing::{
 use copperlens_model::board::{BoardLayer, LayerContent};
 use copperlens_model::diag::Diagnostic;
 use copperlens_model::graphics::{BBox, FilePolarity, ImagePolarity, Polarity, RegionValidity};
-use copperlens_model::layer::LayerRole;
+use copperlens_model::layer::{LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{Source, SourceFileId};
-use copperlens_naming::{classify, mechanical_layer};
+use copperlens_naming::{board_outline, classify, mechanical_layer};
 
-use crate::identify::infer_mechanical_outline;
+use crate::identify::{infer_board_outline, infer_mechanical_outline, naming_claim};
 use crate::load::expand_one;
 use crate::measure::config::SPACING_PAIR_EVAL_MAX;
 
-/// 满足模块文档的全部条件时，把唯一的 GM<n> 层提升为推断的 Profile，返回对应的诊断。
+/// 可能是板框的层。
+enum Candidate {
+    /// GM<n>。
+    Mechanical(u32),
+    /// DesignSpark 的 Board Outline 文件，附提升时采用的声明。
+    BoardOutline(RoleClaim),
+}
+
+fn candidate(layer: &BoardLayer) -> Option<Candidate> {
+    undeclared_mechanical(layer)
+        .map(Candidate::Mechanical)
+        .or_else(|| undeclared_board_outline(layer).map(Candidate::BoardOutline))
+}
+
+/// 满足模块文档的全部条件时，把唯一的候选层提升为推断的 Profile，返回对应的诊断。
 /// inputs_settled：关于 gbrjob 与没有成为层的文件的前置条件都满足（由 `load_board` 判断）；
 /// truncated：没有结束标记的 Gerber 层。
 pub(crate) fn infer(
@@ -62,27 +84,54 @@ pub(crate) fn infer(
     inputs_settled: bool,
     truncated: &BTreeSet<SourceFileId>,
 ) -> Option<Diagnostic> {
-    if !inputs_settled || layers.len() < 2 || !layers.iter().all(role_is_settled) {
+    if !inputs_settled || layers.len() < 2 {
         return None;
     }
     let mut candidates = layers
         .iter()
         .enumerate()
-        .filter_map(|(i, layer)| Some((i, undeclared_mechanical(layer)?)));
-    let (Some((index, 2..)), None) = (candidates.next(), candidates.next()) else {
+        .filter_map(|(i, layer)| Some((i, candidate(layer)?)));
+    let (Some((index, candidate)), None) = (candidates.next(), candidates.next()) else {
         return None;
     };
+    let is_board_outline = matches!(candidate, Candidate::BoardOutline(_));
+    let settled = |(i, layer)| role_is_settled(layer) || is_board_outline && i == index;
+    let is_truncated = |layer: &BoardLayer| truncated.contains(&layer.file);
+    if !layers.iter().enumerate().all(settled) || is_truncated(&layers[index]) {
+        return None;
+    }
     let copper: Vec<&BoardLayer> = layers
         .iter()
         .filter(|l| l.identity.role.known().is_some_and(|r| r.is_copper()))
         .collect();
-    let is_truncated = |layer: &BoardLayer| truncated.contains(&layer.file);
-    if is_truncated(&layers[index]) || copper.iter().any(|l| is_truncated(l)) {
-        return None;
+    match candidate {
+        Candidate::Mechanical(n) => {
+            if n < 2 || copper.iter().any(|l| is_truncated(l)) {
+                return None;
+            }
+            encloses_copper(&layers[index], &copper).ok()?;
+            let layer = &mut layers[index];
+            Some(infer_mechanical_outline(&layer.path, &mut layer.identity))
+        }
+        Candidate::BoardOutline(claim) => {
+            let total = copper.len();
+            let (mut unchecked, whole): (Vec<&BoardLayer>, Vec<&BoardLayer>) =
+                copper.into_iter().partition(|l| is_truncated(l));
+            let skipped = encloses_known_copper(&layers[index], &whole).ok()?;
+            unchecked.extend(skipped.iter().map(|&i| whole[i]));
+            let mut unchecked: Vec<String> = unchecked.iter().map(|l| l.path.clone()).collect();
+            unchecked.sort_unstable();
+            let unchecked: Vec<&str> = unchecked.iter().map(String::as_str).collect();
+            let layer = &mut layers[index];
+            Some(infer_board_outline(
+                &layer.path,
+                &mut layer.identity,
+                claim,
+                total,
+                &unchecked,
+            ))
+        }
     }
-    encloses_copper(&layers[index], &copper).ok()?;
-    let layer = &mut layers[index];
-    Some(infer_mechanical_outline(&layer.path, &mut layer.identity))
 }
 
 /// 角色已知，不是 Profile，也不会是没认出的铜层。
@@ -121,6 +170,25 @@ pub(crate) fn undeclared_mechanical(layer: &BoardLayer) -> Option<u32> {
     mechanical_layer(&layer.path)
 }
 
+/// 没有任何声明的 DesignSpark Board Outline 文件作为板框的声明。
+fn undeclared_board_outline(layer: &BoardLayer) -> Option<RoleClaim> {
+    let LayerContent::Gerber(doc) = &layer.content else {
+        return None;
+    };
+    // 不合法的 .FileFunction 不产生 claim，但文件确有声明
+    if layer.identity.role != ResultValue::Known(LayerRole::Unknown)
+        || !layer.identity.claims.is_empty()
+        || doc.file_attrs.iter().any(|a| a.name == ".FileFunction")
+    {
+        return None;
+    }
+    let (found, pos) = board_outline(&layer.path, &doc.header)?;
+    Some(RoleClaim {
+        span: Some(pos.to_span(&layer.path)),
+        ..naming_claim(found)
+    })
+}
+
 /// 不能证明候选层是板框的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
@@ -130,7 +198,7 @@ pub enum Rejection {
     Open,
     /// 包围盒等于全层包围盒的连通分量不是恰好一个。
     NoOuterLoop,
-    /// 没有铜，或铜层不是正片、几何未知、含无效 region。
+    /// 没有铜，或铜层不是正片、几何未知、含无效 region（[`encloses_known_copper`] 只在没有可测的铜时）。
     CopperUnknown,
     /// 有铜可能接触描边中心线。
     CopperTouches,
@@ -151,19 +219,44 @@ pub fn encloses_copper(outline: &BoardLayer, copper: &[&BoardLayer]) -> Result<(
     check(outline, copper, SPACING_PAIR_EVAL_MAX)
 }
 
+/// 同 [`encloses_copper`]，但跳过几何未知、非正片或含无效 region 的铜层，返回它们在 copper 中的下标；
+/// 至少有一个铜图元通过检查，否则为 [`Rejection::CopperUnknown`]。
+pub fn encloses_known_copper(
+    outline: &BoardLayer,
+    copper: &[&BoardLayer],
+) -> Result<Vec<usize>, Rejection> {
+    check_known(outline, copper, SPACING_PAIR_EVAL_MAX)
+}
+
 /// [`encloses_copper`]，核心距离与射线命中的求值次数合计上限为 eval_max。
 fn check(outline: &BoardLayer, copper: &[&BoardLayer], eval_max: u64) -> Result<(), Rejection> {
+    if check_known(outline, copper, eval_max)?.is_empty() {
+        Ok(())
+    } else {
+        Err(Rejection::CopperUnknown)
+    }
+}
+
+/// [`encloses_known_copper`]，求值次数上限为 eval_max。
+fn check_known(
+    outline: &BoardLayer,
+    copper: &[&BoardLayer],
+    eval_max: u64,
+) -> Result<Vec<usize>, Rejection> {
     // 自用的计数器：不占用命令的包级预算；展开诊断由命令自己展开时给出
     let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
     let items = positive_items(outline, &mut meter).ok_or(Rejection::NotDrawn)?;
     let outline = Outline::new(&items)?;
     let mut evals = Evals { left: eval_max };
     let mut has_copper = false;
-    for layer in copper {
-        let items = positive_items(layer, &mut meter).ok_or(Rejection::CopperUnknown)?;
-        if items.iter().any(is_invalid_region) {
-            return Err(Rejection::CopperUnknown);
-        }
+    let mut unknown = Vec::new();
+    for (i, layer) in copper.iter().enumerate() {
+        let items =
+            positive_items(layer, &mut meter).filter(|items| !items.iter().any(is_invalid_region));
+        let Some(items) = items else {
+            unknown.push(i);
+            continue;
+        };
         for prim in build_prims(&items, None)? {
             has_copper = true;
             outline.check_contact(&prim, &mut evals)?;
@@ -171,7 +264,7 @@ fn check(outline: &BoardLayer, copper: &[&BoardLayer], eval_max: u64) -> Result<
         }
     }
     if has_copper {
-        Ok(())
+        Ok(unknown)
     } else {
         Err(Rejection::CopperUnknown)
     }
@@ -764,6 +857,52 @@ mod tests {
             Err(Rejection::CopperUnknown),
             "no_copper_layers"
         );
+    }
+
+    /// 不可测的铜层只在 encloses_known_copper 中跳过；可测的铜层两种判据都要通过。
+    #[test]
+    fn known_copper_skips_only_unmeasurable_layers() {
+        let good = gerber(&standard_pads());
+        let unknown = good.replace("%MOMM*%\n", "");
+        let negative = format!("%TF.FilePolarity,Negative*%\n{good}");
+        let outside = gerber(&pads(&[(30, 5)]));
+        let rows = [
+            (vec![&good], Ok(()), Ok(vec![])),
+            (
+                vec![&unknown, &good, &negative],
+                Err(Rejection::CopperUnknown),
+                Ok(vec![0, 2]),
+            ),
+            (
+                vec![&unknown, &negative],
+                Err(Rejection::CopperUnknown),
+                Err(Rejection::CopperUnknown),
+            ),
+            (
+                vec![],
+                Err(Rejection::CopperUnknown),
+                Err(Rejection::CopperUnknown),
+            ),
+            (
+                vec![&unknown, &good, &outside],
+                Err(Rejection::CopperOutside),
+                Err(Rejection::CopperOutside),
+            ),
+        ];
+        for (copper, all, known) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            // 文件按名称排序，铜层依次为 c0.gbr、c1.gbr……，板框层在最后
+            let outline = gerber(&d10(&rect(0, 0, 20, 20)));
+            let names = (0..copper.len()).map(|i| format!("c{i}.gbr"));
+            for (name, text) in names.zip(&copper).chain([("z.gbr".to_owned(), &&outline)]) {
+                fs::write(dir.path().join(&name), format!("G04 {name}*\n{text}")).unwrap();
+            }
+            let layers = load_board(&[dir.path().to_owned()], &[]).unwrap();
+            let layers: Vec<&BoardLayer> = layers.board.layers.iter().collect();
+            let (outline, copper) = layers.split_last().unwrap();
+            assert_eq!(encloses_copper(outline, copper), all);
+            assert_eq!(encloses_known_copper(outline, copper), known);
+        }
     }
 
     #[test]

@@ -1,13 +1,13 @@
 //! 厂商文件名规则：TASK-007 三个样例包的文件名（直接写在测试里，不读 fixtures）、ASCII 大小写、
-//! 内层序号与无关名称；Allegro 与 PADS 的文件头规则（文件头为合成的注释）。
+//! 内层序号与无关名称；Allegro、PADS 与 DesignSpark 的文件头规则（文件头为合成的注释）。
 
 use copperlens_model::drill::Plating;
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
-use copperlens_naming::allegro::{inner_indices, inner_layer_name};
+use copperlens_naming::allegro::{inner_indices, inner_layer_name, mixed_outline};
 use copperlens_naming::{
-    classify, classify_header, mechanical_layer, outline_fallback, HeaderMatch, NamingMatch,
-    Strength, Vendor,
+    board_outline, classify, classify_header, mechanical_layer, outline_fallback, HeaderMatch,
+    NamingMatch, Strength, Vendor,
 };
 
 fn found(
@@ -933,4 +933,76 @@ fn pads_names() {
     ] {
         assert_eq!(classify_header("top.pho", &header(comments)), None);
     }
+}
+
+/// 与“板框混有其他内容”的规则同一判据；不能确定的底片不是。
+#[test]
+fn allegro_mixed_outline() {
+    let mixed: [&[&str]; 2] = [
+        &["BOARD GEOMETRY/OUTLINE", "BOARD GEOMETRY/DIMENSION"],
+        &[
+            "DRAWING FORMAT/TITLE_BLOCK",
+            "BOARD GEOMETRY/DESIGN_OUTLINE",
+        ],
+    ];
+    for layers in mixed {
+        assert!(mixed_outline(&allegro_record(layers)), "{layers:?}");
+    }
+    let others: [&[&str]; 5] = [
+        &["BOARD GEOMETRY/OUTLINE"],
+        &["BOARD GEOMETRY/OUTLINE", "BOARD GEOMETRY/CUTOUT"],
+        &["BOARD GEOMETRY/DIMENSION"],
+        &["ETCH/TOP", "BOARD GEOMETRY/OUTLINE"],
+        &["PIN/TOP", "BOARD GEOMETRY/OUTLINE"],
+    ];
+    for layers in others {
+        assert!(!mixed_outline(&allegro_record(layers)), "{layers:?}");
+    }
+    assert!(!mixed_outline(&GerberHeader::default()));
+}
+
+#[test]
+fn designspark_board_outline_name() {
+    let generator = "DesignSpark PCB Gerber Version 0.0 Build 0000";
+    let hit = |path: &str, comments: &[&str]| {
+        board_outline(path, &header(comments)).map(|(found, pos)| {
+            let expected = found_designspark();
+            assert_eq!(found, expected);
+            pos.line
+        })
+    };
+    for name in [
+        "X - Y - Board Outline.gbr",
+        "dir - x/board outline.gbr",
+        "a - BOARD OUTLINE",
+    ] {
+        assert_eq!(hit(name, &[generator]), Some(1), "{name}");
+    }
+    for name in [
+        "Board Outline 2.gbr",
+        "Old Board Outline.gbr",
+        "x-Board Outline.gbr",
+        "Board Outline - Top.gbr",
+        "Board Outline/x.gbr",
+        "BoardOutline.gbr",
+    ] {
+        assert_eq!(hit(name, &[generator]), None, "{name}");
+    }
+    let name = "Board Outline.gbr";
+    assert_eq!(hit(name, &[]), None);
+    assert_eq!(hit(name, &["other"]), None);
+    assert_eq!(hit(name, &["other", generator]), None);
+    // 只是候选：不进入文件头规则的结论
+    assert_eq!(classify_header(name, &header(&[generator])), None);
+}
+
+fn found_designspark() -> NamingMatch {
+    found(
+        Vendor::DesignSpark,
+        "Board Outline",
+        LayerRole::Profile,
+        None,
+        None,
+        Strength::Weak,
+    )
 }

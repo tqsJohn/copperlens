@@ -394,7 +394,9 @@ pub struct RoleClaim {
 /// source / detail / confidence 取自追加在 claims 末尾、优先级最低的回退声明（naming_rule、
 /// confidence low、conflicted 为 true），不是 claims[0]，且 inferred 为 true。唯一的 GM<n>（n ≥ 2）层
 /// 闭合并包住全部铜时同样提升（见 `copperlens_engine::outline_infer`），追加的声明来源为
-/// geometry_evidence。
+/// geometry_evidence。没有任何声明的 DesignSpark Board Outline 文件闭合并包住全部可测的铜层时也同样
+/// 提升：source / detail 取自文件名声明（naming_rule、`designspark:Board Outline`），其后另有一条
+/// geometry_evidence 佐证。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LayerIdentity {
     pub role: ResultValue<LayerRole>,

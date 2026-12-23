@@ -5,7 +5,8 @@
 //!   存在奇数度端点 → layer_outline_open（Warning）；
 //! - 没有 Profile 层（或 Profile 层没有 Dark 图元）：job 声明了 SizeX / SizeY 时取 job（只有尺寸，
 //!   bbox_nm 为 null）；都没有 → null + layer_outline_missing（阻断 board:board/outline）。输入只有
-//!   一个层文件时不是整板，缺少板框不出诊断；
+//!   一个层文件时不是整板，缺少板框不出诊断。板框与尺寸等内容画在同一张 Allegro 底片上时，该底片的
+//!   范围不是板框，不列入声明建议，消息说明如何重新导出；
 //! - 多个 Profile 层 → null + layer_outline_multiple（候选为各层，resolve_with 用 layer_role 把多余的层
 //!   改为 Other）。
 
@@ -19,8 +20,10 @@ use copperlens_model::graphics::{GraphicsStream, ObjectKind, Polarity};
 use copperlens_model::layer::LayerRole;
 use copperlens_model::nm::Point;
 use copperlens_model::source::{Provenance, Span};
+use copperlens_naming::allegro::mixed_outline;
 
 use super::data::OutlineSummary;
+use crate::identify::listed;
 use crate::load::{profile_layers, LayerGeometry};
 
 /// 板框缺失 / 歧义时阻断的输出。
@@ -100,33 +103,37 @@ fn fallback(board: &BoardModel) -> (Option<OutlineSummary>, Vec<Diagnostic>) {
     (None, vec![missing_diag(board)])
 }
 
-/// layer_outline_missing：没有位置；resolve_with 建议把角色未知或为 other 的 Gerber 层声明为板框。
+/// layer_outline_missing：没有位置；resolve_with 建议把角色未知或为 other 的 Gerber 层声明为板框，混有
+/// 其他内容的板框底片除外（消息说明原因）。
 fn missing_diag(board: &BoardModel) -> Diagnostic {
-    board
-        .layers
-        .iter()
-        .filter(|l| {
-            matches!(l.content, LayerContent::Gerber(_))
-                && matches!(
-                    l.identity.role.known(),
-                    Some(LayerRole::Unknown | LayerRole::Other)
-                )
-        })
-        .fold(
-            Diagnostic::new(
-                LayerCode::OutlineMissing,
-                "no layer is identified as Profile and no gbrjob declares the board size: the \
-                 board outline is unknown",
-            )
-            .blocking([OUTLINE_OUTPUT]),
-            |diag, layer| {
-                diag.with_resolve(ResolveArg::file_override(
-                    LAYER_ROLE,
-                    &layer.path,
-                    "Profile:NP",
-                ))
-            },
-        )
+    let mut mixed = Vec::new();
+    let mut candidates = Vec::new();
+    for layer in &board.layers {
+        let LayerContent::Gerber(doc) = &layer.content else {
+            continue;
+        };
+        match layer.identity.role.known() {
+            Some(LayerRole::Unknown | LayerRole::Other) if mixed_outline(&doc.header) => {
+                mixed.push(layer.path.as_str());
+            }
+            Some(LayerRole::Unknown | LayerRole::Other) => candidates.push(&layer.path),
+            _ => {}
+        }
+    }
+    let mut message = "no layer is identified as Profile and no gbrjob declares the board size: \
+                       the board outline is unknown"
+        .to_owned();
+    if !mixed.is_empty() {
+        message.push_str(&format!(
+            "; each of these films draws the outline together with other content, so its extent \
+             is not the board size: {}; export BOARD GEOMETRY/OUTLINE as a film of its own",
+            listed(&mixed)
+        ));
+    }
+    candidates.iter().fold(
+        Diagnostic::new(LayerCode::OutlineMissing, message).blocking([OUTLINE_OUTPUT]),
+        |diag, path| diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, "Profile:NP")),
+    )
 }
 
 /// layer_outline_multiple：每个 Profile 层一个 span（文件开头）与一个候选。

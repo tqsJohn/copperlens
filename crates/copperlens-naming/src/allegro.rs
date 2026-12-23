@@ -39,6 +39,9 @@ const FUNCTION_SUBCLASSES: [(&str, LayerRole); 8] = [
 
 const ASSEMBLY_SUBCLASSES: [&str; 2] = ["ASSEMBLY_TOP", "ASSEMBLY_BOTTOM"];
 
+/// 板框与其他文档内容（如尺寸）画在一起的底片的规则名（见 [`mixed_outline`]）。
+const MIXED_OUTLINE_RULE: &str = "OUTLINE+other";
+
 /// 按 SUBCLASS 中的数字给出序号的内层铜（见 [`inner_indices`]）的规则名。
 pub const NUMBERED_INNER_RULE: &str = "ETCH/<n>";
 
@@ -98,6 +101,12 @@ pub(crate) fn classify(header: &GerberHeader) -> Option<HeaderMatch> {
         Ok(contents) => decide(&contents),
         Err(undecided) => undecided,
     })
+}
+
+/// 底片含板框，但还有尺寸线等其他内容：它的范围不是板框尺寸。
+pub fn mixed_outline(header: &GerberHeader) -> bool {
+    matches!(classify(header), Some(HeaderMatch::Found { found, .. })
+        if found.rule == MIXED_OUTLINE_RULE)
 }
 
 /// 底片是内层铜时的 SUBCLASS（自定的层名），只供 [`inner_indices`] 使用，不得输出。
@@ -260,7 +269,7 @@ fn decide(contents: &[Content<'_>]) -> HeaderMatch {
     match (outline, other) {
         (Some(outline), None) => matched("OUTLINE", LayerRole::Profile, None, outline.pos),
         // 尺寸线等内容会撑大范围：不是板框
-        (Some(_), Some(other)) => matched("OUTLINE+other", LayerRole::Other, None, other.pos),
+        (Some(_), Some(other)) => matched(MIXED_OUTLINE_RULE, LayerRole::Other, None, other.pos),
         (None, _) => matched(
             "no_fabrication_layer",
             LayerRole::Other,

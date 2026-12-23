@@ -1,5 +1,5 @@
 //! 由文件头识别层的端到端测试：X2 层属性末尾的空格，Allegro 识别记录，PADS 文件头加文件名，叠层
-//! 闭合检查，以及文件头原文不进入输出。输入全部为合成文本，写入临时目录；Allegro 底片的文件名与层
+//! 闭合检查，DesignSpark 的 Board Outline 推断，以及文件头原文不进入输出。输入全部为合成文本，写入临时目录；Allegro 底片的文件名与层
 //! 无关，只能由文件头识别。
 
 use std::fs;
@@ -100,6 +100,44 @@ fn pads(x: u32) -> String {
 /// PADS 两层板的两个铜层。
 fn pads_board() -> Files {
     files([("01_top.pho", pads(1)), ("bottom.pho", pads(2))])
+}
+
+const DESIGNSPARK: &str =
+    "G04 DesignSpark PCB Gerber Version 0.0 Build 0000*\nG04 #@! TF.Part,Single*\n";
+
+/// DesignSpark 的文件；function 为空时没有 FileFunction。
+fn designspark(function: &str, body: &str) -> String {
+    let attribute = match function {
+        "" => String::new(),
+        _ => format!("G04 #@! TF.FileFunction,{function} *\n"),
+    };
+    gerber(&format!("{DESIGNSPARK}{attribute}"), body)
+}
+
+const TOP: &str = "x - Top Copper.gbr";
+const BOTTOM: &str = "x - Bottom Copper.gbr";
+const EDGE: &str = "x - Board Outline.gbr";
+
+/// DesignSpark 两层板，板框 40 mm × 30 mm；top / edge 为两个文件的绘图正文。
+fn designspark_with(top: &str, edge: &str) -> Files {
+    files([
+        (TOP, designspark("Copper,L1,Top", top)),
+        (BOTTOM, designspark("Copper,L2,Bot", &pad(20, 20))),
+        (EDGE, designspark("", edge)),
+    ])
+}
+
+fn designspark_board() -> Files {
+    designspark_with(&pad(10, 10), &rect(0, 0, 40, 30))
+}
+
+/// 文件 name 的文本换成 edit 的结果。
+fn edited(mut files: Files, name: &str, edit: impl Fn(&str) -> String) -> Files {
+    let (_, text) = files.iter_mut().find(|(n, _)| n == name).expect("file");
+    let new = edit(text);
+    assert_ne!(*text, new, "the edit changes {name}");
+    *text = new;
+    files
 }
 
 fn files<const N: usize>(list: [(&str, String); N]) -> Files {
@@ -358,6 +396,263 @@ fn allegro_mixed_outline_film() {
         missing[0]["affected_outputs"],
         json!(["board:board/outline"])
     );
+}
+
+/// layer_outline_missing 的消息（没有混合底片时）。
+const NO_OUTLINE: &str =
+    "no layer is identified as Profile and no gbrjob declares the board size: \
+                          the board outline is unknown";
+
+fn resolve_values(diag: &Value) -> Vec<&str> {
+    let args = diag["resolve_with"].as_array().expect("resolve_with");
+    args.iter().filter_map(|a| a["value"].as_str()).collect()
+}
+
+/// 混合底片不能声明为板框：从建议中排除并说明原因，其他候选不变。
+#[test]
+fn mixed_outline_film_is_explained() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE"]),
+        &rect(0, 0, 40, 30),
+    );
+    let assembly = gerber(&allegro_head(&["REF DES/ASSEMBLY_TOP"]), &pad(6, 6));
+    let board = with(
+        allegro_board(),
+        [("d.art", assembly), ("e.gbr", gerber("", &pad(7, 7)))],
+    );
+
+    let out = inspect(&board);
+    let missing = diags(&out, "layer_outline_missing");
+    assert_eq!(missing[0]["message"], NO_OUTLINE);
+    let offered = ["pkg/d.art=Profile:NP", "pkg/e.gbr=Profile:NP"];
+    assert_eq!(resolve_values(missing[0]), offered);
+
+    let out = inspect(&with(board, [("c.art", film)]));
+    let missing = diags(&out, "layer_outline_missing");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(resolve_values(missing[0]), offered);
+    let message = missing[0]["message"].as_str().expect("message");
+    let note = message.strip_prefix(NO_OUTLINE).expect("same start");
+    assert!(note.contains("pkg/c.art"), "{note}");
+    assert!(note.contains("extent is not the board size"), "{note}");
+    assert_eq!(out["data"]["board"]["outline"], Value::Null);
+}
+
+#[test]
+fn designspark_outline_is_inferred() {
+    let out = inspect(&designspark_board());
+    assert_eq!(copper_count(&out), 2);
+    assert_eq!(
+        identity(&out, EDGE),
+        json!([
+            "profile",
+            null,
+            "naming_rule",
+            "designspark:Board Outline",
+            "low"
+        ])
+    );
+    let edge = layer(&out, EDGE);
+    assert_eq!(edge["inferred"], true);
+    let claims = edge["claims"].as_array().expect("claims");
+    let claims: Vec<_> = claims
+        .iter()
+        .map(|c| (&c["source"], &c["detail"]))
+        .collect();
+    assert_eq!(
+        claims,
+        [
+            (&json!("naming_rule"), &json!("designspark:Board Outline")),
+            (
+                &json!("geometry_evidence"),
+                &json!("closed_outline_encloses_known_copper")
+            ),
+        ]
+    );
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["width_nm"], 40_000_000);
+    assert_eq!(outline["height_nm"], 30_000_000);
+    assert_eq!(outline["source"], "profile_layer");
+    assert_eq!(outline["inferred"], true);
+
+    let conflict = diags(&out, "layer_role_conflict");
+    assert_eq!(conflict.len(), 1);
+    assert_eq!(conflict[0]["chosen"], Value::Null);
+    assert_eq!(
+        resolve_values(conflict[0]),
+        [
+            format!("pkg/{EDGE}=Profile:NP"),
+            format!("pkg/{EDGE}=Other")
+        ]
+    );
+    let message = conflict[0]["message"].as_str().expect("message");
+    assert!(
+        message.contains("(2 of 2 copper layers checked)"),
+        "{message}"
+    );
+    assert!(!message.contains("not checked"), "{message}");
+    for code in ["layer_role_unknown", "layer_outline_missing"] {
+        assert_eq!(diags(&out, code).len(), 0, "{code}");
+    }
+}
+
+/// 一层铜不可测、其余可测：仍推断，诊断写明没有检查的层。
+#[test]
+fn designspark_outline_skips_unknown_copper() {
+    type Edit = fn(&str) -> String;
+    let rows: [(&str, Edit); 4] = [
+        ("no units", |t| t.replace("%MOMM*%\n", "")),
+        ("negative", |t| {
+            t.replace(
+                SETUP,
+                &format!("G04 #@! TF.FilePolarity,Negative *\n{SETUP}"),
+            )
+        }),
+        ("invalid region", |t| {
+            t.replace(
+                "M02*",
+                "G36*\nX12000000Y12000000D02*\nX13000000D01*\nX12000000D01*\nG37*\nM02*",
+            )
+        }),
+        ("no end", |t| t.replace("M02*\n", "")),
+    ];
+    for (row, edit) in rows {
+        let out = inspect(&edited(designspark_board(), BOTTOM, edit));
+        assert_eq!(layer(&out, EDGE)["inferred"], true, "{row}");
+        assert_eq!(out["data"]["board"]["outline"]["inferred"], true, "{row}");
+        let conflict = diags(&out, "layer_role_conflict");
+        assert_eq!(conflict.len(), 1, "{row}");
+        let message = conflict[0]["message"].as_str().expect("message");
+        assert!(
+            message.contains("(1 of 2 copper layers checked)"),
+            "{row}: {message}"
+        );
+        let (_, unchecked) = message.split_once("; ").expect("a second part");
+        assert!(unchecked.starts_with("1 "), "{row}: {unchecked}");
+        assert!(unchecked.contains("not checked"), "{row}: {unchecked}");
+        assert!(unchecked.contains(BOTTOM), "{row}: {unchecked}");
+        assert!(!unchecked.contains(TOP), "{row}: {unchecked}");
+    }
+}
+
+#[test]
+fn designspark_outline_confirmed() {
+    let role = layer_role(EDGE, "Profile:NP");
+    let out = inspect_with(&designspark_board(), &[role]);
+    assert_eq!(layer(&out, EDGE)["inferred"], false);
+    assert_eq!(layer(&out, EDGE)["role_source"], "user_override");
+    let outline = &out["data"]["board"]["outline"];
+    assert_eq!(outline["width_nm"], 40_000_000);
+    assert_eq!(outline["height_nm"], 30_000_000);
+    assert_eq!(outline["inferred"], false);
+    assert_eq!(diags(&out, "layer_role_conflict").len(), 0);
+}
+
+/// 证明不了，或文件不是唯一的候选：角色保持 unknown，没有板框。
+#[test]
+fn designspark_outline_not_inferred() {
+    let board = rect(0, 0, 40, 30);
+    let line = |y: u32| format!("D10*\nX0Y{y}000000D02*\nX40000000D01*\n");
+    let with_edge = |edge: &str| designspark_with(&pad(10, 10), edge);
+    let with_top = |top: &str| designspark_with(top, &board);
+    let no_units = |t: &str| t.replace("%MOMM*%\n", "");
+    let size = json!({
+        "Header": {"GenerationSoftware": {"Vendor": "Test"}},
+        "GeneralSpecs": {"Size": {"X": 40, "Y": 30}},
+    });
+    let rows = [
+        ("open", with_edge(&(line(0) + &line(30)))),
+        ("dimension line", with_edge(&(board.clone() + &line(35)))),
+        (
+            "frame around the board",
+            with_edge(&(board.clone() + &rect(1, 1, 39, 29) + &rect(2, 2, 60, 60))),
+        ),
+        (
+            "nested frame",
+            with_edge(&(board.clone() + &rect(50, 50, 60, 60))),
+        ),
+        ("copper outside", with_top(&pad(50, 10))),
+        ("copper on the outline", with_top(&pad(40, 10))),
+        (
+            "no copper layer",
+            files([
+                (
+                    "x - Top Mask.gbr",
+                    designspark("Soldermask,Top", &pad(5, 5)),
+                ),
+                (EDGE, designspark("", &board)),
+            ]),
+        ),
+        (
+            "no measurable copper",
+            edited(edited(designspark_board(), TOP, no_units), BOTTOM, no_units),
+        ),
+        (
+            "other generator",
+            edited(designspark_board(), EDGE, |t| {
+                t.replace("DesignSpark", "Other")
+            }),
+        ),
+        (
+            "invalid declaration",
+            edited(designspark_board(), EDGE, |t| {
+                t.replace(
+                    "TF.Part,Single*",
+                    "TF.Part,Single*\nG04 #@! TF.FileFunction,Outline*",
+                )
+            }),
+        ),
+        (
+            "another unknown layer",
+            with(
+                designspark_board(),
+                [("y.gbr", designspark("", &pad(5, 5)))],
+            ),
+        ),
+        (
+            "GM2",
+            with(designspark_board(), [("x.GM2", gerber("", &board))]),
+        ),
+        (
+            "two outlines",
+            with(
+                designspark_board(),
+                [(
+                    "y - Board Outline.gbr",
+                    designspark("", &rect(0, 0, 41, 30)),
+                )],
+            ),
+        ),
+        (
+            "outline without end",
+            edited(designspark_board(), EDGE, |t| t.replace("M02*\n", "")),
+        ),
+        (
+            "gbrjob size",
+            with(designspark_board(), [("x.gbrjob", size.to_string())]),
+        ),
+    ];
+    for (row, files) in rows {
+        let out = inspect(&files);
+        assert_eq!(layer(&out, EDGE)["role"], "unknown", "{row}");
+        assert_eq!(layer(&out, EDGE)["inferred"], false, "{row}");
+        assert_eq!(unknown_diag(&out, EDGE)["message"], NO_SOURCE, "{row}");
+        let outline = &out["data"]["board"]["outline"];
+        if row == "gbrjob size" {
+            assert_eq!(outline["source"], "gbrjob");
+            assert_eq!(outline["inferred"], false);
+            continue;
+        }
+        assert_eq!(outline, &Value::Null, "{row}");
+        let missing = diags(&out, "layer_outline_missing");
+        assert_eq!(missing.len(), 1, "{row}");
+        assert_eq!(missing[0]["message"], NO_OUTLINE, "{row}");
+        assert_eq!(
+            missing[0]["affected_outputs"],
+            json!(["board:board/outline"]),
+            "{row}"
+        );
+    }
 }
 
 /// 每行为一块好的两层板加一张不能确定角色的底片。

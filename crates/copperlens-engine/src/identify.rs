@@ -32,7 +32,8 @@
 //!
 //! 唯一的 GM<n>（n ≥ 2）只有在几何上闭合并包住全部铜时才被推断为 Profile，由 `load_board` 在
 //! 各层解析之后调用（条件见 [`crate::outline_infer`]）；提升方式与 GM1 相同，追加的声明来源为
-//! geometry_evidence。
+//! geometry_evidence。没有任何声明的 DesignSpark Board Outline 文件也由该模块推断，采用的是文件名
+//! 声明，另追加一条 geometry_evidence 佐证。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -545,38 +546,79 @@ fn promote_outline_fallback(
         claim.role.as_str(),
         claim.detail
     );
-    diags.push(adopt_outline(&inputs[index].path, identity, claim, message));
+    diags.push(adopt_outline(
+        &inputs[index].path,
+        identity,
+        claim,
+        None,
+        message,
+    ));
 }
 
 /// 把已由几何证明闭合并包住全部铜的唯一 GM<n>（n ≥ 2）层提升为推断的 Profile，返回对应的诊断。
 /// 条件由 [`crate::outline_infer`] 判断。
 pub(crate) fn infer_mechanical_outline(path: &str, identity: &mut LayerIdentity) -> Diagnostic {
-    let claim = RoleClaim {
-        source: Source::GeometryEvidence,
-        role: LayerRole::Profile,
-        copper_index: None,
-        plating: None,
-        detail: "closed_outline_encloses_copper".to_owned(),
-        span: None,
-        weak: true,
-    };
     adopt_outline(
         path,
         identity,
-        claim,
+        geometry_claim("closed_outline_encloses_copper"),
+        None,
         "no layer is identified as Profile and no gbrjob declares the board size: adopted the only Altium mechanical layer (GM<n>) as an inferred board outline because it is closed and encloses all copper".to_owned(),
     )
 }
 
+/// 把已由几何证明闭合并包住全部可测铜层的 DesignSpark Board Outline 文件提升为推断的 Profile，返回
+/// 对应的诊断。claim 为文件名声明；copper 为铜层总数，unchecked 为其中没有检查的层。条件由
+/// [`crate::outline_infer`] 判断。
+pub(crate) fn infer_board_outline(
+    path: &str,
+    identity: &mut LayerIdentity,
+    claim: RoleClaim,
+    copper: usize,
+    unchecked: &[&str],
+) -> Diagnostic {
+    let mut message = format!(
+        "no layer is identified as Profile and no gbrjob declares the board size: adopted the \
+         DesignSpark Board Outline file as an inferred board outline because it is closed and \
+         encloses the copper of every checked layer ({} of {copper} copper layers checked)",
+        copper - unchecked.len()
+    );
+    if !unchecked.is_empty() {
+        message.push_str(&format!(
+            "; {} copper layers were not checked because their geometry is unknown, negative, \
+             invalid or truncated: {}",
+            unchecked.len(),
+            listed(unchecked)
+        ));
+    }
+    let support = geometry_claim("closed_outline_encloses_known_copper");
+    adopt_outline(path, identity, claim, Some(support), message)
+}
+
+/// 几何证明给出的 Profile 声明。
+fn geometry_claim(detail: &str) -> RoleClaim {
+    RoleClaim {
+        source: Source::GeometryEvidence,
+        role: LayerRole::Profile,
+        copper_index: None,
+        plating: None,
+        detail: detail.to_owned(),
+        span: None,
+        weak: true,
+    }
+}
+
 /// 按推断声明 claim（weak，role 为 Profile）提升一层，返回以 message 说明的 layer_role_conflict。
 ///
-/// claim 追加到末尾：它是 tier 4，排在 tier 3 的 altium:GM<n> 之后，claims 仍按优先级排列。诊断
-/// 采用该声明；它不是声明类来源，chosen 为 null。resolve_with 在确认推断（Profile:NP）之外另给一条
-/// 拒绝推断的 Other（只在此处追加，不改 synthesized_value，以免影响其他冲突诊断）。
+/// claim 追加到末尾：它是 tier 4，排在 tier 3 的 altium:GM<n> 之后，claims 仍按优先级排列；support
+/// 为同级的佐证，排在 claim 之后。诊断采用 claim；它不是声明类来源，chosen 为 null。resolve_with 在
+/// 确认推断（Profile:NP）之外另给一条拒绝推断的 Other（只在此处追加，不改 synthesized_value，以免影响
+/// 其他冲突诊断）。
 fn adopt_outline(
     path: &str,
     identity: &mut LayerIdentity,
     claim: RoleClaim,
+    support: Option<RoleClaim>,
     message: String,
 ) -> Diagnostic {
     let adopted = RoleValue::of(&claim);
@@ -589,6 +631,7 @@ fn adopt_outline(
     identity.conflicted = true;
     identity.inferred = true;
     identity.claims.push(claim);
+    identity.claims.extend(support);
     let mut diag = conflict_diag(path, &identity.claims, adopted)
         .with_resolve(ResolveArg::file_override(LAYER_ROLE, path, "Other"));
     diag.message = message;
@@ -955,7 +998,7 @@ pub(crate) fn open_stack_diag(layers: &[BoardLayer], unseen: &[&str]) -> Option<
 }
 
 /// 前 [`DIAG_OUTPUTS_LISTED_MAX`] 个 path 以 ", " 连接，超出时追加 " and N more"。
-fn listed(paths: &[&str]) -> String {
+pub(crate) fn listed(paths: &[&str]) -> String {
     let shown = &paths[..paths.len().min(DIAG_OUTPUTS_LISTED_MAX)];
     let mut text = shown.join(", ");
     if paths.len() > shown.len() {
