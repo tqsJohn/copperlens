@@ -924,6 +924,7 @@ fn allegro_inner_names_without_unique_order() {
         ("numbered from 1", allegro_stack(&["GND1", "PWR2"])),
         ("two orders", allegro_stack(&["L2_GND03", "L3_SIG02"])),
         ("two notations", allegro_stack(&["L2_GND", "PWR03"])),
+        ("other numbers", allegro_stack(&["PWR03_IN2", "GND02_IN3"])),
         ("voltages", allegro_stack(&["PWR_3V3", "PWR_2V5"])),
         ("voltage and number", allegro_stack(&["VCC3V3", "GND2"])),
         ("voltage decimals", allegro_stack(&["PWR_5V2", "PWR_4V3"])),

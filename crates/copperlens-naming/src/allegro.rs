@@ -131,14 +131,25 @@ pub fn inner_layer_name(header: &GerberHeader) -> Option<&str> {
 /// 由全部内层的 SUBCLASS 推出各层的 X2 序号，与 names 一一对应。
 ///
 /// 层号有两种写法（[`is_prefixed`]、[`is_two_digits`]），各自独立求顺序，不在一列中混用：
-/// `VDD12_L10` 的 12 是电压，不影响前缀写法。所有顺序（[`column_orders`]）都相同时采用；没有顺序，
-/// 或有不同的顺序时为 None。
+/// `VDD12_L10` 的 12 是电压，不影响前缀写法。前缀写法没有顺序时，只有每个名字都没有别的数字才采用两位
+/// 写法：`PWR03_IN2` 的层号可能是 2。所有顺序（[`column_orders`]）都相同时采用；没有顺序，或有不同的
+/// 顺序时为 None。
 pub fn inner_indices(names: &[&str]) -> Option<Vec<u32>> {
-    let mut orders = [is_prefixed as Notation, is_two_digits]
+    let prefixed = column_orders(names, is_prefixed);
+    if prefixed.is_empty() && names.iter().any(|name| number_count(name) > 1) {
+        return None;
+    }
+    let mut orders = prefixed
         .into_iter()
-        .flat_map(|notation| column_orders(names, notation));
+        .chain(column_orders(names, is_two_digits));
     let first = orders.next()?;
     orders.all(|order| order == first).then_some(first)
+}
+
+fn number_count(name: &str) -> usize {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter(|digits| !digits.is_empty())
+        .count()
 }
 
 /// 一种写法给出的顺序：每个名字从左取层号，某一列上每个名字都有层号，且数值恰为 2..=k+1 的一个
