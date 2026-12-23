@@ -23,11 +23,15 @@ pub(crate) enum HoleUnit {
 pub(crate) struct Holesize {
     /// `T<m>` 前缀给出的刀号；没有前缀时为 None。
     pub tool: Option<u32>,
+    /// Holesize 序号（`<n>.`，非 0）。
+    pub index: u32,
     /// 孔径原值（单位见 unit）。
     pub diameter: Decimal,
     pub unit: HoleUnit,
     /// PLATED → Plated，NON_PLATED → NonPlated，OPTIONAL → Unknown。
     pub plating: Plating,
+    /// Quantity（该孔径的孔数）。
+    pub quantity: u64,
 }
 
 impl Holesize {
@@ -61,8 +65,7 @@ pub(crate) fn parse(text: &[u8]) -> Option<Holesize> {
     };
     let mut next = || tokens.next();
     (next()? == "Holesize").then_some(())?;
-    let index = next()?.strip_suffix('.')?;
-    nonzero(index, 9)?;
+    let index = nonzero(next()?.strip_suffix('.')?, 9)?;
     (next()? == "=").then_some(())?;
     let diameter = decimal(next()?).filter(|d| d.mantissa > 0)?;
     (next()? == "Tolerance").then_some(())?;
@@ -85,15 +88,18 @@ pub(crate) fn parse(text: &[u8]) -> Option<Holesize> {
     };
     (next()? == "Quantity").then_some(())?;
     (next()? == "=").then_some(())?;
-    uint(next()?, 18).then_some(())?;
+    // 至多 18 位数字，u64 放得下
+    let quantity = next().filter(|t| uint(t, 18))?.parse::<u64>().ok()?;
     if next().is_some() {
         return None;
     }
     Some(Holesize {
         tool,
+        index,
         diameter,
         unit,
         plating,
+        quantity,
     })
 }
 
@@ -137,6 +143,7 @@ mod tests {
             b"T01 Holesize 1. = 8.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 2230",
         )
         .expect("prefixed");
+        assert_eq!((h.index, h.quantity), (1, 2230));
         assert_eq!(h.tool, Some(1));
         assert_eq!(h.diameter, dec(8_000_000, 6));
         assert_eq!(h.unit, HoleUnit::Mils);
@@ -146,6 +153,7 @@ mod tests {
             b"   Holesize 4. = 35.433000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 10  ",
         )
         .expect("no prefix");
+        assert_eq!((h.index, h.quantity), (4, 10));
         assert_eq!(h.tool, None);
         assert_eq!(h.diameter, dec(35_433_000, 6));
 
@@ -153,6 +161,7 @@ mod tests {
             b"   Holesize 1. = 0.250000 Tolerance = +0.080000/-0.080000 PLATED MM Quantity = 333",
         )
         .expect("mm");
+        assert_eq!((h.index, h.quantity), (1, 333));
         assert_eq!(h.unit, HoleUnit::Mm);
 
         let h = parse(
@@ -160,6 +169,15 @@ mod tests {
         )
         .expect("optional");
         assert_eq!(h.plating, Plating::Unknown);
+
+        let h = parse(
+            b"Holesize 999999999. = 1.0 Tolerance = +0.0/-0.0 PLATED MM Quantity = 999999999999999999",
+        )
+        .expect("widest index and quantity");
+        assert_eq!(
+            (h.index, h.quantity),
+            (999_999_999, 999_999_999_999_999_999)
+        );
     }
 
     #[test]

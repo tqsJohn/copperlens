@@ -178,7 +178,7 @@ fn parse_is_deterministic() {
     rels.extend(listed("generated/excellon", ".drl"));
     rels.extend(PACKAGE_DRILLS.iter().map(|rel| (*rel).to_owned()));
     rels.push(HEADLESS.to_owned());
-    assert!(rels.len() >= 30, "{rels:?}");
+    assert!(rels.len() >= 33, "{rels:?}");
     for rel in &rels {
         let file = fixture(rel);
         let first = format!("{:?}", parse(&file, &[]));

@@ -3,7 +3,8 @@
 //! - `TF.FileFunction` 的 Plated / NonPlated → 全部 tool，`TA.AperFunction` → 随后定义的 tool
 //!   （Source::XncAttribute）；Altium `;TYPE=PLATED|NON_PLATED` 段 → 段内定义的 tool（GeneratorComment，
 //!   detail "altium:TYPE"）；Allegro `;T<n> Holesize … PLATED|NON_PLATED|OPTIONAL …` → 该 tool
-//!   （GeneratorComment，OPTIONAL 为 Unknown）；
+//!   （GeneratorComment，OPTIONAL 为 Unknown）；不带 T 前缀的 Holesize → 按 M00 分段顺序归属的 tool
+//!   （GeneratorComment，detail "allegro:Holesize+M00"，见 sections.rs）；
 //! - 同一 tool 的线索不一致 → excellon_plating_conflict（Warning），取 XncAttribute 的值，candidates
 //!   列出全部来源；
 //! - drill_plating 覆盖作用于全部 tool（UserOverride），与文件线索不同时出 excellon_override_applied；

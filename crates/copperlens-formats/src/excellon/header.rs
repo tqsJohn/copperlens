@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use copperlens_model::attrs::{Attribute, FileAttribute};
 use copperlens_model::decimal::LengthUnit;
-use copperlens_model::diag::{Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX};
+use copperlens_model::diag::{Candidate, Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX};
 use copperlens_model::drill::{DrillFunction, Plating, ZeroMode};
 use copperlens_model::graphics::SrcPos;
 use copperlens_model::source::Source;
@@ -27,6 +27,7 @@ use super::holesize::{self, Holesize};
 use super::lexer::Line;
 use super::overrides::parse_digits;
 use super::plating::PlatingClaim;
+use super::sections::{self, Assignment};
 
 use crate::gerber::attributes::valid_name;
 
@@ -51,6 +52,10 @@ pub(super) struct Scan<'a> {
     pub first_dependent: Option<SrcPos>,
     /// 符合严格文法的 Allegro Holesize 注释（按文件顺序）及其行。
     pub holesizes: Vec<(Holesize, SrcPos)>,
+    /// 没有选刀时按 M00 分段归属的 tool（第 i 段属于 sections[i]，D-3）；不归属时为空。
+    pub sections: Vec<u32>,
+    /// 分段归属的守卫不成立时按顺序归属的候选（只附在 excellon_tool_change_missing 上）。
+    pub section_candidate: Option<Candidate>,
     /// 扫描阶段的诊断：incremental_mode、unknown_command、end_missing、object_attribute_ignored。
     pub diags: Vec<Diagnostic>,
 }
@@ -78,6 +83,8 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             digits: DigitStats::default(),
             first_dependent: None,
             holesizes: Vec::new(),
+            sections: Vec::new(),
+            section_candidate: None,
             diags: Vec::new(),
         },
         aper_plating: None,
@@ -99,7 +106,49 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             scanner.comment(text, pos);
         }
     }
-    scanner.finish(eof)
+    let mut out = scanner.finish(eof);
+    if !out.holesizes.is_empty() {
+        assign_sections(&mut out, path);
+    }
+    out
+}
+
+/// D-3：在同一扫描结果上做一次只计数的执行，按全组守卫决定 M00 分段是否归属 Holesize 的 tool。归属时
+/// 不带 T 前缀的记录给出该 tool 的镀铜（detail "allegro:Holesize+M00"），并出 Info 诊断标明是推断。
+fn assign_sections(out: &mut Scan<'_>, path: &str) {
+    let pre = body::execute(out, None, path);
+    match sections::assign(out, &pre, path) {
+        Assignment::NotApplicable => {}
+        Assignment::Rejected(candidate) => out.section_candidate = Some(candidate),
+        Assignment::Tools(tools) => {
+            for (&(h, pos), &tool) in out.holesizes.iter().zip(&tools) {
+                if h.tool.is_none() {
+                    out.claims.push(PlatingClaim {
+                        tool: Some(tool),
+                        value: h.plating,
+                        source: Source::GeneratorComment,
+                        detail: "allegro:Holesize+M00",
+                        pos,
+                    });
+                }
+            }
+            let k = tools.len();
+            out.sections = tools;
+            let message = format!(
+                "no tool is selected; the {k} M00 sections are assigned to the Holesize tools in \
+                 order because every section's hole count equals its Quantity (inferred, not \
+                 declared)"
+            );
+            let mut diag = Diagnostic::new(ExcellonCode::ToolsInferredFromSections, message);
+            if let Some(&(_, first)) = out.holesizes.first() {
+                diag = diag.with_span(first.to_span(path));
+            }
+            if let Some(pause) = out.stmts.iter().find(|s| matches!(s.kind, StmtKind::Pause)) {
+                diag = diag.with_span(pause.pos.to_span(path));
+            }
+            out.diags.push(diag);
+        }
+    }
 }
 
 struct Scanner<'a, 'p> {
@@ -152,9 +201,10 @@ impl<'a> Scanner<'a, '_> {
                     StmtKind::ToolDef {
                         number, diameter, ..
                     } => self.tool_def(number, diameter, false, pos),
-                    kind @ (StmtKind::Absolute | StmtKind::Incremental | StmtKind::NoOp) => {
-                        self.push(kind, pos)
-                    }
+                    kind @ (StmtKind::Absolute
+                    | StmtKind::Incremental
+                    | StmtKind::NoOp
+                    | StmtKind::Pause) => self.push(kind, pos),
                     StmtKind::Unknown => self.unknown(code, pos),
                     // 头中的 R（含体中再次进入的头）同样结束头，但不展开，X / Y 也不计入位数
                     StmtKind::Repeat { .. } => {

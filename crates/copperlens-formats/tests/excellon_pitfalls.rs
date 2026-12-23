@@ -1238,15 +1238,341 @@ fn m71_m72_unit_switch() {
 }
 
 #[test]
-fn tool_change_missing_is_ambiguous() {
+fn allegro_m00_prefixed_holesize_assigns_tools() {
     let (doc, diags) = run(&excellon("allegro-m00-no-toolchange.drl"), &[]);
-    let diag = only(&diags, "excellon_tool_change_missing");
-    assert_eq!(diag.severity, Severity::Ambiguous);
-    assert!(diag.chosen.is_none());
-    assert_eq!(doc.hits, ResultValue::Blocked(vec![diag.id.clone()]));
-    assert!(!doc.counts_trusted);
+    let found = codes(&diags);
+    assert!(
+        !found.contains(&"excellon_tool_change_missing"),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&"excellon_tools_inferred_from_sections"),
+        "{found:?}"
+    );
+    assert!(
+        !found.contains(&"excellon_tool_diameter_conflict"),
+        "{found:?}"
+    );
+    assert_eq!(hit_counts(&doc), [(1, 2), (2, 1)]);
+    assert!(doc.counts_trusted);
+    assert_eq!(
+        points(&doc),
+        [
+            pt(5_000_000, 5_000_000),
+            pt(10_000_000, 5_000_000),
+            pt(15_000_000, 5_000_000)
+        ]
+    );
+    assert_eq!(known(&doc.hits)[2].tool, 2);
     // 格式本身已由 M48 头声明
     assert!(doc.format.known().is_some());
+}
+
+/// 每把 tool 的孔数（按 tool 号）。
+fn hit_counts(doc: &DrillDoc) -> Vec<(u32, u64)> {
+    doc.counts.iter().map(|(&t, c)| (t, c.hits)).collect()
+}
+
+/// tool_change_missing 上唯一的候选：按 Holesize 顺序归属，Low、不推荐。
+fn section_candidate(diags: &[Diagnostic]) -> &Candidate {
+    let diag = only(diags, "excellon_tool_change_missing");
+    assert_eq!(diag.severity, Severity::Ambiguous);
+    assert!(diag.chosen.is_none());
+    assert_eq!(diag.candidates.len(), 1, "{:?}", diag.candidates);
+    let c = &diag.candidates[0];
+    assert_eq!(
+        c.interpretation,
+        [(
+            "tool_assignment".to_owned(),
+            "m00_sections_in_holesize_order".to_owned()
+        )]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(c.confidence, Confidence::Low);
+    assert!(!c.recommended);
+    assert!(c.evidence.iter().all(
+        |e| e.stance == Stance::Contradicts && e.provenance.source == Source::GeneratorComment
+    ));
+    c
+}
+
+fn evidence_details(c: &Candidate) -> Vec<&str> {
+    c.evidence
+        .iter()
+        .filter_map(|e| e.provenance.detail.as_deref())
+        .collect()
+}
+
+#[test]
+fn m00_sections_assign_holesize_tools() {
+    let file = excellon("allegro-m00-holesize.drl");
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:4");
+    let (doc, diags) = run(&file, &[ovr]);
+    let info = only(&diags, "excellon_tools_inferred_from_sections");
+    assert_eq!(info.severity, Severity::Info);
+    let mut lines: Vec<u32> = info.spans.iter().map(|s| s.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [7, 16]);
+    assert!(!codes(&diags).contains(&"excellon_tool_change_missing"));
+    assert_eq!(hit_counts(&doc), [(1, 3), (2, 3), (3, 1)]);
+    assert!(doc.counts_trusted);
+    assert_eq!(
+        tool_points(&doc, 1),
+        [
+            pt(2_540_000, 2_540_000),
+            pt(5_080_000, 2_540_000),
+            pt(7_620_000, 2_540_000)
+        ]
+    );
+    assert_eq!(
+        tool_points(&doc, 2),
+        [
+            pt(7_620_000, 1_270_000),
+            pt(7_620_000, 0),
+            pt(10_160_000, 10_160_000)
+        ]
+    );
+    assert_eq!(tool_points(&doc, 3), [pt(12_700_000, 12_700_000)]);
+    let diameters: Vec<ResultValue<Nm>> = doc.tools.values().map(|t| t.diameter.clone()).collect();
+    assert_eq!(
+        diameters,
+        [
+            ResultValue::Known(Nm(304_800)),
+            ResultValue::Known(Nm(508_000)),
+            ResultValue::Known(Nm(3_175_000))
+        ]
+    );
+    let plating: Vec<(Plating, Option<&str>)> = doc
+        .tools
+        .values()
+        .map(|t| (t.plating.value, t.plating.detail.as_deref()))
+        .collect();
+    assert_eq!(
+        plating,
+        [
+            (Plating::Plated, Some("allegro:Holesize+M00")),
+            (Plating::Plated, Some("allegro:Holesize+M00")),
+            (Plating::NonPlated, Some("allegro:Holesize+M00"))
+        ]
+    );
+}
+
+#[test]
+fn m00_sections_counts_trusted_without_format() {
+    let (doc, diags) = run(&excellon("allegro-m00-holesize.drl"), &[]);
+    assert_eq!(hit_counts(&doc), [(1, 3), (2, 3), (3, 1)]);
+    assert!(doc.counts_trusted);
+    only(&diags, "excellon_format_undeclared");
+    assert!(doc.hits.is_blocked());
+    only(&diags, "excellon_tools_inferred_from_sections");
+}
+
+#[test]
+fn m00_quantity_mismatch_keeps_tool_change_missing() {
+    let (doc, diags) = run(&excellon("allegro-m00-quantity-mismatch.drl"), &[]);
+    let c = section_candidate(&diags);
+    assert_eq!(
+        evidence_details(c),
+        [
+            "m00_sections: section 1 has 2 holes but Holesize 1 declares Quantity = 3",
+            "m00_sections: section 2 has 3 holes but Holesize 2 declares Quantity = 2"
+        ]
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+    assert!(!doc.counts_trusted);
+}
+
+/// 一条 INCH,TZ 的 Allegro 风格测试源：Holesize 注释、头中额外的行与程序体。
+fn m00_source(holesizes: &[&str], header: &str, body: &str) -> SourceFile {
+    let mut text = String::from("M48\n");
+    for h in holesizes {
+        text.push_str(&format!(";{h}\n"));
+    }
+    text.push_str("INCH,TZ\n");
+    text.push_str(header);
+    text.push_str("%\n");
+    text.push_str(body);
+    text.push_str("M30\n");
+    source("m00.drl", text.as_bytes())
+}
+
+#[test]
+fn m00_guard_failures_attach_reason() {
+    let hs = |prefix: &str, index: u32, quantity: u32| {
+        format!(
+            "{prefix} Holesize {index}. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = {quantity}"
+        )
+    };
+    let two_sections = "X1000Y1000\nM00\nX2000Y1000\n";
+    let cases: [(Vec<String>, &str, &str, &str); 6] = [
+        (
+            vec![hs("  ", 2, 1), hs("  ", 1, 1)],
+            "",
+            two_sections,
+            "Holesize indexes are not 1..k in file order",
+        ),
+        (
+            vec![hs("T01", 1, 1), hs("  ", 2, 1)],
+            "",
+            two_sections,
+            "Holesize T prefixes are mixed or repeated",
+        ),
+        (
+            vec![hs("T01", 1, 1), hs("T01", 2, 1)],
+            "",
+            two_sections,
+            "Holesize T prefixes are mixed or repeated",
+        ),
+        (
+            vec![hs("  ", 1, 1), hs("  ", 2, 1)],
+            "T01C.012\n",
+            two_sections,
+            "tools are defined (T<n>C…) but the Holesize lines carry no T prefix",
+        ),
+        (
+            vec![hs("  ", 1, 1), hs("  ", 2, 1)],
+            "",
+            "X1000Y1000\nX2000Y1000\n",
+            "1 M00 sections contain holes but 2 Holesize lines are given",
+        ),
+        (
+            vec![hs("  ", 1, 1)],
+            "",
+            "X500Y500\nX1000Y1000G85X2000Y1000\n",
+            "the file has G85 slots or M15 routes",
+        ),
+    ];
+    for (holesizes, header, body, expected) in cases {
+        let refs: Vec<&str> = holesizes.iter().map(String::as_str).collect();
+        let file = m00_source(&refs, header, body);
+        let (_, diags) = run(&file, &[]);
+        let c = section_candidate(&diags);
+        assert!(
+            evidence_details(c).iter().any(|d| d.contains(expected)),
+            "{expected}: {:?}",
+            evidence_details(c)
+        );
+        assert!(
+            !codes(&diags).contains(&"excellon_tools_inferred_from_sections"),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
+fn m00_guard_tool_selection_attaches_reason() {
+    let file = source(
+        "m00-select.drl",
+        b"M48\n;T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 2\nINCH,TZ\nT01C.012\n%\nX1000Y1000\nT01\nX2000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let c = section_candidate(&diags);
+    assert_eq!(
+        evidence_details(c),
+        ["m00_sections: the file selects tools (T<n>), so holes are not assigned by M00 sections"]
+    );
+    assert_eq!(
+        c.evidence[0].provenance.span.as_ref().map(|s| s.line),
+        Some(7)
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+    assert_eq!(hit_counts(&doc), [(1, 1)]);
+    assert!(!doc.counts_trusted);
+}
+
+#[test]
+fn m00_single_section_without_pause() {
+    let file = source(
+        "m00-single.drl",
+        b"M48\n;   Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 2\nINCH,TZ\n%\nX1000Y1000\nX2000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let info = only(&diags, "excellon_tools_inferred_from_sections");
+    assert_eq!(info.severity, Severity::Info);
+    assert_eq!(info.spans.iter().map(|s| s.line).collect::<Vec<_>>(), [2]);
+    assert!(!codes(&diags).contains(&"excellon_tool_change_missing"));
+    assert_eq!(hit_counts(&doc), [(1, 2)]);
+    assert!(doc.counts_trusted);
+}
+
+#[test]
+fn tool_change_missing_without_holesize_has_no_candidate() {
+    let file = source(
+        "m00-plain.drl",
+        b"M48\nMETRIC\n%\nX1.0Y1.0\nM00\nX2.0Y1.0\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_change_missing");
+    assert!(diag.candidates.is_empty());
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+}
+
+#[test]
+fn allegro_headless_parses_with_sections() {
+    let file = excellon("allegro-headless.drl");
+    let (doc, diags) = run(&file, &[]);
+    assert_eq!(hit_counts(&doc), [(1, 3), (2, 2), (3, 1)]);
+    assert!(doc.counts_trusted);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        [
+            "inch,tz,2:5",
+            "inch,tz,2:6",
+            "metric,tz,4:4",
+            "metric,lz,4:4",
+            "metric,tz,2:5"
+        ]
+    );
+    assert_eq!(
+        candidate(diag, "inch,tz,2:5").confidence,
+        Confidence::Medium
+    );
+    assert_eq!(
+        candidate(diag, "metric,tz,2:5").confidence,
+        Confidence::Medium
+    );
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
+
+    let ovr = file_override("excellon_format", &file.path, "metric,tz,2:5");
+    let (doc, _) = run(&file, &[ovr]);
+    let diameters: Vec<ResultValue<Nm>> = doc.tools.values().map(|t| t.diameter.clone()).collect();
+    assert_eq!(
+        diameters,
+        [
+            ResultValue::Known(Nm(300_000)),
+            ResultValue::Known(Nm(800_000)),
+            ResultValue::Known(Nm(3_000_000))
+        ]
+    );
+    assert_eq!(
+        points(&doc)[..3],
+        [
+            pt(11_250_000, 22_500_000),
+            pt(11_750_000, 22_500_000),
+            pt(12_250_000, 22_500_000)
+        ]
+    );
+}
+
+#[test]
+fn allegro_comment_values_not_echoed() {
+    for (name, value) in [
+        ("allegro-headless.drl", "metric,tz,2:5"),
+        ("allegro-m00-holesize.drl", "inch,tz,2:4"),
+        ("allegro-repeat-fixed.drl", "inch,tz,2:5"),
+        ("allegro-m00-quantity-mismatch.drl", "inch,tz,2:4"),
+    ] {
+        let file = excellon(name);
+        let ovr = file_override("excellon_format", &file.path, value);
+        for overrides in [&[][..], &[ovr][..]] {
+            let (doc, diags) = run(&file, overrides);
+            let text = format!("{doc:?}{diags:?}");
+            assert!(!text.contains("demo-board"), "{name}");
+            assert!(!text.contains("Tolerance"), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -1359,7 +1685,7 @@ fn chosen_never_from_hint_or_geometry() {
         .filter(|name| name.ends_with(".drl"))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 24);
     let mut files: Vec<SourceFile> = names.iter().map(|name| excellon(name)).collect();
     files.push(fixture(HEADLESS));
     let nc_param = source(

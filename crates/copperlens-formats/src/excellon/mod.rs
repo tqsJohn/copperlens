@@ -20,6 +20,7 @@ mod lexer;
 pub mod overrides;
 pub mod plating;
 mod rerank;
+mod sections;
 pub mod sidecar;
 
 pub use rerank::rerank_with_geometry;

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_model::decimal::{parse_decimal, Decimal, DecimalError, LengthUnit};
-use copperlens_model::diag::{CommonCode, DiagCode, Diagnostic, ExcellonCode};
+use copperlens_model::diag::{Candidate, CommonCode, DiagCode, Diagnostic, ExcellonCode};
 use copperlens_model::drill::{
     DrillHit, DrillSlot, ExcellonFormat, NumberFormat, SlotPath, ToolCounts,
 };
@@ -73,7 +73,9 @@ pub(super) enum StmtKind<'a> {
     Untrusted(&'static str),
     /// 影响几何且未实现的命令：M70 / M80 / M90、非零 G93、钻孔固定循环。
     Unsupported(&'static str),
-    /// 无几何影响的命令：G93X0Y0、G40–G42、F / S、M00、M45 / M47。
+    /// M00：程序暂停（Allegro 用它分隔不换刀的孔组）。
+    Pause,
+    /// 无几何影响的命令：G93X0Y0、G40–G42、F / S、M45 / M47。
     NoOp,
     /// 无法识别。
     Unknown,
@@ -266,7 +268,8 @@ fn m_code<'a>(value: &[u8], rest: &[Word<'a>]) -> StmtKind<'a> {
         return StmtKind::Unknown;
     };
     let kind = match n {
-        0 | 45 | 47 => StmtKind::NoOp,
+        0 => StmtKind::Pause,
+        45 | 47 => StmtKind::NoOp,
         1 => StmtKind::Untrusted("M01"),
         2 => StmtKind::Untrusted("M02"),
         8 => StmtKind::Untrusted("M08"),
@@ -418,6 +421,8 @@ pub(super) struct Exec {
     pub diags: Vec<Diagnostic>,
     /// 每个单位下成功解码的非零 X / Y 坐标数字串的最大小数位数（见 `DrillDoc::coord_decimals`）。
     pub coord_decimals: BTreeMap<LengthUnit, u8>,
+    /// 按 M00 懒分段的孔数（空段不计；M00 之后第一个孔开新段）。
+    pub sections: Vec<u64>,
 }
 
 /// 执行中记录的一把 tool。
@@ -468,7 +473,7 @@ fn slot_points(slot: &DrillSlot) -> Vec<Point> {
 
 /// 按格式执行全部语句；format 为 None 时只统计、不解码。Holesize 注释随扫描结果一起进入执行。
 pub(super) fn execute(scan: &Scan<'_>, format: Option<ExcellonFormat>, path: &str) -> Exec {
-    let mut machine = Machine::new(path, format, &scan.holesizes);
+    let mut machine = Machine::new(path, format, scan);
     for stmt in &scan.stmts {
         machine.step(stmt);
     }
@@ -503,6 +508,12 @@ struct Machine<'p> {
     path: &'p str,
     /// 扫描到的 Holesize 注释（D-2：带 T 前缀的给出该 tool 的孔径）。
     holesizes: &'p [(Holesize, SrcPos)],
+    /// M00 分段归属的 tool（D-3，第 i 段的孔属于 assigned[i]）；没有归属时为空。
+    assigned: &'p [u32],
+    /// 分段归属的守卫不成立时的候选，附在 excellon_tool_change_missing 上。
+    section_candidate: Option<&'p Candidate>,
+    /// M00 之后尚未出现孔：下一个孔开新段。
+    paused: bool,
     number: Option<NumberFormat>,
     unit: Option<LengthUnit>,
     incremental: bool,
@@ -528,14 +539,13 @@ struct Machine<'p> {
 }
 
 impl<'p> Machine<'p> {
-    fn new(
-        path: &'p str,
-        format: Option<ExcellonFormat>,
-        holesizes: &'p [(Holesize, SrcPos)],
-    ) -> Self {
+    fn new(path: &'p str, format: Option<ExcellonFormat>, scan: &'p Scan<'_>) -> Self {
         Machine {
             path,
-            holesizes,
+            holesizes: &scan.holesizes,
+            assigned: &scan.sections,
+            section_candidate: scan.section_candidate.as_ref(),
+            paused: false,
             number: format.map(|f| f.number),
             unit: format.map(|f| f.unit),
             incremental: false,
@@ -588,6 +598,7 @@ impl<'p> Machine<'p> {
             StmtKind::RouteUp => self.route_up(pos),
             StmtKind::UnitSwitch(unit) => self.unit_switch(*unit, pos),
             StmtKind::End => self.abandon_route(),
+            StmtKind::Pause => self.paused = true,
             StmtKind::Repeat { count, x, y } => self.repeat(*count, *x, *y, pos),
             StmtKind::RepeatInHeader => self.note(
                 ExcellonCode::HitCountUntrusted.into(),
@@ -846,7 +857,8 @@ impl<'p> Machine<'p> {
     fn hit(&mut self, at: Option<Point>, pos: SrcPos) {
         self.last = Last::Hit;
         let store = self.charge(1, pos);
-        let Some(tool) = self.tool else {
+        let section = self.section_hole(1);
+        let Some(tool) = self.hole_tool(section) else {
             self.tool_missing(pos, false);
             return;
         };
@@ -854,6 +866,23 @@ impl<'p> Machine<'p> {
         if let (Some(at), true) = (at, store) {
             self.out.hits.push(DrillHit { tool, at, pos });
         }
+    }
+
+    /// 记入当前 M00 懒分段（空段不计：M00 之后的第一个孔才开新段），返回段下标。没有选刀的孔也计入。
+    fn section_hole(&mut self, n: u64) -> usize {
+        if self.out.sections.is_empty() || self.paused {
+            self.out.sections.push(0);
+            self.paused = false;
+        }
+        if let Some(count) = self.out.sections.last_mut() {
+            *count = count.saturating_add(n);
+        }
+        self.out.sections.len() - 1
+    }
+
+    /// 孔所属的 tool：当前选用的 tool，否则为该 M00 分段归属的 tool（只有文件完全不选刀时才有归属）。
+    fn hole_tool(&self, section: usize) -> Option<u32> {
+        self.tool.or_else(|| self.assigned.get(section).copied())
     }
 
     /// 孔数上限计费（在保存任何孔位之前）：返回这一批 n 个孔是否可以保存。越过上限的那一批及其后的
@@ -913,7 +942,9 @@ impl<'p> Machine<'p> {
         }
         let n = u64::from(count);
         let store = self.charge(n, pos);
-        match self.tool {
+        let section = self.section_hole(n);
+        let tool = self.hole_tool(section);
+        match tool {
             Some(tool) => {
                 let counts = self.out.counts.entry(tool).or_default();
                 counts.hits = counts.hits.saturating_add(n);
@@ -936,7 +967,7 @@ impl<'p> Machine<'p> {
             self.record_decimals(text, value, unit);
             deltas.push((text, is_x, value));
         }
-        match self.tool {
+        match tool {
             Some(tool) if store => {
                 for _ in 0..count {
                     for &(text, is_x, delta) in &deltas {
@@ -1217,6 +1248,7 @@ impl<'p> Machine<'p> {
                          sections without tool changes); the holes cannot be attributed to tools",
                     )
                     .with_span(pos.to_span(self.path))
+                    .with_candidates(self.section_candidate.cloned())
                     .blocking(outputs),
                 );
             }
@@ -1242,7 +1274,8 @@ impl<'p> Machine<'p> {
         self.notes.entry((code, key)).or_insert((pos, message, 0)).2 += 1;
     }
 
-    /// Allegro Holesize 注释给出的孔径（D-2，只看带 T 前缀的记录，按文件顺序分两遍）：
+    /// Allegro Holesize 注释给出的孔径（D-2，带 T 前缀的记录；按 M00 分段归属时也包括不带前缀的记录，
+    /// 按文件顺序分两遍）：
     /// - 第一遍（只在能解码时）：有 C 定义的 tool，记录与 C 换算为 nm 后不同即冲突；
     /// - 第二遍：只被选用、没有 C 定义的 tool 取第一条记录作定义（不论是否解码），能解码时其后的记录与
     ///   第一条不同即冲突。
@@ -1282,18 +1315,35 @@ impl<'p> Machine<'p> {
         }
         let mut first: BTreeMap<u32, (Decimal, LengthUnit, SrcPos)> = BTreeMap::new();
         for &(h, hpos) in self.holesizes {
-            let Some(m) = h.tool.filter(|m| !c_defined.contains(m)) else {
-                continue;
-            };
-            let Some(entry) = self.out.tools.get_mut(&m) else {
+            // 没有 T 前缀的记录只在按 M00 分段归属时才对应 tool（第 n 段即 Holesize n）
+            let tool = h
+                .tool
+                .or_else(|| (!self.assigned.is_empty()).then_some(h.index));
+            let Some(m) = tool.filter(|m| !c_defined.contains(m)) else {
                 continue;
             };
             let (d, unit) = h.length();
             match first.get(&m) {
                 None => {
-                    entry.definition = Some((decimal_text(d), Ok(d)));
-                    entry.unit = Some(unit);
-                    entry.pos = hpos;
+                    let definition = Some((decimal_text(d), Ok(d)));
+                    if let Some(entry) = self.out.tools.get_mut(&m) {
+                        entry.definition = definition;
+                        entry.unit = Some(unit);
+                        entry.pos = hpos;
+                    } else if self.out.counts.contains_key(&m) {
+                        // 按分段归属、从未定义也未选用的 tool
+                        self.out.tools.insert(
+                            m,
+                            ToolEntry {
+                                definition,
+                                unit: Some(unit),
+                                diameter: None,
+                                pos: hpos,
+                            },
+                        );
+                    } else {
+                        continue;
+                    }
                     first.insert(m, (d, unit, hpos));
                 }
                 Some(&(fd, f_unit, fpos)) if decoding => {
@@ -1566,6 +1616,9 @@ mod tests {
         // 非整数次数仍是未知命令
         assert!(matches!(parse_stmt(b"R3.5X1"), StmtKind::Unknown));
         assert!(matches!(parse_stmt(b"M97,ABC"), StmtKind::Untrusted("M97")));
+        assert!(matches!(parse_stmt(b"M00"), StmtKind::Pause));
+        assert!(matches!(parse_stmt(b"M00X1"), StmtKind::Unknown));
+        assert!(matches!(parse_stmt(b"M47,TEXT"), StmtKind::NoOp));
         assert!(matches!(parse_stmt(b"METRIC"), StmtKind::Unknown));
         assert!(matches!(parse_stmt(b"G04X1"), StmtKind::Unknown));
         let StmtKind::Coord(c) = parse_stmt(b"X15.0Y5.0G85X20.0Y5.0") else {
@@ -1600,6 +1653,15 @@ mod tests {
             .filter(|d| d.code.as_str() == "excellon_hit_budget_exceeded")
             .count();
         assert_eq!(budget, 1);
+    }
+
+    #[test]
+    fn lazy_sections_ignore_empty_and_take_r_after_m00() {
+        use super::super::{header, lexer};
+        let text = b"M48\nINCH,TZ\n%\nM00\nX1000Y1000\nM00\nM00\nR02Y-500\nX2000Y2000\nM00\nM30\n";
+        let scan = header::scan(&lexer::lex(text), "t.drl", lexer::eof_pos(text));
+        let exec = execute(&scan, None, "t.drl");
+        assert_eq!(exec.sections, [1, 3]);
     }
 
     #[test]

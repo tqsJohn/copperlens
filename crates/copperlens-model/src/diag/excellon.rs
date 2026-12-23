@@ -48,5 +48,7 @@ crate::diag_codes! {
         HitBudgetExceeded => ("excellon_hit_budget_exceeded", Degraded, []),
         /// 同一 tool 的 C 孔径与 Allegro Holesize 注释（或两条 Holesize）换算为 nm 后不同：该 tool 孔径被阻断，不取任何一方。
         ToolDiameterConflict => ("excellon_tool_diameter_conflict", Error, []),
+        /// 没有选刀的 Allegro 钻孔：M00 分段的孔数与 Holesize Quantity 逐段相等，按顺序推断刀具（推断，非声明）。
+        ToolsInferredFromSections => ("excellon_tools_inferred_from_sections", Info, []),
     }
 }
