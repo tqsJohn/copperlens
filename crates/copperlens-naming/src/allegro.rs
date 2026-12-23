@@ -146,21 +146,18 @@ pub fn inner_indices(names: &[&str]) -> Option<Vec<u32>> {
 
 /// 名字中写明是层号的数字，从左到右；数值溢出时为 None。
 ///
-/// 名字按非字母数字切分，分段开头恰为 [`LAYER_PREFIXES`] 之一时，紧邻其后的数字是层号（`LAY4`）；恰为
-/// 两位且以 0 开头的数字也是（`GND02`）。其余数字可能是电压（`PWR_3V3`）或同类层的编号（`GND2`）。
+/// 名字按非字母数字切分，每个分段至多一个：字母串恰为 [`LAYER_PREFIXES`] 之一时，紧邻其后的数字
+/// （`LAY4`）；或分段恰为字母串加两位、以 0 开头的数字（`GND02`）。其余数字可能是电压（`PWR_3V3`、
+/// `VDD_1V03`）或同类层的编号（`GND2`）。
 fn layer_numbers(name: &str) -> Vec<Option<u32>> {
-    let segments = name.split(|c: char| !c.is_alphanumeric());
-    segments
-        .flat_map(|segment| {
-            let head = segment.split(|c: char| c.is_ascii_digit()).next();
-            let prefixed = head.is_some_and(|head| contains(&LAYER_PREFIXES, head));
-            let runs = segment.split(|c: char| !c.is_ascii_digit());
-            runs.filter(|run| !run.is_empty())
-                .enumerate()
-                .filter(move |&(i, run)| {
-                    i == 0 && prefixed || run.len() == 2 && run.starts_with('0')
-                })
-                .map(|(_, run)| run.parse().ok())
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|segment| {
+            let (head, rest) = segment.split_at(segment.find(|c: char| c.is_ascii_digit())?);
+            let end = rest.find(|c: char| !c.is_ascii_digit());
+            let digits = &rest[..end.unwrap_or(rest.len())];
+            let padded =
+                !head.is_empty() && end.is_none() && digits.len() == 2 && digits.starts_with('0');
+            (padded || contains(&LAYER_PREFIXES, head)).then(|| digits.parse().ok())
         })
         .collect()
 }

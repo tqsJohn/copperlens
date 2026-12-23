@@ -822,7 +822,7 @@ fn allegro_inner_layer_names() {
         assert_eq!(inner_layer_name(&allegro_record(&layers)), None);
     }
 
-    let cases: [(&[&str], Option<&[u32]>); 26] = [
+    let cases: [(&[&str], Option<&[u32]>); 29] = [
         (&["L2_GND1", "L3_SIG1"], Some(&[2, 3])),
         (&["GND02", "ART03", "GND04", "POWER05"], Some(&[2, 3, 4, 5])),
         (&["GND", "PWR"], None),
@@ -849,6 +849,9 @@ fn allegro_inner_layer_names() {
         (&["VCC_3_3", "VCC_2_5"], None),
         (&["P3_3V", "P2_5V"], None),
         (&["VDD_3", "VDD_2"], None),
+        (&["VDD_1V03", "VDD_1V02"], None),
+        (&["VDD_1P03", "VDD_1P02"], None),
+        (&["VDD_1_03V", "VDD_1_02V"], None),
         // 层号的前缀须为整个字母串，且在分段开头
         (&["VL3", "VL2"], None),
         (&["1L3", "1L2"], None),
