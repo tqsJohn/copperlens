@@ -363,10 +363,26 @@ fn allegro_inner_layer_numbers() {
         "L10_SIG3", "L2_GND1", "L3_SIG1", "L4_GND2", "L5_SIG2", "L6_GND3", "L7_PWR1", "L8_PWR2",
         "L9_GND4",
     ];
-    let rows: [(&[&str], &[u32]); 3] = [
+    // 前缀写法中的两位电压 12、10 不是层号
+    let with_voltages = [
+        "GND_L2",
+        "SIG_L3",
+        "GND_L4",
+        "SIG_L5",
+        "PWR_L6",
+        "GND_L7",
+        "GND_L8",
+        "SIG_L9",
+        "VDD12_L10",
+        "GND_L11",
+        "VDD10_L12",
+        "GND_L13",
+    ];
+    let rows: [(&[&str], &[u32]); 4] = [
         (&two_digits[..4], &[2, 3, 4, 5]),
         (&two_digits, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
         (&prefixed, &[10, 2, 3, 4, 5, 6, 7, 8, 9]),
+        (&with_voltages, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
     ];
     for (names, expected) in rows {
         let out = inspect(&allegro_stack(names));
@@ -907,6 +923,7 @@ fn allegro_inner_names_without_unique_order() {
         ("no digits", allegro_stack(&["GND", "PWR"])),
         ("numbered from 1", allegro_stack(&["GND1", "PWR2"])),
         ("two orders", allegro_stack(&["L2_GND03", "L3_SIG02"])),
+        ("two notations", allegro_stack(&["L2_GND", "PWR03"])),
         ("voltages", allegro_stack(&["PWR_3V3", "PWR_2V5"])),
         ("voltage and number", allegro_stack(&["VCC3V3", "GND2"])),
         ("voltage decimals", allegro_stack(&["PWR_5V2", "PWR_4V3"])),

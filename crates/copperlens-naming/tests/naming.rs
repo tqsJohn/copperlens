@@ -822,7 +822,7 @@ fn allegro_inner_layer_names() {
         assert_eq!(inner_layer_name(&allegro_record(&layers)), None);
     }
 
-    let cases: [(&[&str], Option<&[u32]>); 36] = [
+    let cases: [(&[&str], Option<&[u32]>); 45] = [
         (&["L2_GND1", "L3_SIG1"], Some(&[2, 3])),
         (&["GND02", "ART03", "GND04", "POWER05"], Some(&[2, 3, 4, 5])),
         (&["GND", "PWR"], None),
@@ -867,6 +867,33 @@ fn allegro_inner_layer_names() {
             ],
             Some(&[2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
         ),
+        // 前缀与两位数字是两种写法，各自给出顺序，不在一列中混用：两位的电压与编号不影响前缀后的层号
+        (
+            &[
+                "GND_L2",
+                "SIG_L3",
+                "GND_L4",
+                "SIG_L5",
+                "PWR_L6",
+                "GND_L7",
+                "GND_L8",
+                "SIG_L9",
+                "VDD12_L10",
+                "GND_L11",
+                "VDD10_L12",
+                "GND_L13",
+            ],
+            Some(&[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+        ),
+        (&["PWR03_L2", "GND02_L3", "SIG_L4"], Some(&[2, 3, 4])),
+        (&["GND_L2", "VCC33_L3"], Some(&[2, 3])),
+        (&["L2_GND", "PWR03"], None),
+        // 两种写法的顺序不同；相同；ART03、L02 同时属于两种
+        (&["GND02_L3", "PWR03_L2"], None),
+        (&["PWR03_L3", "GND02_L2"], Some(&[3, 2])),
+        (&["ART03", "L02"], Some(&[3, 2])),
+        (&["L02", "GND03"], Some(&[2, 3])),
+        (&["L02", "PWR_L3"], Some(&[2, 3])),
         // 层号的前缀须为整个字母串，且在分段开头
         (&["VL3", "VL2"], None),
         (&["1L3", "1L2"], None),

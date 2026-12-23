@@ -45,7 +45,7 @@ pub const MIXED_OUTLINE_RULE: &str = "OUTLINE+other";
 /// 按 SUBCLASS 中的数字给出序号的内层铜（见 [`inner_indices`]）的规则名。
 pub const NUMBERED_INNER_RULE: &str = "ETCH/<n>";
 
-/// 紧邻其后的数字是层号的前缀（见 [`layer_numbers`]）。
+/// 紧邻其后的数字是层号的前缀（见 [`is_prefixed`]）。
 const LAYER_PREFIXES: [&str; 6] = ["L", "LY", "LYR", "LAY", "LAYER", "ART"];
 
 const NO_RECORD: &str =
@@ -130,12 +130,26 @@ pub fn inner_layer_name(header: &GerberHeader) -> Option<&str> {
 
 /// 由全部内层的 SUBCLASS 推出各层的 X2 序号，与 names 一一对应。
 ///
-/// 每个名字从左取写明的层号（[`layer_numbers`]）；某一列上每个名字都有层号，且数值恰为 2..=k+1 的一个
-/// 排列（k 为内层数）时，该列给出一种顺序。没有这样的列，或两列给出不同的顺序时为 None。
+/// 层号有两种写法（[`is_prefixed`]、[`is_two_digits`]），各自独立求顺序，不在一列中混用：
+/// `VDD12_L10` 的 12 是电压，不影响前缀写法。所有顺序（[`column_orders`]）都相同时采用；没有顺序，
+/// 或有不同的顺序时为 None。
 pub fn inner_indices(names: &[&str]) -> Option<Vec<u32>> {
-    let numbers: Vec<Vec<Option<u32>>> = names.iter().map(|name| layer_numbers(name)).collect();
-    let columns = numbers.iter().map(Vec::len).min()?;
-    let mut orders = (0..columns).filter_map(|j| {
+    let mut orders = [is_prefixed as Notation, is_two_digits]
+        .into_iter()
+        .flat_map(|notation| column_orders(names, notation));
+    let first = orders.next()?;
+    orders.all(|order| order == first).then_some(first)
+}
+
+/// 一种写法给出的顺序：每个名字从左取层号，某一列上每个名字都有层号，且数值恰为 2..=k+1 的一个
+/// 排列（k 为内层数）时，该列给出一种顺序。
+fn column_orders(names: &[&str], notation: Notation) -> Vec<Vec<u32>> {
+    let numbers: Vec<Vec<Option<u32>>> = names
+        .iter()
+        .map(|name| layer_numbers(name, notation))
+        .collect();
+    let columns = numbers.iter().map(Vec::len).min().unwrap_or(0);
+    let orders = (0..columns).filter_map(|j| {
         let column: Vec<u32> = numbers.iter().map(|runs| runs[j]).collect::<Option<_>>()?;
         let mut sorted = column.clone();
         sorted.sort_unstable();
@@ -145,29 +159,41 @@ pub fn inner_indices(names: &[&str]) -> Option<Vec<u32>> {
             .all(|(&n, expected)| n == expected)
             .then_some(column)
     });
-    let first = orders.next()?;
-    orders.all(|order| order == first).then_some(first)
+    orders.collect()
 }
 
-/// 名字中写明是层号的数字，从左到右；数值溢出时为 None。
+/// 名字中按 notation 写明的层号，从左到右；数值溢出时为 None。
 ///
-/// 名字按非字母数字切分，每个分段至多一个：字母串恰为 [`LAYER_PREFIXES`] 之一时，紧邻其后的数字
-/// （`LAY4`），其后为 V 或 P 加数字的除外（`L3V3`）；或分段恰为字母串加两位数字（`GND02`、`SIG10`）。
-/// 其余数字可能是电压（`PWR_3V3`、`VDD_1V03`）或同类层的编号（`GND2`）。两位的电压（`VCC33`）不会
-/// 单独构成顺序：[`inner_indices`] 要求有 2，两位的写法只能是 02。
-fn layer_numbers(name: &str) -> Vec<Option<u32>> {
+/// 名字按非字母数字切分，每个分段至多一个，是其中的第一串数字。
+fn layer_numbers(name: &str, notation: Notation) -> Vec<Option<u32>> {
     name.split(|c: char| !c.is_alphanumeric())
         .filter_map(|segment| {
             let (head, rest) = segment.split_at(segment.find(|c: char| c.is_ascii_digit())?);
             let end = rest.find(|c: char| !c.is_ascii_digit());
             let (digits, tail) = rest.split_at(end.unwrap_or(rest.len()));
-            let voltage = tail
-                .strip_prefix(['V', 'v', 'P', 'p'])
-                .is_some_and(|decimals| decimals.starts_with(|c: char| c.is_ascii_digit()));
-            let two_digits = !head.is_empty() && tail.is_empty() && digits.len() == 2;
-            (two_digits || contains(&LAYER_PREFIXES, head) && !voltage).then(|| digits.parse().ok())
+            notation(head, digits, tail).then(|| digits.parse().ok())
         })
         .collect()
+}
+
+/// 层号的写法：分段中第一串数字之前的文本、该串数字、其后的文本 → 数字是否是层号。
+///
+/// `ART03`、`L02` 同时属于两种写法。两种都不是的数字可能是电压（`PWR_3V3`、`VDD_1V03`）或同类层的
+/// 编号（`GND2`）。
+type Notation = fn(&str, &str, &str) -> bool;
+
+/// 前缀写法：数字之前恰为 [`LAYER_PREFIXES`] 之一（`LAY4`），其后为 V 或 P 加数字的除外（`L3V3`）。
+fn is_prefixed(head: &str, _digits: &str, tail: &str) -> bool {
+    let voltage = tail
+        .strip_prefix(['V', 'v', 'P', 'p'])
+        .is_some_and(|decimals| decimals.starts_with(|c: char| c.is_ascii_digit()));
+    contains(&LAYER_PREFIXES, head) && !voltage
+}
+
+/// 两位写法：分段恰为字母串加两位数字（`GND02`、`SIG10`）。两位的电压（`VCC33`）不会单独构成顺序：
+/// [`column_orders`] 要求有 2，两位的写法只能是 02。
+fn is_two_digits(head: &str, digits: &str, tail: &str) -> bool {
+    !head.is_empty() && digits.len() == 2 && tail.is_empty()
 }
 
 /// 注释 `<键>: <值>`。
