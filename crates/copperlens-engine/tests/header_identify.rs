@@ -463,6 +463,76 @@ fn mixed_outline_film_is_explained() {
     assert_eq!(out["data"]["board"]["outline"], Value::Null);
 }
 
+/// 按 Protel 扩展名命名的 Allegro 两层板。
+fn protel_board() -> Files {
+    files([("b.GTL", etch("TOP", 1)), ("b.GBL", etch("BOTTOM", 2))])
+}
+
+/// GM<n> 只说明是机械层，与文件头认定的板框不矛盾。
+#[test]
+fn allegro_outline_film_named_as_mechanical_layer() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/OUTLINE"]),
+        &rect(0, 0, 40, 30),
+    );
+    for name in ["b.GM1", "b.GM2"] {
+        let out = inspect(&with(protel_board(), [(name, film.clone())]));
+        assert_eq!(out["status"], "ok", "{name}");
+        assert_eq!(copper_count(&out), 2, "{name}");
+        assert_eq!(
+            identity(&out, name),
+            json!(["profile", null, "g04_metadata", "allegro:OUTLINE", "medium"]),
+            "{name}"
+        );
+        assert_eq!(layer(&out, name)["conflicted"], false, "{name}");
+        let outline = &out["data"]["board"]["outline"];
+        assert_eq!(outline["width_nm"], 40_000_000, "{name}");
+        assert_eq!(outline["height_nm"], 30_000_000, "{name}");
+        assert_eq!(outline["inferred"], false, "{name}");
+    }
+
+    // 铜层的扩展名与板框内容是真正的矛盾
+    let out = inspect(&files([("b.GTL", film), ("b.GBL", etch("BOTTOM", 2))]));
+    assert_eq!(layer(&out, "b.GTL")["role"], Value::Null);
+    assert_eq!(diags(&out, "layer_role_ambiguous").len(), 1);
+    assert_eq!(copper_count(&out), &Value::Null);
+}
+
+/// 混合底片不是板框：无论文件名怎么说，都没有诊断建议把它声明为板框。
+#[test]
+fn mixed_outline_film_is_never_offered_as_profile() {
+    let film = gerber(
+        &allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE"]),
+        &(rect(0, 0, 40, 30) + &rect(1, 1, 55, 55)),
+    );
+    for (name, role, code) in [
+        ("b.GKO", json!("other"), "layer_role_conflict"),
+        ("b.GM1", json!("other"), ""),
+        ("b.GM2", json!("other"), ""),
+        ("b-Edge_Cuts.gbr", Value::Null, "layer_role_ambiguous"),
+        ("b.dim", Value::Null, "layer_role_ambiguous"),
+    ] {
+        let out = inspect(&with(protel_board(), [(name, film.clone())]));
+        assert_eq!(layer(&out, name)["role"], role, "{name}");
+        assert_eq!(out["data"]["board"]["outline"], Value::Null, "{name}");
+        assert_eq!(diags(&out, "layer_outline_missing").len(), 1, "{name}");
+        let text = out["diagnostics"].to_string();
+        assert!(!text.contains("Profile:NP"), "{name}: {text}");
+        if code.is_empty() {
+            assert_eq!(copper_count(&out), 2, "{name}");
+            continue;
+        }
+        // 可以确认它不是板框
+        let found = diags(&out, code);
+        assert_eq!(found.len(), 1, "{name}");
+        assert_eq!(
+            resolve_values(found[0]),
+            [format!("pkg/{name}=Other")],
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn designspark_outline_is_inferred() {
     let out = inspect(&designspark_board());

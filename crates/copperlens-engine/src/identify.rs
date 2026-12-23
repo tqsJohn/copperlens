@@ -22,7 +22,8 @@
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
 //! 两条声明相容 = role 相同，且 copper_index、plating 相同或至少一方未给出（None）：
-//! 文件名规则不知道底层铜的序号，"B_Cu" 不应与 X2 的 `Copper,L2,Bot` 冲突。
+//! 文件名规则不知道底层铜的序号，"B_Cu" 不应与 X2 的 `Copper,L2,Bot` 冲突。例外：文件头已认定板框时，
+//! 文件名 GM<n> 的 Other 只说明是机械层，不与之矛盾。
 //!
 //! 板框回退（[`identify_layers_with_job`]，job_has_size = false）：输入至少两个层文件（与
 //! inspect 板框的单文件豁免一致）、全板没有 Profile 层、恰好一个 Gerber 层命中
@@ -51,7 +52,8 @@ use copperlens_model::layer::{
 };
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
-use copperlens_naming::{classify, outline_fallback, NamingMatch, Strength};
+use copperlens_naming::allegro::MIXED_OUTLINE_RULE;
+use copperlens_naming::{classify, mechanical_layer, outline_fallback, NamingMatch, Strength};
 
 /// 消歧参数名。
 const LAYER_ROLE: &str = "layer_role";
@@ -322,9 +324,13 @@ fn identify_one(
     let mut adopted = RoleValue::of(first);
     let mut ambiguous = false;
     let mut conflicted = false;
+    // 文件头已认定板框时，GM<n> 的 Other 只说明是机械层，不与之矛盾
+    let mechanical_outline = first.source == Source::G04Metadata
+        && first.role == LayerRole::Profile
+        && mechanical_layer(path).is_some();
     for claim in &claims {
         let value = RoleValue::of(claim);
-        if adopted.compatible(value) {
+        if adopted.compatible(value) || mechanical_outline && claim.role == LayerRole::Other {
             adopted.absorb(value);
         } else if tier(claim) == decisive_tier {
             ambiguous = true;
@@ -712,6 +718,7 @@ fn ambiguous_diag(path: &str, claims: &[RoleClaim], decisive_tier: u8) -> Diagno
         .with_span(file_span(path))
         .blocking([role_output(path)]),
         path,
+        claims,
         candidates,
     )
 }
@@ -739,6 +746,7 @@ fn conflict_diag(path: &str, claims: &[RoleClaim], adopted: RoleValue) -> Diagno
         )
         .with_span(file_span(path)),
         path,
+        claims,
         candidates,
     );
     // D-EXEC-1：chosen 只能来自声明类来源（X2 / XNC / user_override）；决定层是 gbrjob 或
@@ -752,8 +760,24 @@ fn conflict_diag(path: &str, claims: &[RoleClaim], adopted: RoleValue) -> Diagno
 }
 
 /// 写入候选，并为每个能写成 layer_role 值的候选追加一条 resolve_with（值去重）。
-fn with_resolves(diag: Diagnostic, path: &str, candidates: Vec<Candidate>) -> Diagnostic {
+///
+/// claims 中有混合板框底片时，它的范围不是板框尺寸：不建议声明为 Profile，另建议确认为 Other。
+fn with_resolves(
+    diag: Diagnostic,
+    path: &str,
+    claims: &[RoleClaim],
+    mut candidates: Vec<Candidate>,
+) -> Diagnostic {
     let mut values: Vec<String> = Vec::new();
+    if claims.iter().any(is_mixed_outline) {
+        let profile = LayerRole::Profile.as_str();
+        for candidate in &mut candidates {
+            if candidate.interpretation["role"] == profile {
+                candidate.interpretation.remove(LAYER_ROLE);
+            }
+        }
+        values.push("Other".to_owned());
+    }
     for value in candidates
         .iter()
         .filter_map(|c| c.interpretation.get(LAYER_ROLE))
@@ -767,6 +791,11 @@ fn with_resolves(diag: Diagnostic, path: &str, candidates: Vec<Candidate>) -> Di
         .fold(diag.with_candidates(candidates), |diag, value| {
             diag.with_resolve(ResolveArg::file_override(LAYER_ROLE, path, value))
         })
+}
+
+/// Allegro 文件头表明板框与其他内容画在同一张底片上。
+fn is_mixed_outline(claim: &RoleClaim) -> bool {
+    claim.source == Source::G04Metadata && claim.detail.ends_with(MIXED_OUTLINE_RULE)
 }
 
 /// 按值完全相同分组，组的顺序为首次出现的顺序。

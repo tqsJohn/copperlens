@@ -40,7 +40,7 @@ const FUNCTION_SUBCLASSES: [(&str, LayerRole); 8] = [
 const ASSEMBLY_SUBCLASSES: [&str; 2] = ["ASSEMBLY_TOP", "ASSEMBLY_BOTTOM"];
 
 /// 板框与其他文档内容（如尺寸）画在一起的底片的规则名（见 [`mixed_outline`]）。
-const MIXED_OUTLINE_RULE: &str = "OUTLINE+other";
+pub const MIXED_OUTLINE_RULE: &str = "OUTLINE+other";
 
 /// 按 SUBCLASS 中的数字给出序号的内层铜（见 [`inner_indices`]）的规则名。
 pub const NUMBERED_INNER_RULE: &str = "ETCH/<n>";
