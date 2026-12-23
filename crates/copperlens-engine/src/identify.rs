@@ -16,7 +16,8 @@
 //!
 //! Allegro 与 PADS 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明一起
 //! 传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。这类
-//! 来源的铜层没有工具声明的总数可核对，另由 [`open_stack_diag`] 检查全部输入是否都已识别。
+//! 来源的铜层没有工具声明的总数可核对，另由 [`open_stack_diag`] 检查全部输入是否都已识别，以及 gbrjob
+//! 声明的铜层是否都在。
 //!
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
@@ -950,12 +951,16 @@ fn stackup_diag(missing_index: &[&str], duplicated: &[&str]) -> Diagnostic {
         .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT])
 }
 
-/// 叠层闭合检查：有铜层的角色取自 Allegro 文件头或弱文件名规则，而输入中还有角色未知的 Gerber 层，或
-/// 没有成为层、可能是铜的文件 unseen 时，识别出的铜层可能不全：返回阻断叠层与铜层数的
-/// layer_stackup_order_unknown。铜层都由 X2、gbrjob 等声明时不检查。
+/// 叠层闭合检查：有铜层的角色取自 Allegro 文件头或弱文件名规则，而输入中还有角色未知的 Gerber 层，没有
+/// 成为层、可能是铜的文件 unseen，或声明的铜层与识别出的对不上的 gbrjob jobs 时，识别出的铜层可能不全：
+/// 返回阻断叠层与铜层数的 layer_stackup_order_unknown。铜层都由 X2、gbrjob 等声明时不检查。
 ///
 /// 弱规则中只有 PADS 会走到这里：GP<n> 没有序号，叠层已由 [`stack_order`] 阻断。
-pub(crate) fn open_stack_diag(layers: &[BoardLayer], unseen: &[&str]) -> Option<Diagnostic> {
+pub(crate) fn open_stack_diag(
+    layers: &[BoardLayer],
+    unseen: &[&str],
+    jobs: &[&str],
+) -> Option<Diagnostic> {
     let mut copper = layers
         .iter()
         .map(|l| &l.identity)
@@ -976,19 +981,34 @@ pub(crate) fn open_stack_diag(layers: &[BoardLayer], unseen: &[&str]) -> Option<
         .map(|l| l.path.as_str())
         .chain(unseen.iter().copied())
         .collect();
-    if paths.is_empty() {
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let mut reasons = Vec::new();
+    if !paths.is_empty() {
+        reasons.push(format!(
+            "these files may be further copper layers: {}; declare each layer with layer_role, \
+             and export again or remove every file that is not recognized",
+            listed(&paths)
+        ));
+    }
+    if !jobs.is_empty() {
+        reasons.push(format!(
+            "these gbrjob files declare copper layers that do not match the identified ones: {}; \
+             add the missing layers or remove the gbrjob files",
+            listed(jobs)
+        ));
+    }
+    if reasons.is_empty() {
         return None;
     }
-    let paths: Vec<&str> = paths.into_iter().collect();
     let message = format!(
         "copper stack order is unknown: the copper layers are identified only by Allegro file \
-         headers or PADS file names, and these files may be further copper layers: {}; declare \
-         each layer with layer_role, and export again or remove every file that is not recognized",
-        listed(&paths)
+         headers or PADS file names, and {}",
+        reasons.join("; ")
     );
     Some(
         paths
             .iter()
+            .chain(jobs)
             .fold(
                 Diagnostic::new(LayerCode::StackupOrderUnknown, message),
                 |diag, path| diag.with_span(file_span(path)),

@@ -10,6 +10,8 @@
 //! - 没有成为层的输入文件从文件名看都不是铜、板框、GM<n>（n ≥ 1）或 gbrjob。无法识别格式的文件与
 //!   跳过的符号链接没有读到内容；内容重复而被丢弃的文件看保留的那份：铜的保留的是铜层、GM<n> 的保留
 //!   的是候选层时已检查过，不阻止推断（同一套文件在两个目录里各放一份很常见）；
+//! - 候选是 Board Outline 时，也没有其他可能是铜层的文件：DesignSpark 的铜层文件名不在上述规则内，判断
+//!   与叠层闭合检查相同（`load.rs` 的 `unseen_copper_files`）；
 //! - 候选层与铜层都有结束标记（没有 gerber_end_missing）：缺少时内容可能被截断；
 //! - 候选恰好一层：角色为 Other、只有文件名声明的 GM<n>（n ≥ 1）与 Board Outline 文件合计，且 GM<n> 的
 //!   n ≥ 2。只按文件名计数，几何不参与挑选；用 layer_role 等声明过的层不计。GM1 另有不看几何的回退（见
@@ -78,10 +80,12 @@ fn candidate(layer: &BoardLayer) -> Option<Candidate> {
 
 /// 满足模块文档的全部条件时，把唯一的候选层提升为推断的 Profile，返回对应的诊断。
 /// inputs_settled：关于 gbrjob 与没有成为层的文件的前置条件都满足（由 `load_board` 判断）；
+/// unseen_copper：有没成为层、可能是铜层的文件，只用于 Board Outline 候选；
 /// truncated：没有结束标记的 Gerber 层。
 pub(crate) fn infer(
     layers: &mut [BoardLayer],
     inputs_settled: bool,
+    unseen_copper: bool,
     truncated: &BTreeSet<SourceFileId>,
 ) -> Option<Diagnostic> {
     if !inputs_settled || layers.len() < 2 {
@@ -95,6 +99,9 @@ pub(crate) fn infer(
         return None;
     };
     let is_board_outline = matches!(candidate, Candidate::BoardOutline(_));
+    if is_board_outline && unseen_copper {
+        return None;
+    }
     let settled = |(i, layer)| role_is_settled(layer) || is_board_outline && i == index;
     let is_truncated = |layer: &BoardLayer| truncated.contains(&layer.file);
     if !layers.iter().enumerate().all(settled) || is_truncated(&layers[index]) {

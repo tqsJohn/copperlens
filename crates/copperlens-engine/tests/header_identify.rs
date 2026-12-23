@@ -162,7 +162,9 @@ fn write_pkg(dir: &Path, files: &Files) -> PathBuf {
     let pkg = dir.join("pkg");
     fs::create_dir_all(&pkg).expect("mkdir");
     for (name, text) in files {
-        fs::write(pkg.join(name), text).expect("write test file");
+        let path = pkg.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write test file");
     }
     pkg
 }
@@ -651,6 +653,33 @@ fn designspark_outline_not_inferred() {
             edited(designspark_board(), EDGE, |t| t.replace("M02*\n", "")),
         ),
         (
+            "empty copper file",
+            edited(designspark_board(), BOTTOM, |_| String::new()),
+        ),
+        (
+            "copper file with other content",
+            edited(designspark_board(), BOTTOM, |_| {
+                "<html></html>\n".to_owned()
+            }),
+        ),
+        (
+            "copper file dropped as a duplicate",
+            with(
+                designspark_board(),
+                [
+                    ("a.GTS", designspark("", &pad(50, 10))),
+                    ("x - Inner.gbr", designspark("", &pad(50, 10))),
+                ],
+            ),
+        ),
+        (
+            "second outline not recognized",
+            with(
+                designspark_board(),
+                [("y - Board Outline.gbr", String::new())],
+            ),
+        ),
+        (
             "gbrjob size",
             with(designspark_board(), [("x.gbrjob", size.to_string())]),
         ),
@@ -676,6 +705,26 @@ fn designspark_outline_not_inferred() {
             "{row}"
         );
     }
+}
+
+/// 丢弃的重复文件不是铜层，或就是已检查的那一层：不影响推断。
+#[test]
+fn designspark_outline_with_settled_duplicates() {
+    let mask = || designspark("Soldermask,Top", &pad(5, 5));
+    let board = with(
+        designspark_board(),
+        [
+            ("copy.gbr", designspark("Copper,L1,Top", &pad(10, 10))),
+            ("a.gbr", mask()),
+            ("b.gbr", mask()),
+            ("a.txt", "notes\n".to_owned()),
+            ("b.txt", "notes\n".to_owned()),
+        ],
+    );
+    let out = inspect(&board);
+    assert_eq!(diags(&out, "ingest_duplicate_content").len(), 3);
+    assert_eq!(layer(&out, EDGE)["inferred"], true);
+    assert_eq!(copper_count(&out), 2);
 }
 
 /// 每行为一块好的两层板加一张不能确定角色的底片。
@@ -1004,20 +1053,108 @@ fn stack_open_for_unseen_inputs() {
     assert!(message.contains("pkg/n099.pho and 1 more; "), "{message}");
 }
 
+/// 不限 .art / .pho：扩展名与某个 Gerber 层相同的文件、按另一层命名的重复文件同样可能是铜层。
+#[test]
+fn stack_open_for_unseen_gerber_extension() {
+    let gbr = || files([("a.gbr", etch("TOP", 1)), ("b.gbr", etch("BOTTOM", 2))]);
+    let out = inspect(&with(
+        gbr(),
+        [
+            ("l2.gbr", String::new()),
+            ("l3.GBR", "<html>\n".to_owned()),
+            ("readme.txt", "notes\n".to_owned()),
+        ],
+    ));
+    assert_stack_open(&out, &["l2.gbr", "l3.GBR"], "unrecognized .gbr");
+
+    let empty = || pads(1).replace(&pad(1, 5), "");
+    let board = || files([("01_top.gbr", pads(1)), ("04_bottom.gbr", pads(4))]);
+    let paste = || with(board(), [("Bottom_pastemask.gbr", empty())]);
+    let out = inspect(&with(paste(), [("gnd.gbr", empty())]));
+    assert_stack_open(&out, &["gnd.gbr"], "unclear duplicate");
+    // 主干相同、扩展名不同的是另一层
+    let out = inspect(&with(board(), [("b.GBP", empty()), ("b.GP1", empty())]));
+    assert_stack_open(&out, &["b.GP1"], "duplicate with the same stem");
+    let out = inspect(&with(board(), [("b.G1", empty()), ("b.G2", empty())]));
+    assert_stack_open(&out, &["b.G2"], "another inner layer");
+
+    // 已知不是铜层，或就是保留的那一层
+    let settled = [
+        with(paste(), [("Bottom_silkscreen.gbr", empty())]),
+        with(paste(), [("old/Bottom_pastemask.gbr", empty())]),
+        with(board(), [("bottom.gbr", pads(4))]),
+        with(gbr(), [("copy.gbr", etch("BOTTOM", 2))]),
+    ];
+    for files in settled {
+        let out = inspect(&files);
+        assert_eq!(diags(&out, "ingest_duplicate_content").len(), 1);
+        assert_eq!(copper_count(&out), 2, "{}", files[files.len() - 1].0);
+    }
+}
+
+/// gbrjob 声明的铜层与识别出的对不上：还有没见到的铜层。
+#[test]
+fn stack_open_for_gbrjob_mismatch() {
+    let job = |specs: Value, paths: &[&str]| {
+        let attributes: Vec<Value> = paths
+            .iter()
+            .map(|path| json!({"Path": path, "FileFunction": "Copper,L2,Bot"}))
+            .collect();
+        let job = json!({
+            "Header": {"GenerationSoftware": {"Vendor": "Test"}},
+            "GeneralSpecs": specs,
+            "FilesAttributes": attributes,
+        });
+        // copy.art 与 b.art 内容相同，被丢弃
+        let copy = [
+            ("copy.art", etch("BOTTOM", 2)),
+            ("x.gbrjob", job.to_string()),
+        ];
+        inspect(&with(allegro_board(), copy))
+    };
+    for (row, specs, paths) in [
+        ("layer number", json!({"LayerNumber": 4}), vec!["copy.art"]),
+        ("missing copper file", json!({}), vec!["l2.art"]),
+    ] {
+        assert_stack_open(&job(specs, &paths), &["x.gbrjob"], row);
+    }
+    let out = job(json!({"LayerNumber": 2}), &["copy.art"]);
+    assert_eq!(copper_count(&out), 2);
+    assert_eq!(diags(&out, "layer_stackup_order_unknown").len(), 0);
+}
+
 /// 不跟随的符号链接没有读到内容（Windows 创建符号链接需要特权，只在 unix 上测）。
+#[cfg(unix)]
+fn with_symlink(files: &Files, target: &str, link: &str) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pkg = write_pkg(dir.path(), files);
+    std::os::unix::fs::symlink(pkg.join(target), pkg.join(link)).expect("symlink");
+    inspect_pkg(pkg, &[])
+}
+
 #[cfg(unix)]
 #[test]
 fn stack_open_for_skipped_symlink() {
     for (link, open) in [("L2.art", true), ("latest.txt", false)] {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let pkg = write_pkg(dir.path(), &allegro_board());
-        std::os::unix::fs::symlink(pkg.join("a.art"), pkg.join(link)).expect("symlink");
-        let out = inspect_pkg(pkg, &[]);
+        let out = with_symlink(&allegro_board(), "a.art", link);
         if open {
             assert_stack_open(&out, &[link], link);
         } else {
             assert_eq!(copper_count(&out), 2, "{link}");
         }
+    }
+    let gbr = files([("a.gbr", etch("TOP", 1)), ("b.gbr", etch("BOTTOM", 2))]);
+    let out = with_symlink(&gbr, "a.gbr", "l2.gbr");
+    assert_stack_open(&out, &["l2.gbr"], "l2.gbr");
+}
+
+#[cfg(unix)]
+#[test]
+fn designspark_outline_not_inferred_for_skipped_symlink() {
+    for (link, inferred) in [("x - Inner.gbr", false), ("latest.txt", true)] {
+        let out = with_symlink(&designspark_board(), TOP, link);
+        assert_eq!(layer(&out, EDGE)["inferred"], inferred, "{link}");
+        assert_eq!(out["data"]["board"]["outline"].is_null(), !inferred);
     }
 }
 
