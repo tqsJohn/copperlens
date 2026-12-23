@@ -851,9 +851,12 @@ fn plating_override() {
         assert_eq!(tool.plating.value, Plating::NonPlated);
         assert_eq!(tool.plating.source, Some(Source::UserOverride));
     }
+    let applied = only(&diags, "excellon_override_applied");
+    assert_eq!(applied.severity, Severity::Info);
+    // 被替换的是声明：措辞不变（RV2-MAINT-003）
     assert_eq!(
-        only(&diags, "excellon_override_applied").severity,
-        Severity::Info
+        applied.message,
+        "drill_plating override non_plated replaces the plating declared in the file"
     );
     let conflict = only(&diags, "excellon_plating_conflict");
     assert_eq!(
@@ -1562,6 +1565,53 @@ fn m00_sections_counts_trusted_without_format() {
     only(&diags, "excellon_format_undeclared");
     assert!(doc.hits.is_blocked());
     only(&diags, "excellon_tools_inferred_from_sections");
+}
+
+#[test]
+fn plating_override_of_inferred_plating_is_not_called_declared() {
+    // 被替换的镀铜只来自 M00 分段推断（非声明来源）时，消息不把它称为声明（RV2-MAINT-003）
+    let hs = |index: u32, plating: &str| {
+        format!(
+            "   Holesize {index}. = 12.000000 Tolerance = +0.000000/-0.000000 {plating} MILS Quantity = 1"
+        )
+    };
+    let file = m00_source(
+        &[&hs(1, "PLATED"), &hs(2, "NON_PLATED")],
+        "",
+        "X1000Y1000\nM00\nX2000Y1000\n",
+    );
+    let (doc, _) = run(&file, &[]);
+    assert_eq!(doc.tools[&1].plating.source, Some(Source::GeometryEvidence));
+    let ovr = file_override("drill_plating", &file.path, "non_plated");
+    let (doc, diags) = run(&file, &[ovr]);
+    assert!(doc
+        .tools
+        .values()
+        .all(|t| t.plating.value == Plating::NonPlated));
+    let applied = only(&diags, "excellon_override_applied");
+    assert_eq!(
+        applied.message,
+        "drill_plating override non_plated replaces the plating inferred from the file"
+    );
+    assert_eq!(applied.spans[0].line, 2);
+}
+
+#[test]
+fn holesize_diameter_not_judged_without_format() {
+    // 格式未定时不解码 Holesize 孔径，也不判断它是否可疑；格式确定后才判断（RV2-TEST-002）
+    let file = source(
+        "hs.drl",
+        b"M48\n;T01 Holesize 1. = 1.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n\
+          %\nT01\nX001000Y001000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert_eq!(codes(&diags), ["excellon_format_undeclared"]);
+    assert!(doc.tools[&1].diameter.is_blocked());
+
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:4");
+    let (doc, diags) = run(&file, &[ovr]);
+    only(&diags, "excellon_tool_diameter_suspicious");
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(25_400)));
 }
 
 #[test]

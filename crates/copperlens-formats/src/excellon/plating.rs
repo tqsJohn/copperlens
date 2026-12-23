@@ -7,7 +7,8 @@
 //!   （推断，不是声明：GeometryEvidence，detail "allegro:Holesize+M00"，见 sections.rs）；
 //! - 同一 tool 的线索不一致 → excellon_plating_conflict（Warning），取 XncAttribute 的值，candidates
 //!   列出全部来源；
-//! - drill_plating 覆盖作用于全部 tool（UserOverride），与文件线索不同时出 excellon_override_applied；
+//! - drill_plating 覆盖作用于全部 tool（UserOverride），与文件线索不同时出 excellon_override_applied
+//!   （被替换的线索全是推断时消息写 inferred，不称为声明）；
 //! - 没有任何线索 → Plating::Unknown，source 为 None。解析器本身不出 excellon_plating_unknown：TASK-014
 //!   合并文件名规则后对仍为 Unknown 的 tool 调用 [`unknown_plating_diagnostic`]。
 
@@ -42,8 +43,9 @@ pub(super) fn resolve(
 ) -> (BTreeMap<u32, PlatingInfo>, Vec<Diagnostic>) {
     let mut infos = BTreeMap::new();
     let mut diags = Vec::new();
-    // 与覆盖值不同的第一条文件线索
+    // 与覆盖值不同的第一条文件线索；这些线索中是否有声明（全是推断时消息不称为声明）
     let mut replaced: Option<SrcPos> = None;
+    let mut replaced_declared = false;
     // 线索在 claims 中的下标：文件级（tool 为 None）与按 tool，一次建成
     let mut file_wide: Vec<usize> = Vec::new();
     let mut by_tool: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -71,6 +73,7 @@ pub(super) fn resolve(
                     if replaced.is_none_or(|p| claim.pos.byte_start < p.byte_start) {
                         replaced = Some(claim.pos);
                     }
+                    replaced_declared |= claim.source.is_format_declaration();
                 }
                 Some((
                     value,
@@ -120,8 +123,13 @@ pub(super) fn resolve(
         infos.insert(number, info);
     }
     if let (Some(value), Some(pos)) = (ovr, replaced) {
+        let origin = if replaced_declared {
+            "declared in"
+        } else {
+            "inferred from"
+        };
         let message = format!(
-            "drill_plating override {} replaces the plating declared in the file",
+            "drill_plating override {} replaces the plating {origin} the file",
             value.as_str()
         );
         diags.push(
@@ -264,4 +272,63 @@ pub fn unknown_plating_diagnostic(path: &str, tools: &[u32]) -> Diagnostic {
     assign_ids(&mut diags);
     let [diag] = diags;
     diag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(line: u32) -> SrcPos {
+        SrcPos {
+            byte_start: u64::from(line) * 100,
+            byte_end: u64::from(line) * 100 + 10,
+            line,
+            col: 1,
+        }
+    }
+
+    fn claim(tool: u32, source: Source, line: u32) -> PlatingClaim {
+        PlatingClaim {
+            tool: Some(tool),
+            value: Plating::Plated,
+            source,
+            detail: "test",
+            pos: at(line),
+        }
+    }
+
+    /// 覆盖为 non_plated 时 excellon_override_applied 的消息与位置行。
+    fn applied(claims: &[PlatingClaim]) -> (String, u32) {
+        let tools = [(1, at(10)), (2, at(11))];
+        let (_, diags) = resolve(claims, &tools, Some(Plating::NonPlated), "d.drl");
+        let diag = diags
+            .iter()
+            .find(|d| d.code.as_str() == "excellon_override_applied")
+            .expect("override applied");
+        (diag.message.clone(), diag.spans[0].line)
+    }
+
+    #[test]
+    fn override_message_names_inferred_plating() {
+        // 被替换的线索全是推断时不称为声明；只要有声明被替换，措辞与位置都不变（RV2-MAINT-003）
+        let inferred = Source::GeometryEvidence;
+        assert_eq!(
+            applied(&[claim(1, inferred, 2), claim(2, inferred, 3)]),
+            (
+                "drill_plating override non_plated replaces the plating inferred from the file"
+                    .to_owned(),
+                2
+            )
+        );
+        for declared in [Source::GeneratorComment, Source::XncAttribute] {
+            assert_eq!(
+                applied(&[claim(1, inferred, 2), claim(2, declared, 3)]),
+                (
+                    "drill_plating override non_plated replaces the plating declared in the file"
+                        .to_owned(),
+                    2
+                )
+            );
+        }
+    }
 }
