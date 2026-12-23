@@ -8,8 +8,8 @@
 //! 3. 按嗅探格式调用 Gerber / Excellon / gbrjob 的 Importer（只传本文件的覆盖），无法识别的文件
 //!    只登记为 BoardFile。其中扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含整行坐标的文件是疑似
 //!    钻孔，各出一条 ingest_suspected_drill；但只凭扩展名命中、且同一目录（含 zip 内目录）有主干
-//!    同名（不区分大小写）的 Excellon 文件时，视为同一批孔的另一种编码（Altium 的 .TXT 与二进制
-//!    .DRL），不算疑似；
+//!    同名（不区分大小写）、至少计入一个孔或槽的 Excellon 文件时，视为同一批孔的另一种编码
+//!    （Altium 的 .TXT 与二进制 .DRL），不算疑似；
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
@@ -72,8 +72,8 @@ const LAYER_ROLE: &str = "layer_role";
 const REGION_FILL: &str = "region_fill";
 const REGION_FILL_VALUES: [&str; 3] = ["nonzero", "evenodd", "skip"];
 
-/// 只用于钻孔文件的扩展名（不区分大小写）。不含 txt：说明与报告也用它。
-const DRILL_EXTENSIONS: [&str; 5] = ["drl", "xln", "exc", "ncd", "drd"];
+/// 只用于钻孔与铣槽文件的扩展名（不区分大小写）。不含 txt：说明与报告也用它。
+const DRILL_EXTENSIONS: [&str; 7] = ["drl", "xln", "exc", "ncd", "drd", "tap", "rou"];
 
 /// L3 几何坐标（nm）的绝对值上限（定义在 `copperlens_model::json`）：超出的层几何在 L2→L3
 /// 边界被阻断。
@@ -251,11 +251,11 @@ pub fn load_board(
     diagnostics.extend(stack_diags);
 
     diagnostics.extend(layer_diags.into_iter().flatten());
-    let excellon = excellon_paths(&files, &duplicates);
+    let counted = counted_drill_paths(&layers, &layer_files, &duplicates);
     let board_files = files
         .iter()
         .map(|file| {
-            let suspected = suspected_drill(file, &duplicates, &excellon);
+            let suspected = suspected_drill(file, &duplicates, &counted);
             let board_file = board_file(file, suspected.is_some());
             diagnostics.extend(suspected);
             board_file
@@ -671,12 +671,21 @@ fn all_paths<'a>(
     )
 }
 
-/// 识别为 Excellon 的全部 path，含被丢弃的拷贝（它们的孔由保留的那份计入）。
-fn excellon_paths<'a>(files: &'a [SourceFile], duplicates: &'a [Duplicate]) -> Vec<&'a str> {
-    files
+/// 至少计入一个孔或槽的 Excellon 文件的全部 path，含被丢弃的拷贝（它们的孔由保留的那份计入）。
+/// layer_files 与 layers 下标对齐。
+fn counted_drill_paths<'a>(
+    layers: &[BoardLayer],
+    layer_files: &[&'a SourceFile],
+    duplicates: &'a [Duplicate],
+) -> Vec<&'a str> {
+    layers
         .iter()
-        .filter(|f| f.format == Some(FormatKind::Excellon))
-        .flat_map(|f| all_paths(f, duplicates))
+        .zip(layer_files)
+        .filter(|(layer, _)| match &layer.content {
+            LayerContent::Drill(doc) => doc.counts.values().any(|c| c.hits > 0 || c.slots > 0),
+            LayerContent::Gerber(_) | LayerContent::Unparsed => false,
+        })
+        .flat_map(|(_, file)| all_paths(file, duplicates))
         .collect()
 }
 
@@ -686,10 +695,10 @@ fn dir_and_stem(path: &str) -> (&str, &str) {
     (dir, name.rsplit_once('.').map_or(name, |(stem, _)| stem))
 }
 
-/// 同一目录内有主干同名的 Excellon 文件。
-fn has_excellon_companion(path: &str, excellon: &[&str]) -> bool {
+/// 同一目录内有主干同名、已计入孔或槽的 Excellon 文件（counted 见 [`counted_drill_paths`]）。
+fn has_excellon_companion(path: &str, counted: &[&str]) -> bool {
     let (dir, stem) = dir_and_stem(path);
-    excellon.iter().any(|other| {
+    counted.iter().any(|other| {
         let (other_dir, other_stem) = dir_and_stem(other);
         other_dir == dir && other_stem.eq_ignore_ascii_case(stem)
     })
@@ -700,14 +709,14 @@ fn has_excellon_companion(path: &str, excellon: &[&str]) -> bool {
 fn suspected_drill(
     file: &SourceFile,
     duplicates: &[Duplicate],
-    excellon: &[&str],
+    counted: &[&str],
 ) -> Option<Diagnostic> {
     if file.format.is_some() {
         return None;
     }
     let by_content = looks_like_drill(&file.bytes);
     let named = all_paths(file, duplicates)
-        .find(|path| names_drill(path) && !has_excellon_companion(path, excellon));
+        .find(|path| names_drill(path) && !has_excellon_companion(path, counted));
     let reason = match (named, by_content) {
         (Some(_), false) => "its extension is used only for drill files",
         (None, true) => "it has lines that are only X/Y coordinates",

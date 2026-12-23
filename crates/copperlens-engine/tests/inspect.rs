@@ -949,7 +949,7 @@ const BY_CONTENT: &str = "it has lines that are only X/Y coordinates";
 /// 格式未识别但扩展名或内容像钻孔的文件：孔数不可信，诊断指向该文件并说明原因。
 #[test]
 fn suspected_drill_makes_counts_untrusted() {
-    let cases: [(&str, &str, &[&str]); 9] = [
+    let cases: [(&str, &str, &[&str]); 11] = [
         ("a.drl", TOOLLESS_DRILL, &[BY_EXTENSION, BY_CONTENT]),
         ("B.DRL", "\u{1}\0\u{2}\0binary", &[BY_EXTENSION]),
         ("zero.drl", "", &[BY_EXTENSION]),
@@ -957,6 +957,8 @@ fn suspected_drill_makes_counts_untrusted() {
         ("junk.exc", "plain text 2\n", &[BY_EXTENSION]),
         ("junk.ncd", "plain text 3\n", &[BY_EXTENSION]),
         ("junk.DRD", "plain text 4\n", &[BY_EXTENSION]),
+        ("junk.tap", "plain text 5\n", &[BY_EXTENSION]),
+        ("junk.ROU", "plain text 6\n", &[BY_EXTENSION]),
         ("holes", "X1.5Y-2.5\nM30\n", &[BY_CONTENT]),
         ("prog.nc", "%\rG90\rX10Y20\rM30\r", &[BY_CONTENT]),
     ];
@@ -1046,6 +1048,13 @@ fn suspected_drill_without_copper() {
 /// Altium 的二进制 .DRL（合成内容）：格式未识别，内容判据不命中。
 const BINARY_DRILL: &str = "\u{1}\0\u{2}\0EIA binary";
 
+/// 只有文件头的 Excellon：识别得出格式，但没有孔也没有槽。
+const HEADER_ONLY_DRILL: &str = "M48\nMETRIC\nT01C0.3\n%\nM30\n";
+
+/// 只有一个槽、没有孔的 Excellon。
+const SLOT_ONLY_DRILL: &str =
+    "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nX1.0Y1.0G85X3.0Y1.0\nM30\n";
+
 /// 按相对路径写出一个目录包，返回其 inspect 输出（path 以 `pkg/` 开头）。
 fn inspect_pkg(files: &[(&str, &str)]) -> Value {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1101,6 +1110,37 @@ fn suspected_drill_skips_companion_copy() {
     assert_eq!(holes["total_hits"], 1, "{out}");
     assert_eq!(holes["counts_trusted"], true, "{out}");
     assert!(suspected_paths(&out).is_empty(), "{out}");
+}
+
+/// 同名 Excellon 只有槽时同样已给出那批槽，.DRL 仍是副本。
+#[test]
+fn suspected_drill_skips_companion_with_only_slots() {
+    let out = inspect_pkg(&[("B.TXT", SLOT_ONLY_DRILL), ("B.DRL", BINARY_DRILL)]);
+    let holes = &out["data"]["board"]["holes"];
+    assert_eq!(holes["total_hits"], 0, "{out}");
+    assert_eq!(holes["total_slots"], 1, "{out}");
+    assert_eq!(holes["counts_trusted"], true, "{out}");
+    assert!(suspected_paths(&out).is_empty(), "{out}");
+}
+
+/// 同名 Excellon 没有孔也没有槽（包括它是另一份文件的重复拷贝）：.DRL 的孔没有计入，仍为疑似。
+#[test]
+fn suspected_drill_companion_without_holes_does_not_exempt() {
+    let cases: [&[(&str, &str)]; 2] = [
+        &[("B.TXT", HEADER_ONLY_DRILL), ("B.DRL", BINARY_DRILL)],
+        &[
+            ("A.TXT", HEADER_ONLY_DRILL),
+            ("B.TXT", HEADER_ONLY_DRILL),
+            ("B.DRL", BINARY_DRILL),
+        ],
+    ];
+    for files in cases {
+        let out = inspect_pkg(files);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["total_hits"], 0, "{files:?}: {out}");
+        assert_eq!(holes["counts_trusted"], false, "{files:?}: {out}");
+        assert_eq!(suspected_paths(&out), ["pkg/B.DRL"], "{files:?}: {out}");
+    }
 }
 
 /// 主干或目录不同、同名文件不是 Excellon、内容判据命中：仍为疑似。
