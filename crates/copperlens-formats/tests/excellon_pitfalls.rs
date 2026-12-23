@@ -392,6 +392,40 @@ fn full_width_suffix_digits_determine_format() {
 }
 
 #[test]
+fn full_width_zeros_override_is_attributed_to_user() {
+    // 满位文件上用户覆盖零省略：零省略的来源是用户覆盖，不能仍写成满位豁免
+    let file = excellon("altium-full-width.drl");
+    let ovr = file_override("excellon_format", &file.path, "metric,lz");
+    let (doc, _) = run(&file, &[ovr]);
+    assert_eq!(
+        *known(&doc.format),
+        ExcellonFormat {
+            unit: LengthUnit::Mm,
+            number: NumberFormat::Fixed {
+                zeros: ZeroMode::Lz,
+                int_digits: 4,
+                dec_digits: 4,
+            },
+        }
+    );
+    let zeros: Vec<_> = doc
+        .format_provenance
+        .iter()
+        .filter(|p| p.detail.as_deref().is_some_and(|d| d.starts_with("zeros=")))
+        .collect();
+    assert_eq!(zeros.len(), 1, "{:?}", doc.format_provenance);
+    assert_eq!(zeros[0].source, Source::UserOverride);
+    assert!(
+        zeros[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("zeros=lz;")),
+        "{:?}",
+        zeros[0]
+    );
+}
+
+#[test]
 fn not_full_width_stays_blocked() {
     let (doc, diags) = run(&excellon("altium-not-full-width.drl"), &[]);
     let diag = only(&diags, "excellon_format_undeclared");
@@ -918,6 +952,22 @@ fn holesize_defines_selected_tool_without_c() {
 }
 
 #[test]
+fn unprefixed_holesize_defines_no_tool_without_sections() {
+    // 不带 T 前缀的 Holesize 只在按 M00 分段归属时才对应 tool；文件自己选刀时序号不能当刀号
+    let file = source(
+        "hs-unprefixed.drl",
+        b"M48\nINCH,TZ,00.0000\n;   Holesize 1. = 31.500000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_undefined");
+    assert_eq!(
+        doc.tools[&1].diameter,
+        ResultValue::Blocked(vec![diag.id.clone()])
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+}
+
+#[test]
 fn holesize_conflicts_with_c_value() {
     let file = source(
         "hs-conflict.drl",
@@ -952,6 +1002,24 @@ fn holesize_duplicate_records_conflict() {
     lines.sort_unstable();
     assert_eq!(lines, [3, 4]);
     assert!(!codes(&diags).contains(&"excellon_tool_undefined"));
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn holesize_duplicates_not_compared_while_format_undetermined() {
+    // 同一 tool 的两条 Holesize 也只在格式已确定、可以解码时比较：格式未定时不报孔径冲突
+    let file = source(
+        "hs-dup-undetermined.drl",
+        b"M48\nMETRIC\n;T01 Holesize 1. = 0.800000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n;T01 Holesize 1. = 0.900000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let found = codes(&diags);
+    assert!(
+        !found.contains(&"excellon_tool_diameter_conflict"),
+        "{found:?}"
+    );
+    only(&diags, "excellon_format_undeclared");
+    assert!(doc.format.is_blocked());
     assert!(doc.tools[&1].diameter.is_blocked());
 }
 
@@ -1778,6 +1846,28 @@ fn m00_guard_tool_selection_attaches_reason() {
     );
     assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
     assert_eq!(hit_counts(&doc), [(1, 1)]);
+    assert!(!doc.counts_trusted);
+}
+
+#[test]
+fn m00_guard_inline_tool_definition_counts_as_selection() {
+    // 体中的内联定义 T<n>C… 同时选刀：与 T<n> 一样不按 M00 分段归属（有 T 前缀时 G4 不兜底）
+    let file = source(
+        "m00-inline.drl",
+        b"M48\n;T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n;T02 Holesize 2. = 20.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\nINCH,TZ\n%\nX1000Y1000\nM00\nT02C.020\nX2000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let c = section_candidate(&diags);
+    assert_eq!(
+        evidence_details(c),
+        ["m00_sections: the file selects tools (T<n>), so holes are not assigned by M00 sections"]
+    );
+    assert_eq!(
+        c.evidence[0].provenance.span.as_ref().map(|s| s.line),
+        Some(8)
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+    assert_eq!(hit_counts(&doc), [(2, 1)]);
     assert!(!doc.counts_trusted);
 }
 
