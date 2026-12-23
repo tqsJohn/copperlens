@@ -46,5 +46,7 @@ crate::diag_codes! {
         DiagnosticsSuppressed => ("excellon_diagnostics_suppressed", Info, []),
         /// 孔数（含 R 展开）超过每文件上限：超出后不再保存孔位，孔位被阻断，孔数仍精确。
         HitBudgetExceeded => ("excellon_hit_budget_exceeded", Degraded, []),
+        /// 同一 tool 的 C 孔径与 Allegro Holesize 注释（或两条 Holesize）换算为 nm 后不同：该 tool 孔径被阻断，不取任何一方。
+        ToolDiameterConflict => ("excellon_tool_diameter_conflict", Error, []),
     }
 }

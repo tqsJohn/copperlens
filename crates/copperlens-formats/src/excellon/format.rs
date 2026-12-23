@@ -23,7 +23,7 @@ use copperlens_model::graphics::SrcPos;
 use copperlens_model::nm::Nm;
 use copperlens_model::source::{Provenance, Source, Span};
 
-use super::body::{self, Stmt};
+use super::body;
 use super::coord::{self, zero_mode_rule, Shape};
 use super::header::Scan;
 use super::overrides::{self, digits_text, format_value, unit_text, zeros_text, FormatSpec};
@@ -513,7 +513,7 @@ fn candidate(scan: &Scan<'_>, sets: &Sets<'_>, spec: FormatSpec, path: &str) -> 
     Candidate {
         interpretation: overrides::interpretation(spec),
         evidence,
-        consequence: consequence(&scan.stmts, spec, path),
+        consequence: consequence(scan, spec, path),
         confidence: Confidence::Low,
         recommended: false,
     }
@@ -615,11 +615,11 @@ fn stances<T: Copy + PartialEq>(
 
 /// 用候选格式重新执行得到的后果预览：孔位 / 槽孔包围盒与孔径范围（nm）。
 fn consequence(
-    stmts: &[Stmt<'_>],
+    scan: &Scan<'_>,
     spec: FormatSpec,
     path: &str,
 ) -> BTreeMap<String, ConsequenceValue> {
-    let exec = body::execute(stmts, Some(spec.format()), path);
+    let exec = body::execute(scan, Some(spec.format()), path);
     let bbox = exec.bbox();
     let range = exec.diameter_range();
     let values: [(&str, Option<Nm>); 4] = [

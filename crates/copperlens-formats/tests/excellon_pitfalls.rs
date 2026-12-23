@@ -829,6 +829,111 @@ fn plating_override() {
 }
 
 #[test]
+fn holesize_defines_selected_tool_without_c() {
+    let file = source(
+        "hs-noc.drl",
+        b"M48\nINCH,TZ,00.0000\n;T01 Holesize 1. = 31.500000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert!(
+        !codes(&diags).contains(&"excellon_tool_undefined"),
+        "{:?}",
+        codes(&diags)
+    );
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(800_100)));
+    let plating = &doc.tools[&1].plating;
+    assert_eq!(
+        (plating.value, plating.source, plating.detail.as_deref()),
+        (
+            Plating::Plated,
+            Some(Source::GeneratorComment),
+            Some("allegro:Holesize")
+        )
+    );
+}
+
+#[test]
+fn holesize_conflicts_with_c_value() {
+    let file = source(
+        "hs-conflict.drl",
+        b"M48\nMETRIC,TZ,000.000\n;T01 Holesize 1. = 0.900000 Tolerance = +0.050000/-0.050000 PLATED MM Quantity = 1\nT01C0.800\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_diameter_conflict");
+    assert_eq!(diag.severity, Severity::Error);
+    assert_eq!(
+        diag.affected_outputs,
+        [format!("file:{}/tools/T1/diameter", file.path)]
+    );
+    let mut lines: Vec<u32> = diag.spans.iter().map(|s| s.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [3, 4]);
+    // message 只有刀号与 nm 数值，不回显注释文本
+    assert!(diag.message.contains("800000"), "{}", diag.message);
+    assert!(diag.message.contains("900000"), "{}", diag.message);
+    assert!(!diag.message.contains("Tolerance") && !diag.message.contains("Holesize 1."));
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn holesize_duplicate_records_conflict() {
+    let file = source(
+        "hs-dup.drl",
+        b"M48\nMETRIC,TZ,000.000\n;T01 Holesize 1. = 0.800000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n;T01 Holesize 1. = 0.900000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_diameter_conflict");
+    let mut lines: Vec<u32> = diag.spans.iter().map(|s| s.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [3, 4]);
+    assert!(!codes(&diags).contains(&"excellon_tool_undefined"));
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn holesize_mils_equal_to_inch_c_no_conflict() {
+    let file = source(
+        "hs-equal.drl",
+        b"M48\nINCH,TZ,00.0000\n;T01 Holesize 1. = 21.650000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\nT01C.02165\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(549_910)));
+}
+
+#[test]
+fn holesize_is_not_a_format_declaration() {
+    let file = source(
+        "hs-unit.drl",
+        b"M48\n;T01 Holesize 1. = 0.800000 Tolerance = +0.050000/-0.050000 PLATED MM Quantity = 1\nT01C0.800\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(diag.message.contains("missing unit"), "{}", diag.message);
+    let units: Vec<&str> = diag
+        .candidates
+        .iter()
+        .map(|c| c.interpretation["unit"].as_str())
+        .collect();
+    assert!(
+        units.contains(&"inch") && units.contains(&"metric"),
+        "{units:?}"
+    );
+    assert!(doc.format_provenance.is_empty());
+}
+
+#[test]
+fn holesize_loose_line_is_ignored() {
+    let file = source(
+        "hs-loose.drl",
+        b"M48\nMETRIC,TZ,000.000\n;T01 Holesize 1. = 0.800000 NON_PLATED MM\nT01C0.800\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, _) = run(&file, &[]);
+    assert_eq!(doc.tools[&1].plating.source, None);
+    assert_eq!(doc.tools[&1].plating.value, Plating::Unknown);
+}
+
+#[test]
 fn unknown_plating_diagnostic_helper() {
     let diag = unknown_plating_diagnostic("a.drl", &[1, 2]);
     assert_eq!(diag.code.as_str(), "excellon_plating_unknown");

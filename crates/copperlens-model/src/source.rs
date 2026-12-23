@@ -71,7 +71,8 @@ pub enum Source {
     StandardHeader,
     /// XNC 属性。
     XncAttribute,
-    /// 白名单生成器注释（;FILE_FORMAT= 与 ;FORMAT={…}），文法严格且互不冲突。
+    /// 白名单生成器注释（;FILE_FORMAT= 与 ;FORMAT={…}），文法严格且互不冲突；Allegro 的 `Holesize`
+    /// 注释（严格文法）只声明对应 tool 的孔径与镀铜，从不声明坐标格式。
     GeneratorComment,
     /// G04 注释中的元数据。
     G04Metadata,

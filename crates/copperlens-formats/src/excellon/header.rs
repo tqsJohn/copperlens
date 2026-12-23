@@ -10,7 +10,7 @@
 //!   的文法严格：`#@! TF.*`（FileAttribute）/ `#@! TA.*` / `#@! TD`（Source::XncAttribute；TA 字典原值
 //!   快照到随后定义的 tool）/ `#@! TO.*`（不支持，发 excellon_object_attribute_ignored）、
 //!   `FILE_FORMAT=<i>:<d>` 与 `FORMAT={…}`（Source::GeneratorComment）、`TYPE=PLATED|NON_PLATED`、
-//!   `T<n> Holesize …`；其他注释（含 Eagle 头部 `;…*%`）只是说明文字，不参与格式，也不产生诊断。
+//!   Allegro `Holesize` 注释（holesize.rs 的严格文法，T 前缀可选；只声明该 tool 的孔径与镀铜）；其他注释（含 Eagle 头部 `;…*%`）只是说明文字，不参与格式，也不产生诊断。
 
 use std::collections::BTreeMap;
 
@@ -23,6 +23,7 @@ use copperlens_model::source::Source;
 
 use super::body::{self, Stmt, StmtKind};
 use super::format::{Comp, Decl, DigitStats};
+use super::holesize::{self, Holesize};
 use super::lexer::Line;
 use super::overrides::parse_digits;
 use super::plating::PlatingClaim;
@@ -48,6 +49,8 @@ pub(super) struct Scan<'a> {
     pub digits: DigitStats,
     /// 第一条依赖格式的语句（tool 定义或坐标）。
     pub first_dependent: Option<SrcPos>,
+    /// 符合严格文法的 Allegro Holesize 注释（按文件顺序）及其行。
+    pub holesizes: Vec<(Holesize, SrcPos)>,
     /// 扫描阶段的诊断：incremental_mode、unknown_command、end_missing、object_attribute_ignored。
     pub diags: Vec<Diagnostic>,
 }
@@ -74,6 +77,7 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             tool_attrs: BTreeMap::new(),
             digits: DigitStats::default(),
             first_dependent: None,
+            holesizes: Vec::new(),
             diags: Vec::new(),
         },
         aper_plating: None,
@@ -299,14 +303,17 @@ impl<'a> Scanner<'a, '_> {
             self.type_section = Some((Plating::Plated, pos));
         } else if text == b"TYPE=NON_PLATED" {
             self.type_section = Some((Plating::NonPlated, pos));
-        } else if let Some((tool, value)) = holesize(text) {
-            self.out.claims.push(PlatingClaim {
-                tool: Some(tool),
-                value,
-                source: Source::GeneratorComment,
-                detail: "allegro:Holesize",
-                pos,
-            });
+        } else if let Some(h) = holesize::parse(text) {
+            if let Some(tool) = h.tool {
+                self.out.claims.push(PlatingClaim {
+                    tool: Some(tool),
+                    value: h.plating,
+                    source: Source::GeneratorComment,
+                    detail: "allegro:Holesize",
+                    pos,
+                });
+            }
+            self.out.holesizes.push((h, pos));
         }
     }
 
@@ -554,35 +561,6 @@ fn kicad_format(fields: &[u8]) -> Option<KicadFormat> {
         unit,
         number,
     })
-}
-
-/// Allegro `T<n> Holesize … PLATED|NON_PLATED|OPTIONAL …`：返回 tool 与镀铜状态（OPTIONAL 为 Unknown）；
-/// 没有或有多个不一致的镀铜词时返回 None。
-fn holesize(text: &[u8]) -> Option<(u32, Plating)> {
-    let text = std::str::from_utf8(text).ok()?;
-    let mut words = text.split_ascii_whitespace();
-    let tool = words.next()?.strip_prefix('T')?;
-    if tool.is_empty() || tool.len() > 9 || !tool.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if words.next()? != "Holesize" {
-        return None;
-    }
-    let mut found = None;
-    for word in words {
-        let value = match word {
-            "PLATED" => Plating::Plated,
-            "NON_PLATED" => Plating::NonPlated,
-            "OPTIONAL" => Plating::Unknown,
-            _ => continue,
-        };
-        if found.is_some_and(|f| f != value) {
-            return None;
-        }
-        found = Some(value);
-    }
-    let tool: u32 = tool.parse().ok().filter(|&n| n != 0)?;
-    Some((tool, found?))
 }
 
 /// 形如坐标的行：以 X / Y / R 开头，或以 G0–G3（1–2 位数字，其后不再是数字）开头。这样的行无法解析时，

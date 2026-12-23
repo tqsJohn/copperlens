@@ -14,6 +14,8 @@ mod body;
 mod coord;
 mod format;
 mod header;
+/// Allegro Holesize 注释的严格文法（header 与 sniff 共用）。
+pub(crate) mod holesize;
 mod lexer;
 pub mod overrides;
 pub mod plating;
@@ -46,7 +48,7 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
     let scan = header::scan(&lines, path, lexer::eof_pos(&file.bytes));
     let ovr = FileOverrides::collect(overrides, path);
     let decision = format::decide(&scan, ovr.format, path);
-    let exec = body::execute(&scan.stmts, decision.format, path);
+    let exec = body::execute(&scan, decision.format, path);
     let tool_pos: Vec<(u32, _)> = exec.tools.iter().map(|(&n, t)| (n, t.pos)).collect();
     let (plating, plating_diags) = plating::resolve(&scan.claims, &tool_pos, ovr.plating, path);
 

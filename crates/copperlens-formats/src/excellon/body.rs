@@ -5,7 +5,7 @@
 //! 格式未定时（format = None）仍完整执行以统计 counts，但不解码坐标、不构造 DrillHit / DrillSlot；
 //! 不依赖格式的诊断（选刀、路由结构、罕见命令）在两种模式下相同。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use copperlens_model::decimal::{parse_decimal, Decimal, DecimalError, LengthUnit};
 use copperlens_model::diag::{CommonCode, DiagCode, Diagnostic, ExcellonCode};
@@ -17,6 +17,8 @@ use copperlens_model::nm::{Nm, Point};
 use copperlens_model::num::div_round_half_even;
 
 use super::coord::{self, Axis, CoordError};
+use super::header::Scan;
+use super::holesize::Holesize;
 
 /// 合理孔径的下限与上限（PITFALLS E6）：超出时告警，不自动换算。
 const MIN_DIAMETER: Nm = Nm(50_000);
@@ -464,10 +466,10 @@ fn slot_points(slot: &DrillSlot) -> Vec<Point> {
     }
 }
 
-/// 按格式执行全部语句；format 为 None 时只统计、不解码。
-pub(super) fn execute(stmts: &[Stmt<'_>], format: Option<ExcellonFormat>, path: &str) -> Exec {
-    let mut machine = Machine::new(path, format);
-    for stmt in stmts {
+/// 按格式执行全部语句；format 为 None 时只统计、不解码。Holesize 注释随扫描结果一起进入执行。
+pub(super) fn execute(scan: &Scan<'_>, format: Option<ExcellonFormat>, path: &str) -> Exec {
+    let mut machine = Machine::new(path, format, &scan.holesizes);
+    for stmt in &scan.stmts {
         machine.step(stmt);
     }
     machine.finish()
@@ -499,6 +501,8 @@ type Notes = BTreeMap<(DiagCode, &'static str), (SrcPos, String, u32)>;
 
 struct Machine<'p> {
     path: &'p str,
+    /// 扫描到的 Holesize 注释（D-2：带 T 前缀的给出该 tool 的孔径）。
+    holesizes: &'p [(Holesize, SrcPos)],
     number: Option<NumberFormat>,
     unit: Option<LengthUnit>,
     incremental: bool,
@@ -524,9 +528,14 @@ struct Machine<'p> {
 }
 
 impl<'p> Machine<'p> {
-    fn new(path: &'p str, format: Option<ExcellonFormat>) -> Self {
+    fn new(
+        path: &'p str,
+        format: Option<ExcellonFormat>,
+        holesizes: &'p [(Holesize, SrcPos)],
+    ) -> Self {
         Machine {
             path,
+            holesizes,
             number: format.map(|f| f.number),
             unit: format.map(|f| f.unit),
             incremental: false,
@@ -1233,10 +1242,90 @@ impl<'p> Machine<'p> {
         self.notes.entry((code, key)).or_insert((pos, message, 0)).2 += 1;
     }
 
+    /// Allegro Holesize 注释给出的孔径（D-2，只看带 T 前缀的记录，按文件顺序分两遍）：
+    /// - 第一遍（只在能解码时）：有 C 定义的 tool，记录与 C 换算为 nm 后不同即冲突；
+    /// - 第二遍：只被选用、没有 C 定义的 tool 取第一条记录作定义（不论是否解码），能解码时其后的记录与
+    ///   第一条不同即冲突。
+    ///
+    /// 冲突双方不设优先级：excellon_tool_diameter_conflict 阻断该 tool 的孔径。
+    fn holesize_definitions(&mut self, decoding: bool) {
+        let path = self.path;
+        let c_defined: BTreeSet<u32> = self
+            .out
+            .tools
+            .iter()
+            .filter(|(_, t)| t.definition.is_some())
+            .map(|(&n, _)| n)
+            .collect();
+        let mut conflicts = Vec::new();
+        for &(h, hpos) in self.holesizes {
+            let Some(m) = h.tool.filter(|m| decoding && c_defined.contains(m)) else {
+                continue;
+            };
+            let Some(entry) = self.out.tools.get(&m) else {
+                continue;
+            };
+            let (Some((_, Ok(c))), Some(c_unit)) = (&entry.definition, entry.unit) else {
+                continue;
+            };
+            let (d, unit) = h.length();
+            if let (Ok(c_nm), Ok(h_nm)) = (coord::to_nm(*c, c_unit), coord::to_nm(d, unit)) {
+                if c_nm != h_nm {
+                    let message = format!(
+                        "T{m} diameter is {} nm from its tool definition but {} nm from its \
+                         Holesize comment; neither is preferred, so the diameter is withheld",
+                        c_nm.0, h_nm.0
+                    );
+                    conflicts.push((m, entry.pos, hpos, message));
+                }
+            }
+        }
+        let mut first: BTreeMap<u32, (Decimal, LengthUnit, SrcPos)> = BTreeMap::new();
+        for &(h, hpos) in self.holesizes {
+            let Some(m) = h.tool.filter(|m| !c_defined.contains(m)) else {
+                continue;
+            };
+            let Some(entry) = self.out.tools.get_mut(&m) else {
+                continue;
+            };
+            let (d, unit) = h.length();
+            match first.get(&m) {
+                None => {
+                    entry.definition = Some((decimal_text(d), Ok(d)));
+                    entry.unit = Some(unit);
+                    entry.pos = hpos;
+                    first.insert(m, (d, unit, hpos));
+                }
+                Some(&(fd, f_unit, fpos)) if decoding => {
+                    if let (Ok(a), Ok(b)) = (coord::to_nm(fd, f_unit), coord::to_nm(d, unit)) {
+                        if a != b {
+                            let message = format!(
+                                "T{m} has Holesize comments of {} nm and {} nm; the diameter is \
+                                 withheld",
+                                a.0, b.0
+                            );
+                            conflicts.push((m, fpos, hpos, message));
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for (m, a, b, message) in conflicts {
+            self.out.diags.push(
+                Diagnostic::new(ExcellonCode::ToolDiameterConflict, message)
+                    .with_span(a.to_span(path))
+                    .with_span(b.to_span(path))
+                    .blocking([format!("file:{path}/tools/T{m}/diameter")]),
+            );
+        }
+    }
+
     fn finish(mut self) -> Exec {
         self.abandon_route();
         let path = self.path;
         let decoding = self.number.is_some();
+        self.holesize_definitions(decoding);
         for (&number, tool) in self.out.tools.iter_mut() {
             let field = format!("file:{path}/tools/T{number}/diameter");
             let span = tool.pos.to_span(path);
@@ -1302,6 +1391,19 @@ impl<'p> Machine<'p> {
         }
         self.out
     }
+}
+
+/// 正的 Decimal 写成十进制文本：小数部分恰为 scale 位，scale 为 0 时不写小数点。只用作 Holesize 派生定义的
+/// 原文（出现在诊断 message 中）。
+fn decimal_text(d: Decimal) -> String {
+    let digits = d.mantissa.unsigned_abs().to_string();
+    let scale = usize::try_from(d.scale).unwrap_or(usize::MAX);
+    if scale == 0 {
+        return digits;
+    }
+    let padded = format!("{digits:0>width$}", width = scale.saturating_add(1));
+    let (int, frac) = padded.split_at(padded.len() - scale);
+    format!("{int}.{frac}")
 }
 
 /// 十进制错误的诊断码（TASK-005 的映射）。
@@ -1488,7 +1590,7 @@ mod tests {
             unit: LengthUnit::Mm,
             number: NumberFormat::Decimal,
         };
-        let exec = execute(&scan.stmts, Some(format), "t.drl");
+        let exec = execute(&scan, Some(format), "t.drl");
         // 越过上限的那一批孔一个也不保存
         assert_eq!(exec.hits.len(), 1);
         assert_eq!(exec.counts[&1].hits, 1_000_000_000);
@@ -1498,6 +1600,15 @@ mod tests {
             .filter(|d| d.code.as_str() == "excellon_hit_budget_exceeded")
             .count();
         assert_eq!(budget, 1);
+    }
+
+    #[test]
+    fn decimal_text_keeps_scale() {
+        let dec = |mantissa, scale| Decimal { mantissa, scale };
+        assert_eq!(decimal_text(dec(12_000_000, 9)), "0.012000000");
+        assert_eq!(decimal_text(dec(300_000, 6)), "0.300000");
+        assert_eq!(decimal_text(dec(35_433_000, 9)), "0.035433000");
+        assert_eq!(decimal_text(dec(8, 0)), "8");
     }
 
     /// 解析一个 Excellon 文本，返回 DrillDoc.coord_decimals。
