@@ -196,6 +196,9 @@ mod tests {
             "Holesize 1. = -0.8 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1",
             "Holesize 1. = 0.800000 Tolerance = +0.000000/-0.000000 PLATED NON_PLATED MM Quantity = 1",
             "Holesize 1. = 0.000000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1",
+            // 偏差不是十进制数（TEST-005 #27）
+            "Holesize 1. = 0.8 Tolerance = +abc/-0 PLATED MM Quantity = 1",
+            "Holesize 1. = 0.8 Tolerance = +0/-abc PLATED MM Quantity = 1",
         ] {
             assert_eq!(parse(line.as_bytes()), None, "{line}");
         }

@@ -948,6 +948,24 @@ fn holesize_duplicate_records_conflict() {
 }
 
 #[test]
+fn holesize_not_compared_with_c_while_format_undetermined() {
+    // D-2 的孔径比较只在格式已确定、可以解码时进行：体内 M71 让 C 定义带上单位也不例外（TEST-005 #21）
+    let file = source(
+        "hs-m71.drl",
+        b"M48\n;T1 Holesize 1. = 31.500000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n%\nM71\nT1C0.800\nX1000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let found = codes(&diags);
+    assert!(
+        !found.contains(&"excellon_tool_diameter_conflict"),
+        "{found:?}"
+    );
+    only(&diags, "excellon_format_undeclared");
+    assert!(doc.format.is_blocked());
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
 fn holesize_mils_equal_to_inch_c_no_conflict() {
     let file = source(
         "hs-equal.drl",
@@ -1242,6 +1260,27 @@ fn repeat_in_header_is_not_expanded() {
     assert_eq!(doc.counts[&1].hits, 2);
     assert!(!doc.counts_trusted);
     assert!(doc.hits.is_blocked());
+}
+
+#[test]
+fn repeat_without_stored_hits_moves_to_last_hole() {
+    // 不保存孔位（无刀）时 R 一次跳到最后一个孔：之后的 M15 路由起点就是该位置（TEST-005 #20）
+    let file = source(
+        "r-jump.drl",
+        b"M48\nMETRIC\nT1C0.800\n%\nX1.0Y1.0\nR2X1.0\nT1\nM15\nG01X0Y0\nM16\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert!(codes(&diags).contains(&"excellon_tool_change_missing"));
+    assert!(doc.hits.is_blocked());
+    let slots = known(&doc.slots);
+    assert_eq!(slots.len(), 1);
+    assert_eq!(
+        slots[0].path,
+        SlotPath::Route {
+            start: pt(3_000_000, 1_000_000),
+            segments: vec![Segment::Line { to: pt(0, 0) }]
+        }
+    );
 }
 
 #[test]

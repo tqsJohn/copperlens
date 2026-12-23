@@ -1680,6 +1680,34 @@ mod tests {
     }
 
     #[test]
+    fn repeat_budget_boundary() {
+        // 上限为 2,000,000：恰好 2,000,000 个孔全部保存；多 1 个时越界的那一批一个也不保存，只出一条
+        // excellon_hit_budget_exceeded，孔数仍精确（TEST-002）
+        use super::super::{header, lexer};
+        let format = ExcellonFormat {
+            unit: LengthUnit::Mm,
+            number: NumberFormat::Decimal,
+        };
+        for (repeats, stored, over) in [(1_999_999u64, 2_000_000u64, 0), (2_000_000, 1, 1)] {
+            let text = format!("M48\nMETRIC\nT1C0.100\n%\nT1\nX0Y0\nR{repeats}X0.001\nM30\n");
+            let scan = header::scan(
+                &lexer::lex(text.as_bytes()),
+                "t.drl",
+                lexer::eof_pos(text.as_bytes()),
+            );
+            let exec = execute(&scan, Some(format), "t.drl");
+            assert_eq!(exec.counts[&1].hits, repeats + 1);
+            assert_eq!(u64::try_from(exec.hits.len()), Ok(stored));
+            let budget = exec
+                .diags
+                .iter()
+                .filter(|d| d.code.as_str() == "excellon_hit_budget_exceeded")
+                .count();
+            assert_eq!(budget, over, "{repeats}");
+        }
+    }
+
+    #[test]
     fn lazy_sections_ignore_empty_and_take_r_after_m00() {
         use super::super::{header, lexer};
         let text = b"M48\nINCH,TZ\n%\nM00\nX1000Y1000\nM00\nM00\nR02Y-500\nX2000Y2000\nM00\nM30\n";
