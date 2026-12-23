@@ -153,6 +153,10 @@ fn headless_outputs_diagnostic_not_numbers() {
     );
     // 没有几何印证时不推荐任何候选
     assert!(diag.candidates.iter().all(|c| !c.recommended));
+    // 候选表覆盖 metric 2:5 的两种读法（D-4）
+    assert_eq!(candidate(diag, "metric,tz,2:5").confidence, Confidence::Low);
+    assert_eq!(candidate(diag, "metric,lz,2:5").confidence, Confidence::Low);
+    assert_eq!(diag.candidates.len(), 8);
 }
 
 #[test]
@@ -295,6 +299,293 @@ fn suffix_conflicts_with_file_format_is_error() {
         Severity::Info
     );
     assert_eq!(points(&doc), [pt(185_225_000, 12_500_000)]);
+}
+
+/// 没有以 excellon_format 开头的诊断。
+fn no_format_diagnostic(diags: &[Diagnostic]) {
+    assert!(
+        diags
+            .iter()
+            .all(|d| !d.code.as_str().starts_with("excellon_format")),
+        "{:?}",
+        codes(diags)
+    );
+}
+
+fn mm_tz(int_digits: u8, dec_digits: u8) -> ExcellonFormat {
+    ExcellonFormat {
+        unit: LengthUnit::Mm,
+        number: NumberFormat::Fixed {
+            zeros: ZeroMode::Tz,
+            int_digits,
+            dec_digits,
+        },
+    }
+}
+
+/// 满位豁免写进 provenance，而不是 LZ / TZ 声明。
+fn full_width_provenance(doc: &DrillDoc, prefix: &str) {
+    let details: Vec<&str> = doc
+        .format_provenance
+        .iter()
+        .filter_map(|p| p.detail.as_deref())
+        .collect();
+    assert!(details.iter().any(|d| d.starts_with(prefix)), "{details:?}");
+    assert!(
+        details
+            .iter()
+            .all(|d| *d != "zeros=tz" && !d.starts_with("zeros=tz;") && !d.starts_with("zeros=lz")),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn full_width_declared_digits_determine_format() {
+    let (doc, diags) = run(&excellon("altium-full-width.drl"), &[]);
+    no_format_diagnostic(&diags);
+    assert!(!codes(&diags).contains(&"excellon_slot_unsupported"));
+    assert_eq!(*known(&doc.format), mm_tz(4, 4));
+    assert_eq!(
+        points(&doc),
+        [pt(12_500_000, 25_000_000), pt(13_500_000, 25_000_000)]
+    );
+    assert_eq!(doc.counts[&2].slots, 1);
+    let prefix = "zeros=not declared; full width: every coordinate without a decimal point has all 8 digits of 4:4";
+    assert!(
+        doc.format_provenance
+            .iter()
+            .any(|p| p.source == Source::GeneratorComment
+                && p.span.as_ref().is_some_and(|s| s.line == 3)
+                && p.detail.as_deref().is_some_and(|d| d.starts_with(prefix))),
+        "{:?}",
+        doc.format_provenance
+    );
+    assert!(doc
+        .format_provenance
+        .iter()
+        .any(|p| p.detail.as_deref() == Some("digits=4:4")));
+    full_width_provenance(&doc, prefix);
+}
+
+#[test]
+fn full_width_suffix_digits_determine_format() {
+    let (doc, diags) = run(&excellon("diptrace-full-width.drl"), &[]);
+    no_format_diagnostic(&diags);
+    assert_eq!(*known(&doc.format), mm_tz(4, 2));
+    assert_eq!(
+        points(&doc),
+        [
+            pt(25_400_000, 50_800_000),
+            pt(50_800_000, 50_800_000),
+            pt(101_600_000, 25_400_000)
+        ]
+    );
+    let zeros: Vec<_> = doc
+        .format_provenance
+        .iter()
+        .filter(|p| p.detail.as_deref().is_some_and(|d| d.starts_with("zeros=")))
+        .collect();
+    assert_eq!(zeros.len(), 1, "{:?}", doc.format_provenance);
+    assert_eq!(zeros[0].source, Source::StandardHeader);
+    assert_eq!(zeros[0].span.as_ref().map(|s| s.line), Some(2));
+    full_width_provenance(&doc, "zeros=not declared; full width");
+}
+
+#[test]
+fn not_full_width_stays_blocked() {
+    let (doc, diags) = run(&excellon("altium-not-full-width.drl"), &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing zero suppression"),
+        "{}",
+        diag.message
+    );
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        ["metric,tz,4:4", "metric,lz,4:4"]
+    );
+    assert!(diag
+        .candidates
+        .iter()
+        .all(|c| c.confidence == Confidence::Low && !c.recommended));
+    assert!(diag.chosen.is_none());
+    assert!(doc.hits.is_blocked());
+}
+
+/// 未声明零省略的原因只是零省略（单位已声明）：格式被阻断，provenance 为空。
+fn zeros_undeclared(text: &str) {
+    let file = source("fw.drl", text.as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing zero suppression"),
+        "{text}: {}",
+        diag.message
+    );
+    assert!(!diag.message.contains("missing unit"), "{text}");
+    assert!(doc.format.is_blocked(), "{text}");
+    assert!(doc.format_provenance.is_empty(), "{text}");
+}
+
+#[test]
+fn full_width_exemption_negatives() {
+    let lines = [
+        "M48",
+        ";FILE_FORMAT=4:4",
+        "METRIC",
+        "T1C0.8000",
+        "%",
+        "T1",
+        "X00125000Y00250000",
+        "R02X00010000",
+        "X00300000Y00250000G85X00310000Y00250000",
+        "M30",
+    ];
+    let text = |lines: &[&str]| lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+    // 第 n 行（从 1 起）换成 line
+    let replaced = |n: usize, line: &'static str| {
+        let mut out = lines.to_vec();
+        out[n - 1] = line;
+        text(&out)
+    };
+    // 在第 n 行之后插入 line
+    let inserted = |n: usize, line: &'static str| {
+        let mut out = lines.to_vec();
+        out.insert(n, line);
+        text(&out)
+    };
+
+    // 正对照：孔坐标、R 增量与 G85 两端都是 8 位
+    let file = source("fw.drl", text(&lines).as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    no_format_diagnostic(&diags);
+    assert_eq!(*known(&doc.format), mm_tz(4, 4));
+    assert_eq!(
+        points(&doc),
+        [
+            pt(12_500_000, 25_000_000),
+            pt(13_500_000, 25_000_000),
+            pt(14_500_000, 25_000_000)
+        ]
+    );
+    assert_eq!(doc.counts[&1].hits, 3);
+    assert_eq!(doc.counts[&1].slots, 1);
+    full_width_provenance(
+        &doc,
+        "zeros=not declared; full width: every coordinate without a decimal point has all 8 digits of 4:4",
+    );
+
+    // (a) 孔坐标不满位；(b) R 增量不满位；(c) G85 终点不满位；(d) 无法解析的坐标行
+    zeros_undeclared(&replaced(7, "X0125000Y00250000"));
+    zeros_undeclared(&replaced(8, "R02X0010000"));
+    zeros_undeclared(&replaced(9, "X00300000Y00250000G85X0310000Y00250000"));
+    zeros_undeclared(&inserted(7, "X00125000Y"));
+    // (e) 没有位数声明
+    let mut missing = lines.to_vec();
+    missing.remove(1);
+    let file = source("fw.drl", text(&missing).as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing zero suppression, digits"),
+        "{}",
+        diag.message
+    );
+    assert!(!diag.message.contains("missing unit"));
+    assert!(doc.format.is_blocked());
+    assert!(doc.format_provenance.is_empty());
+    // (f) 单位冲突
+    let file = source("fw.drl", inserted(3, "INCH").as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    only(&diags, "excellon_format_conflict");
+    assert!(doc.format.is_blocked());
+    // (g) 位数冲突
+    let (doc, diags) = run(&excellon("suffix-file-format-conflict.drl"), &[]);
+    only(&diags, "excellon_format_conflict");
+    assert!(doc.format.is_blocked());
+}
+
+#[test]
+fn decimal_garbage_breaks_full_width_exemption() {
+    zeros_undeclared(
+        "M48\n;FILE_FORMAT=4:4\nMETRIC\nT1C0.8000\n%\nT1\nX00125000Y00250000\nX1.2.3Y00250000\nM30\n",
+    );
+}
+
+#[test]
+fn designspark_c_width_never_fills_chosen() {
+    // D-6：刀具 C 值的字段宽度不是位数声明
+    let file = source(
+        "ds.drl",
+        b"M48\nINCH\nT1C000.02500\n%\nT1\nX012500Y012500\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(diag.chosen.is_none());
+    assert!(doc.format.is_blocked());
+}
+
+#[test]
+fn short_strings_never_support_a_candidate() {
+    let file = source(
+        "short.drl",
+        b"M48\nINCH,TZ\nT01C.012\n%\nT01\nX125000Y35000\nX12500Y3500\nX125Y35\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        ["inch,tz,2:4", "inch,tz,2:5", "inch,tz,2:6"]
+    );
+    assert!(diag
+        .candidates
+        .iter()
+        .all(|c| c.evidence.iter().all(|e| e.stance != Stance::Supports)));
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
+}
+
+#[test]
+fn seven_digit_no_unit_candidates() {
+    let file = source(
+        "seven.drl",
+        b"M48\nT01C.010\n%\nT01\nX1125000Y2250000\nX1500000Y2250000\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        [
+            "inch,tz,2:5",
+            "inch,tz,2:6",
+            "metric,tz,4:4",
+            "metric,lz,4:4",
+            "metric,tz,2:5"
+        ]
+    );
+    assert_eq!(
+        diag.candidates
+            .iter()
+            .map(|c| c.confidence)
+            .collect::<Vec<_>>(),
+        [
+            Confidence::Medium,
+            Confidence::Low,
+            Confidence::Low,
+            Confidence::Low,
+            Confidence::Medium
+        ]
+    );
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
+}
+
+#[test]
+fn bare_inch_seven_digits_keeps_recommendation() {
+    let (_, diags) = run(&excellon("allegro-repeat-fixed.drl"), &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    let recommended: Vec<&Candidate> = diag.candidates.iter().filter(|c| c.recommended).collect();
+    assert_eq!(recommended.len(), 1, "{:?}", diag.candidates);
+    assert_eq!(reading(recommended[0]), "inch,tz,2:5");
+    assert_eq!(recommended[0].confidence, Confidence::Medium);
 }
 
 #[test]
@@ -963,7 +1254,7 @@ fn chosen_never_from_hint_or_geometry() {
         .filter(|name| name.ends_with(".drl"))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 18);
+    assert_eq!(names.len(), 21);
     let mut files: Vec<SourceFile> = names.iter().map(|name| excellon(name)).collect();
     files.push(fixture(HEADLESS));
     let nc_param = source(

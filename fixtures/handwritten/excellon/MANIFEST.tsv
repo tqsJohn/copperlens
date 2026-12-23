@@ -2,8 +2,11 @@ path	origin	license	sha256	generator	notes
 allegro-m00-no-toolchange.drl	handwritten	MIT	fd9a153e781c95dc53476392821d3b450d66d92634cfe49d2a2ab2f8bb13f729	-	PITFALLS E5/E10/E12: Allegro-style ;LEADER and Holesize comments, M00 sections without tool changes
 allegro-repeat-fixed.drl	handwritten	MIT	3fbb31989571801dce95fff91eb32e7f706095d32af334eb47a4e2a5afc9fead	-	Allegro-style bare INCH, 7-digit full-width coordinates, T-prefixed Holesize, R repeats with X-only and Y-only increments, R right after a tool change
 allegro-repeat-tz.drl	handwritten	MIT	5e0c69241360e06fafcff47a15127570a549be5e529040606da78e6e6bddbb90	-	Allegro-style INCH,TZ without digits, short TZ coordinates and R increments
+altium-full-width.drl	handwritten	MIT	769e682ea39f040005434f0fc31bd6ee8232dfabe91c6b7c0169f8783fad4e77	-	;FILE_FORMAT=4:4 + METRIC without zero suppression, every coordinate 8 digits including a route
 altium-lz-file-format.drl	handwritten	MIT	9ab5d8829e3518a442202d7ea230e5ac9d7c36b83bb4398330ed6ad62fac98cc	-	PITFALLS E2/E8: Altium-style METRIC,LZ with ;FILE_FORMAT=4:4; X0185225 decodes to 185.225 mm
+altium-not-full-width.drl	handwritten	MIT	42249b1b7e61f7fe9e91c42d99323d03f006eccf24eaf3ababc69cb8f2a6e45f	-	;FILE_FORMAT=4:4 + METRIC without zero suppression, one 7-digit coordinate (stays undeclared)
 altium-type-sections.drl	handwritten	MIT	0f8f8e13c301ccd027dea6873a536e513190e89a9cebe284936a07f97a038211	-	PITFALLS E10: Altium-style ;TYPE=PLATED and ;TYPE=NON_PLATED sections in one file
+diptrace-full-width.drl	handwritten	MIT	85ce7282d87c0b02b8ce44146a8b2f2abe12999cabef3bba293dfb37a88be535	-	METRIC,0000.00 without zero suppression, every coordinate 6 digits
 eagle-tz-suffix.drl	handwritten	MIT	91ae33d3bfe0d446e5c0f508235c10b5bd9eb181229677285e41b7ff2cce112a	-	PITFALLS E8/E12: Eagle-style METRIC,TZ,000.000 suffix and ;GenerationSoftware...*% header comment
 ici-incremental.drl	handwritten	MIT	7a0e6542baba96693a9ef5cfc3ce523886c8b3fa057f83aed72f6b819b439525	-	PITFALLS E11: ICI,ON incremental X1 steps on a 2:6 inch grid, accumulated before conversion
 inch-only-header.drl	handwritten	MIT	2cc3a9d4d0006f7dd5f33f1019808f829409288293e7b5874d5376e2e815af32	-	PITFALLS E3: bare INCH without zeros or digits; no implicit 2.4, expected excellon_format_undeclared

@@ -178,6 +178,9 @@ impl<'a> Scanner<'a, '_> {
                 } => self.tool_def(number, diameter, true, pos),
                 StmtKind::Unknown => self.unknown(code, pos),
                 kind => {
+                    if matches!(kind, StmtKind::Untrusted("R")) {
+                        self.out.digits.undecodable.get_or_insert(pos);
+                    }
                     if let StmtKind::Coord(coord) = &kind {
                         for text in coord.numbers() {
                             self.out.digits.add(text, pos);
@@ -258,6 +261,9 @@ impl<'a> Scanner<'a, '_> {
     }
 
     fn unknown(&mut self, code: &[u8], pos: SrcPos) {
+        if coordinate_like(code) {
+            self.out.digits.undecodable.get_or_insert(pos);
+        }
         let key = command_key(code);
         if self.unknown.len() >= DIAG_PER_CODE_MAX && !self.unknown.contains_key(&key) {
             self.unknown_overflow.get_or_insert((pos, 0)).1 += 1;
@@ -577,6 +583,23 @@ fn holesize(text: &[u8]) -> Option<(u32, Plating)> {
     }
     let tool: u32 = tool.parse().ok().filter(|&n| n != 0)?;
     Some((tool, found?))
+}
+
+/// 形如坐标的行：以 X / Y / R 开头，或以 G0–G3（1–2 位数字，其后不再是数字）开头。这样的行无法解析时，
+/// 其中的数字串无法计入位数分布（D-1 不按满位豁免）。
+fn coordinate_like(code: &[u8]) -> bool {
+    match code {
+        [b'X' | b'Y' | b'R', ..] => true,
+        [b'G', rest @ ..] => {
+            let len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            (1..=2).contains(&len)
+                && rest[..len]
+                    .iter()
+                    .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0'))
+                    <= 3
+        }
+        _ => false,
+    }
 }
 
 /// 未知命令的归并键：逗号之前的部分；以字母 + 数字开头时只取到数字结束（`G04X1` → `G04`）。
