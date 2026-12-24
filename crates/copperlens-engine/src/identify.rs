@@ -383,12 +383,9 @@ fn identify_one(
         .first()
         .is_some_and(|c| c.source == Source::NamingRule);
     let allowed = issue.and_then(|i| i.allows_name).filter(|_| by_name);
-    let Some(first) = claims.first().filter(|_| allowed != Some(false)) else {
-        diags.push(unknown_diag(
-            path,
-            input.format,
-            input.header_issue.as_ref(),
-        ));
+    let contradicted = allowed == Some(false);
+    let Some(first) = claims.first().filter(|_| !contradicted) else {
+        diags.push(unknown_diag(path, input.format, issue, contradicted));
         return LayerIdentity {
             role: ResultValue::Known(LayerRole::Unknown),
             copper_index: None,
@@ -764,17 +761,31 @@ fn blocking_ids(diags: &[Diagnostic], output: &str) -> Vec<DiagId> {
         .collect()
 }
 
-fn unknown_diag(path: &str, format: FormatKind, issue: Option<&HeaderIssue>) -> Diagnostic {
+/// contradicted：因文件头写明的内容与文件名矛盾而没有采用文件名。
+fn unknown_diag(
+    path: &str,
+    format: FormatKind,
+    issue: Option<&HeaderIssue>,
+    contradicted: bool,
+) -> Diagnostic {
     let examples: &[&str] = match format {
         FormatKind::Gerber => &GERBER_EXAMPLES,
         FormatKind::Excellon => &EXCELLON_EXAMPLES,
         FormatKind::GbrJob => &[],
     };
     let (message, span) = match issue {
-        Some(issue) => (
-            format!("{}; declare the layer with layer_role", issue.reason),
-            issue.span.clone(),
-        ),
+        Some(issue) => {
+            let mut reason = issue.reason.to_owned();
+            if contradicted {
+                reason.push_str(
+                    "; the content stated in the file header does not match the file name",
+                );
+            }
+            (
+                format!("{reason}; declare the layer with layer_role"),
+                issue.span.clone(),
+            )
+        }
         None => (
             "no X2 attribute, gbrjob entry or file name rule identifies the layer role".to_owned(),
             file_span(path),

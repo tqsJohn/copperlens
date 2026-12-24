@@ -108,7 +108,8 @@ pub(crate) fn classify(header: &GerberHeader) -> Option<HeaderMatch> {
 }
 
 /// 文件头是 Allegro 的，但 [`crate::classify_header`] 不能确定角色时，文件名给出的角色 role 能否采用：
-/// None 为不是 Allegro；Some(false) 为读出的内容与 role 矛盾，或铜与其他内容混在一起。
+/// None 为不是 Allegro；Some(false) 为读出的内容与 role 矛盾，或铜与其他内容混在一起。没有 ETCH 而写明阻焊、
+/// 钢网、丝印或装配的底片不是铜层，与铜的 role 矛盾。
 ///
 /// 只看能读出的 `Layer` 行，记录不完整或不是正片时同样判断。
 pub fn allows_name(header: &GerberHeader, role: LayerRole) -> Option<bool> {
@@ -120,7 +121,10 @@ pub fn allows_name(header: &GerberHeader, role: LayerRole) -> Option<bool> {
         HeaderMatch::Found { found, .. } => {
             found.role == role || (found.role, role) == (LayerRole::Profile, LayerRole::Other)
         }
-        HeaderMatch::Undecided { .. } => etch(&contents).is_none(),
+        HeaderMatch::Undecided { .. } => {
+            let other_function = |c: &Content<'_>| c.function().is_some() || c.is_assembly();
+            etch(&contents).is_none() && !(role.is_copper() && contents.iter().any(other_function))
+        }
     };
     let drawing = matches!(role, LayerRole::Profile | LayerRole::Other);
     Some(agrees && !(drawing && mixed_outline(header)))

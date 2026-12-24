@@ -1091,13 +1091,22 @@ fn allegro_name_compatibility() {
     const MASK: &str = "PIN/SOLDERMASK_TOP";
     const PASTE: &str = "PIN/PASTEMASK_TOP";
     const KEEPOUT: &str = "ROUTE KEEPOUT/ALL";
-    let rows: [(&[&str], &str, LayerRole, bool); 16] = [
+    const LEGEND: &str = "REF DES/SILKSCREEN_TOP";
+    const ASSEMBLY: &str = "PACKAGE GEOMETRY/ASSEMBLY_TOP";
+    let rows: [(&[&str], &str, LayerRole, bool); 23] = [
         (&["ETCH/TOP", "ETCH/BOTTOM"], "Positive", CopperTop, false),
         (&["ETCH/TOP"], "Negative", CopperTop, true),
         (&["ETCH/TOP"], "Negative", CopperBottom, false),
         (&["ETCH/L2"], "Negative", CopperInner, true),
         (&[], "Positive", CopperTop, true),
         (&["PIN/TOP"], "Positive", CopperTop, true),
+        (&[KEEPOUT], "Positive", CopperTop, true),
+        (&[MASK, PASTE], "Positive", CopperTop, false),
+        (&["PIN/TOP", MASK, PASTE], "Positive", CopperBottom, false),
+        (&[MASK, LEGEND], "Negative", CopperInner, false),
+        (&["PIN/TOP", ASSEMBLY], "Positive", CopperTop, false),
+        (&["PIN/TOP", ASSEMBLY], "Positive", Other, true),
+        (&[MASK, ASSEMBLY], "Positive", SoldermaskTop, true),
         (&[MASK, PASTE], "Positive", SoldermaskTop, true),
         (&[OUTLINE, MASK, PASTE], "Positive", SoldermaskTop, true),
         (&[MASK], "Negative", SoldermaskBottom, false),

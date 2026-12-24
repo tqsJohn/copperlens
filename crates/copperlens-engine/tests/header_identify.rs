@@ -301,6 +301,7 @@ fn assert_undecided(out: &Value, name: &str, row: &str) {
     let diag = unknown_diag(out, name);
     let message = diag["message"].as_str().expect("message");
     assert_ne!(message, NO_SOURCE, "{row}");
+    assert!(!message.contains(NAME_CONTRADICTED), "{row}: {message}");
     assert!(
         message.ends_with("; declare the layer with layer_role"),
         "{row}: {message}"
@@ -907,13 +908,18 @@ fn designspark_outline_with_settled_duplicates() {
     assert_eq!(copper_count(&out), 2);
 }
 
-/// 文件头与文件名矛盾：name 的角色未知，layer_role_unknown 的消息含 reason 并指向文件头注释。
+/// 因文件头与文件名矛盾而不采用文件名时，layer_role_unknown 的说明。
+const NAME_CONTRADICTED: &str =
+    "the content stated in the file header does not match the file name";
+
+/// 文件头与文件名矛盾：name 的角色未知，layer_role_unknown 的消息含 reason 与矛盾的说明，并指向文件头注释。
 fn assert_name_rejected(out: &Value, name: &str, reason: &str, row: &str) {
     assert_eq!(out["status"], "blocked", "{row}");
     assert_eq!(layer(out, name)["role"], "unknown", "{row}");
     let diag = unknown_diag(out, name);
     let message = diag["message"].as_str().expect("message");
     assert!(message.contains(reason), "{row}: {message}");
+    assert!(message.contains(NAME_CONTRADICTED), "{row}: {message}");
     assert_ne!(diag["spans"][0]["byte_end"], 0, "{row}");
 }
 
@@ -945,6 +951,33 @@ fn allegro_film_contradicting_its_file_name() {
     assert_name_rejected(&out, "b.GTL", "combines a copper layer", "no other copper");
     assert_eq!(copper_count(&out), &Value::Null);
     assert_eq!(diags(&out, "layer_copper_missing").len(), 1);
+}
+
+/// 底片没有 ETCH，写明的是多种阻焊、钢网、丝印或装配，而文件名是铜层：同样矛盾。
+#[test]
+fn allegro_film_without_etch_named_as_copper() {
+    let masks = allegro_head(&["PIN/SOLDERMASK_TOP", "PIN/SOLDERMASK_BOTTOM"]);
+    let paste_and_legend = allegro_head(&[
+        "PIN/TOP",
+        "PIN/PASTEMASK_BOTTOM",
+        "REF DES/SILKSCREEN_BOTTOM",
+    ]);
+    let assembly = allegro_head(&["PIN/TOP", "PACKAGE GEOMETRY/ASSEMBLY_TOP"]);
+    for (row, name, head, reason) in [
+        ("both masks", "b.GTL", &masks, "combines several mask"),
+        (
+            "paste and legend",
+            "b.GBL",
+            &paste_and_legend,
+            "combines several mask",
+        ),
+        ("assembly", "b.GTL", &assembly, "contains pads"),
+    ] {
+        let film = gerber(head, &pad(3, 5));
+        let out = inspect(&outlined(edited(protel_board(), name, |_| film.clone())));
+        assert_name_rejected(&out, name, reason, row);
+        assert_stack_open(&out, &[name], row);
+    }
 }
 
 /// X2 声明的铜层已经齐全，而文件名为铜层的底片与文件头矛盾：不能当作无关的文件，叠层仍为 null。
