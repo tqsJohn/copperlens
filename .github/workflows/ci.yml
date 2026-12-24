@@ -31,6 +31,8 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # corpus_validation 测试目标只在该 feature 下编译；不需要语料，所以不放在 corpus 作业
+      - run: cargo clippy -p copperlens --all-targets --features corpus-validation --locked -- -D warnings
 
   test:
     name: test
@@ -202,13 +204,12 @@ jobs:
   # 板文件只拉到 gitignored 缓存；不缓存语料、不上传 CI 产物（share-alike 再分发风险）；wall time 只作度量
   corpus:
     name: corpus
-    timeout-minutes: 30
+    # 40 块板与 3 组版本对，本机全量 1199.7 s，CI 估 19–21 分钟；45 分钟可容纳一块板 4 条命令各挂满
+    # 300 s（约 20 分钟）后仍输出 CORPUS-SUMMARY（ISS-20261222-001）
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: clippy
       - run: bash scripts/fixtures/fetch-corpus.sh
-      - run: cargo clippy -p copperlens --all-targets --features corpus-validation --locked -- -D warnings
       - run: cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture
