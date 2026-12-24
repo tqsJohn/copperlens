@@ -1,10 +1,133 @@
-board	check	issue	reason
-altium-fpd-linkiii-raspberry-hw	fact:min_annular_ring	ISS-20261219-006	Gerber 格式钻孔层未计入 annular_ring，not_applicable
-easyeda-dagor-brushless-controller	fact:copper_area_top	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null
-easyeda-dagor-brushless-controller	fact:copper_area_inner1	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null
-easyeda-dagor-brushless-controller	fact:copper_area_inner2	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null
-easyeda-dagor-brushless-controller	fact:copper_area_bottom	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null
-easyeda-dagor-brushless-controller	fact:min_spacing_top	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null
-easyeda-dagor-brushless-controller	fact:min_spacing_inner1	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null
-easyeda-dagor-brushless-controller	fact:min_spacing_inner2	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null
-easyeda-dagor-brushless-controller	fact:min_spacing_bottom	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null
+board	check	issue	reason	observed
+allegro-beagleplay	fact:copper_area_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/L8_bottom.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagleplay	fact:copper_area_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/L3.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagleplay	fact:copper_area_top	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/L1_top.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagleplay	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+allegro-beagleplay	fact:min_line_width_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/L8_bottom.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagleplay	fact:min_line_width_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/L3.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagleplay	fact:min_line_width_top	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/L1_top.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagleplay	fact:min_spacing_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/L3.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagleplay	fact:min_spacing_inner4	ISS-20261224-016	平面层 min_spacing 在同一 region 内取到 0（uncertain）	value=0
+allegro-beagleplay	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beagleplay	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beagleplay	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared gerber_arc_tiny_chord layer_outline_missing]
+allegro-beaglev-ahead	fact:copper_area_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art10.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner1	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art02.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art03.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner3	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art04.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner4	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art05.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner5	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art06.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner6	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art07.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner7	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art08.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_inner8	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art09.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:copper_area_top	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art01.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+allegro-beaglev-ahead	fact:min_line_width_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art10.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_line_width_inner6	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art07.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_line_width_inner7	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art08.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_line_width_inner8	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art09.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_spacing_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art10.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_spacing_inner1	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art02.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_spacing_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art03.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_spacing_inner3	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art04.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_spacing_inner4	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art05.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_spacing_inner5	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art06.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:min_spacing_top	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/art01.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beaglev-ahead	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beaglev-ahead	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beaglev-ahead	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared gerber_arc_tiny_chord layer_outline_missing]
+allegro-beaglev-fire	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+allegro-beaglev-fire	fact:min_spacing_inner6	ISS-20261224-016	平面层 min_spacing 在同一 region 内取到 0（uncertain）	value=0
+allegro-beaglev-fire	fact:min_spacing_inner7	ISS-20261224-016	平面层 min_spacing 在同一 region 内取到 0（uncertain）	value=0
+allegro-beaglev-fire	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beaglev-fire	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beaglev-fire	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared layer_outline_missing]
+allegro-beagley-ai	fact:copper_area_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/14_L14_SOLD.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:copper_area_inner10	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/11_L11_GND3.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:copper_area_inner11	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/12_L12_SIG4.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:copper_area_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/03_L03_SIG1.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:copper_area_inner4	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/05_L05_SIG2.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:copper_area_inner6	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/07_L07_PWR2.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:copper_area_inner9	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/10_L10_SIG3.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:copper_area_top	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/01_L01_COMP.art" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+allegro-beagley-ai	fact:min_line_width_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/14_L14_SOLD.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_line_width_inner10	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/11_L11_GND3.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_line_width_inner11	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/12_L12_SIG4.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_line_width_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/03_L03_SIG1.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_line_width_inner4	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/05_L05_SIG2.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_line_width_inner6	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/07_L07_PWR2.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_line_width_inner9	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/10_L10_SIG3.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_line_width_top	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/01_L01_COMP.art" /min_width [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_spacing_inner10	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/11_L11_GND3.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_spacing_inner11	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/12_L12_SIG4.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_spacing_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/03_L03_SIG1.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_spacing_inner4	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/05_L05_SIG2.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_spacing_inner6	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/07_L07_PWR2.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:min_spacing_inner9	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/10_L10_SIG3.art" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+allegro-beagley-ai	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beagley-ai	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-beagley-ai	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared gerber_arc_tiny_chord layer_outline_missing]
+allegro-cm4-sata	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+allegro-cm4-sata	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-cm4-sata	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+allegro-cm4-sata	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared gerber_deprecated_nondefault layer_outline_missing]
+allegro-netduino3	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+allegro-netduino3	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
+allegro-quad-vio	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+allegro-quad-vio	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
+altium-fpd-linkiii-raspberry-hw	fact:min_annular_ring	ISS-20261219-006	Gerber 格式钻孔层未计入 annular_ring，not_applicable	not_applicable no_measured_holes /data/annular_ring/plated
+altium-oak-dm3370	fact:min_spacing_inner4	ISS-20261224-017	点值偏差超出语料容差	value=88959
+altium-oak-dm3370	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=10
+circuitmaker-helium-h2st	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=5
+designspark-opet	fact:copper_area_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Bottom Copper.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-opet	fact:copper_area_inner1	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Inner 1 Top.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-opet	fact:copper_area_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Inner 2 Bot.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-opet	fact:min_annular_ring	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) /data/annular_ring/plated [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-opet	fact:min_spacing_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Bottom Copper.gbr" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-opet	fact:min_spacing_inner1	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Inner 1 Top.gbr" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-opet	fact:min_spacing_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Inner 2 Bot.gbr" /min_spacing [gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-opet	l1:inspect:blocked	ISS-20261224-011	inspect blocked，阻断诊断见 observed	status is "blocked" [gerber_arc_tiny_chord]
+designspark-that-base	fact:copper_area_bottom	ISS-20261224-012	圆弧省略 I 或 J，层几何阻断	blocked (null) measure layer "board.zip!/ANATHING-BASE_OSH - Bottom Copper.gbr" /copper_area [gerber_arc_center_unresolved gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-that-base	fact:copper_area_top	ISS-20261224-012	圆弧省略 I 或 J，层几何阻断	blocked (null) measure layer "board.zip!/ANATHING-BASE_OSH - Top Copper.gbr" /copper_area [gerber_arc_center_unresolved measure_layer_geometry_blocked]
+designspark-that-base	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+designspark-that-base	fact:min_line_width_bottom	ISS-20261224-012	圆弧省略 I 或 J，层几何阻断	blocked (null) measure layer "board.zip!/ANATHING-BASE_OSH - Bottom Copper.gbr" /min_width [gerber_arc_center_unresolved gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-that-base	fact:min_line_width_top	ISS-20261224-012	圆弧省略 I 或 J，层几何阻断	blocked (null) measure layer "board.zip!/ANATHING-BASE_OSH - Top Copper.gbr" /min_width [gerber_arc_center_unresolved measure_layer_geometry_blocked]
+designspark-that-base	fact:min_spacing_bottom	ISS-20261224-012	圆弧省略 I 或 J，层几何阻断	blocked (null) measure layer "board.zip!/ANATHING-BASE_OSH - Bottom Copper.gbr" /min_spacing [gerber_arc_center_unresolved gerber_arc_tiny_chord measure_layer_geometry_blocked]
+designspark-that-base	fact:min_spacing_top	ISS-20261224-012	圆弧省略 I 或 J，层几何阻断	blocked (null) measure layer "board.zip!/ANATHING-BASE_OSH - Top Copper.gbr" /min_spacing [gerber_arc_center_unresolved measure_layer_geometry_blocked]
+designspark-that-base	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+designspark-that-base	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+designspark-that-base	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=15
+designspark-that-base	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared gerber_arc_center_unresolved gerber_arc_tiny_chord layer_outline_missing]
+diptrace-sandbox-fxcore	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+diptrace-sandbox-fxcore	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
+diptrace-tsunami	fact:copper_area_inner1	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	guard expected exactly one inspect layer with role copper_inner and copper_index 2, found 0
+diptrace-tsunami	fact:copper_area_inner2	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	value=3543437830
+diptrace-tsunami	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+diptrace-tsunami	fact:min_spacing_inner1	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	guard expected exactly one inspect layer with role copper_inner and copper_index 2, found 0
+diptrace-tsunami	fact:min_spacing_inner2	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	value=160069
+diptrace-tsunami	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
+easyeda-dagor-brushless-controller	fact:copper_area_bottom	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null	blocked (null) measure layer "board.zip!/Gerber_BottomLayer.GBL" /copper_area [geom_region_invalid]
+easyeda-dagor-brushless-controller	fact:copper_area_inner1	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null	blocked (null) measure layer "board.zip!/Gerber_InnerLayer1.G1" /copper_area [geom_region_invalid]
+easyeda-dagor-brushless-controller	fact:copper_area_inner2	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null	blocked (null) measure layer "board.zip!/Gerber_InnerLayer2.G2" /copper_area [geom_region_invalid]
+easyeda-dagor-brushless-controller	fact:copper_area_top	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null	blocked (null) measure layer "board.zip!/Gerber_TopLayer.GTL" /copper_area [geom_region_invalid]
+easyeda-dagor-brushless-controller	fact:min_spacing_bottom	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null	blocked (null) measure layer "board.zip!/Gerber_BottomLayer.GBL" /min_spacing [geom_region_invalid]
+easyeda-dagor-brushless-controller	fact:min_spacing_inner1	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null	blocked (null) measure layer "board.zip!/Gerber_InnerLayer1.G1" /min_spacing [geom_region_invalid]
+easyeda-dagor-brushless-controller	fact:min_spacing_inner2	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null	blocked (null) measure layer "board.zip!/Gerber_InnerLayer2.G2" /min_spacing [geom_region_invalid]
+easyeda-dagor-brushless-controller	fact:min_spacing_top	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null	blocked (null) measure layer "board.zip!/Gerber_TopLayer.GTL" /min_spacing [geom_region_invalid]
+kicad-esp32-poe-l1	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=6
+kicad-exace	fact:copper_area_top	ISS-20261224-017	点值偏差超出语料容差	value=184499796
+kicad-omodri-ecatexbrd	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=2
+kicad-omodri-udriver3	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=2
+kicad-ssl-control	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=4
+kicad-tef668x	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=6
+kicad-zynqpcb	fact:copper_area_bottom	ISS-20261224-019	单层工作量超预算，copper_area 为 null	blocked (null) measure layer "board.zip!/DFTBoard-BOTTOM.gbr" /copper_area [measure_work_budget_exceeded]
+kicad-zynqpcb	fact:copper_area_inner4	ISS-20261224-019	单层工作量超预算，copper_area 为 null	blocked (null) measure layer "board.zip!/DFTBoard-SIGNAL2.gbr" /copper_area [measure_work_budget_exceeded]
+kicad-zynqpcb	fact:copper_area_inner6	ISS-20261224-019	单层工作量超预算，copper_area 为 null	blocked (null) measure layer "board.zip!/DFTBoard-SIGNAL4.gbr" /copper_area [measure_work_budget_exceeded]
+kicad-zynqpcb	fact:copper_area_top	ISS-20261224-019	单层工作量超预算，copper_area 为 null	blocked (null) measure layer "board.zip!/DFTBoard-TOP_GND.gbr" /copper_area [measure_work_budget_exceeded]
+siemens-esp-moonlight	fact:copper_area_top	ISS-20261224-018	polygon 运算溢出（arithmetic_overflow），值为 null	blocked (null) measure layer "board.zip!/01_top.pho" /copper_area [arithmetic_overflow]
+siemens-esp-moonlight	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
+siemens-esp-moonlight	fact:min_spacing_top	ISS-20261224-018	polygon 运算溢出（arithmetic_overflow），值为 null	blocked (null) measure layer "board.zip!/01_top.pho" /min_spacing [arithmetic_overflow]
+siemens-esp-moonlight	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+siemens-esp-moonlight	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
+siemens-esp-moonlight	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared layer_outline_missing]

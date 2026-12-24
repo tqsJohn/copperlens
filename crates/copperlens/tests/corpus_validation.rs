@@ -17,9 +17,10 @@
 //! - L2：truth 事实按 FACTS / PAIR_FACTS 取自上述命令第 1 次输出（取不到值即该事实失败，不当 0）；无容差时
 //!   整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。measure 的 uncertain
 //!   只在 CORPUS-FACT 行标出，不影响判定。
-//! - known-defects：只能登记 `fact:<name>` 与 WAIVABLE_L1。登记的 L1 检查失败、登记的事实取不到值为
-//!   xfail（不失败）；事实取到值但与真值不符时，登记与否都失败；登记项通过为 xpass（失败，须删除该行），
-//!   登记的板或事实已不在语料中时失败。
+//! - known-defects：只能登记 `fact:<name>` 与 WAIVABLE_L1，第 5 列 observed 为失败的指纹：有值不符为
+//!   `value=<v>`；无值为原因原文，全部事实的 blocked 都附阻断它的诊断 code；L1 为失败消息。指纹逐字相等为
+//!   xfail（不失败），不等即失败；登记项通过为 xpass（失败，须删除该行），登记的板或事实已不在语料中时
+//!   失败。
 //!
 //! 运行：`cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture`
 
@@ -47,7 +48,7 @@ const REGISTRY_DIR: &str = "fixtures/external/copperlens-corpus";
 const FETCH_HINT: &str = "run bash scripts/fixtures/fetch-corpus.sh first";
 
 const PIN_HEADER: &str = "url\tcommit";
-const DEFECTS_HEADER: &str = "board\tcheck\tissue\treason";
+const DEFECTS_HEADER: &str = "board\tcheck\tissue\treason\tobserved";
 /// 可以登记到 known-defects.tsv 的 L1 检查；其余 L1 失败（超时、panic、退出码非 0、JSON 非法、ok 不为
 /// true、多次输出不一致、缺 PNG）一律不可豁免
 const WAIVABLE_L1: [&str; 5] = [
@@ -206,7 +207,7 @@ const fn copper(name: &'static str, layer: CopperLayer, metric: Metric) -> FactD
 }
 
 /// corpus manifest [facts] 的全部事实名（双向一致，未映射即 L0 硬失败）
-const FACTS: [FactDef; 26] = [
+const FACTS: [FactDef; 50] = [
     FactDef {
         name: "copper_layer_count",
         docs: &["inspect"],
@@ -262,12 +263,40 @@ const FACTS: [FactDef; 26] = [
     copper("copper_area_inner2", CopperLayer::Inner(2), Metric::Area),
     copper("copper_area_inner3", CopperLayer::Inner(3), Metric::Area),
     copper("copper_area_inner4", CopperLayer::Inner(4), Metric::Area),
+    copper("copper_area_inner5", CopperLayer::Inner(5), Metric::Area),
+    copper("copper_area_inner6", CopperLayer::Inner(6), Metric::Area),
+    copper("copper_area_inner7", CopperLayer::Inner(7), Metric::Area),
+    copper("copper_area_inner8", CopperLayer::Inner(8), Metric::Area),
+    copper("copper_area_inner9", CopperLayer::Inner(9), Metric::Area),
+    copper("copper_area_inner10", CopperLayer::Inner(10), Metric::Area),
+    copper("copper_area_inner11", CopperLayer::Inner(11), Metric::Area),
+    copper("copper_area_inner12", CopperLayer::Inner(12), Metric::Area),
     copper("min_spacing_top", CopperLayer::Top, Metric::Spacing),
     copper("min_spacing_bottom", CopperLayer::Bottom, Metric::Spacing),
     copper("min_spacing_inner1", CopperLayer::Inner(1), Metric::Spacing),
     copper("min_spacing_inner2", CopperLayer::Inner(2), Metric::Spacing),
     copper("min_spacing_inner3", CopperLayer::Inner(3), Metric::Spacing),
     copper("min_spacing_inner4", CopperLayer::Inner(4), Metric::Spacing),
+    copper("min_spacing_inner5", CopperLayer::Inner(5), Metric::Spacing),
+    copper("min_spacing_inner6", CopperLayer::Inner(6), Metric::Spacing),
+    copper("min_spacing_inner7", CopperLayer::Inner(7), Metric::Spacing),
+    copper("min_spacing_inner8", CopperLayer::Inner(8), Metric::Spacing),
+    copper("min_spacing_inner9", CopperLayer::Inner(9), Metric::Spacing),
+    copper(
+        "min_spacing_inner10",
+        CopperLayer::Inner(10),
+        Metric::Spacing,
+    ),
+    copper(
+        "min_spacing_inner11",
+        CopperLayer::Inner(11),
+        Metric::Spacing,
+    ),
+    copper(
+        "min_spacing_inner12",
+        CopperLayer::Inner(12),
+        Metric::Spacing,
+    ),
     copper("min_line_width_top", CopperLayer::Top, Metric::Width),
     copper("min_line_width_bottom", CopperLayer::Bottom, Metric::Width),
     copper(
@@ -288,6 +317,46 @@ const FACTS: [FactDef; 26] = [
     copper(
         "min_line_width_inner4",
         CopperLayer::Inner(4),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner5",
+        CopperLayer::Inner(5),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner6",
+        CopperLayer::Inner(6),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner7",
+        CopperLayer::Inner(7),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner8",
+        CopperLayer::Inner(8),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner9",
+        CopperLayer::Inner(9),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner10",
+        CopperLayer::Inner(10),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner11",
+        CopperLayer::Inner(11),
+        Metric::Width,
+    ),
+    copper(
+        "min_line_width_inner12",
+        CopperLayer::Inner(12),
         Metric::Width,
     ),
     FactDef {
@@ -479,7 +548,8 @@ struct Fact {
     tol: Option<Tol>,
 }
 
-/// known-defects.tsv 的一行；board 为板 id 或版本对 id（L0 保证两者不重名）；line 为文件物理行号（表头为第 1 行）
+/// known-defects.tsv 的一行；board 为板 id 或版本对 id（L0 保证两者不重名）；line 为文件物理行号（表头为第 1
+/// 行）；observed 为登记时该项失败的指纹
 #[derive(Debug)]
 struct Defect {
     line: usize,
@@ -487,6 +557,24 @@ struct Defect {
     check: String,
     issue: String,
     reason: String,
+    observed: String,
+}
+
+/// 一项失败的检查：detail 给人读；observed 是与 known-defects.tsv 第 5 列逐字比较的指纹
+struct Failed {
+    detail: String,
+    observed: String,
+}
+
+impl Failed {
+    /// 指纹即失败消息本身（L1 检查与取不到值的事实）
+    fn same(text: &str) -> Self {
+        let text = one_line(text);
+        Failed {
+            detail: text.clone(),
+            observed: text,
+        }
+    }
 }
 
 /// 从命令 JSON 取事实值失败的原因
@@ -518,7 +606,7 @@ impl fmt::Display for FactError {
     }
 }
 
-/// 一项检查的判定结果（检查是否失败 × 是否登记在 known-defects.tsv）
+/// 一项检查的判定结果（检查是否失败 × 是否登记在 known-defects.tsv 且指纹相等）
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Pass,
@@ -1000,23 +1088,47 @@ fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
         ("copper_area_inner2", "um2"),
         ("copper_area_inner3", "um2"),
         ("copper_area_inner4", "um2"),
+        ("copper_area_inner5", "um2"),
+        ("copper_area_inner6", "um2"),
+        ("copper_area_inner7", "um2"),
+        ("copper_area_inner8", "um2"),
+        ("copper_area_inner9", "um2"),
+        ("copper_area_inner10", "um2"),
+        ("copper_area_inner11", "um2"),
+        ("copper_area_inner12", "um2"),
         ("min_spacing_top", "nm"),
         ("min_spacing_bottom", "nm"),
         ("min_spacing_inner1", "nm"),
         ("min_spacing_inner2", "nm"),
         ("min_spacing_inner3", "nm"),
         ("min_spacing_inner4", "nm"),
+        ("min_spacing_inner5", "nm"),
+        ("min_spacing_inner6", "nm"),
+        ("min_spacing_inner7", "nm"),
+        ("min_spacing_inner8", "nm"),
+        ("min_spacing_inner9", "nm"),
+        ("min_spacing_inner10", "nm"),
+        ("min_spacing_inner11", "nm"),
+        ("min_spacing_inner12", "nm"),
         ("min_line_width_top", "nm"),
         ("min_line_width_bottom", "nm"),
         ("min_line_width_inner1", "nm"),
         ("min_line_width_inner2", "nm"),
         ("min_line_width_inner3", "nm"),
         ("min_line_width_inner4", "nm"),
+        ("min_line_width_inner5", "nm"),
+        ("min_line_width_inner6", "nm"),
+        ("min_line_width_inner7", "nm"),
+        ("min_line_width_inner8", "nm"),
+        ("min_line_width_inner9", "nm"),
+        ("min_line_width_inner10", "nm"),
+        ("min_line_width_inner11", "nm"),
+        ("min_line_width_inner12", "nm"),
         ("min_annular_ring", "nm"),
     ];
     assert_eq!(mapping(&all, &pair_all), Vec::<String>::new());
 
-    let stale = mapping(&all[..25], &pair_all);
+    let stale = mapping(&all[..49], &pair_all);
     assert!(
         stale.len() == 1 && stale[0].contains("min_annular_ring") && stale[0].contains("(stale)"),
         "{stale:?}"
@@ -1054,7 +1166,7 @@ fn facts_table_and_manifest_vocabulary_must_match_both_ways() {
     );
 
     assert_eq!(PAIR_FACTS.len(), 7);
-    assert_eq!(FACTS.len(), 26);
+    assert_eq!(FACTS.len(), 50);
     let mut names: Vec<&str> = FACTS.iter().map(|def| def.name).collect();
     names.sort_unstable();
     names.dedup();
@@ -1355,16 +1467,11 @@ fn meta_parser_reads_board_zip_sha256() {
     }
 }
 
-/// 6 层板的 inspect / measure 输出：每个 FACTS 事实都能取到值（单元测试用）
-fn six_layer_docs() -> Docs {
-    let copper = [
-        ("top.gbr", "copper_top", 1),
-        ("in1.gbr", "copper_inner", 2),
-        ("in2.gbr", "copper_inner", 3),
-        ("in3.gbr", "copper_inner", 4),
-        ("in4.gbr", "copper_inner", 5),
-        ("bottom.gbr", "copper_bottom", 6),
-    ];
+/// 14 层板的 inspect / measure 输出：每个 FACTS 事实都能取到值（单元测试用）
+fn fourteen_layer_docs() -> Docs {
+    let mut copper = vec![("top.gbr".to_owned(), "copper_top", 1)];
+    copper.extend((1..=12).map(|n| (format!("in{n}.gbr"), "copper_inner", n + 1)));
+    copper.push(("bottom.gbr".to_owned(), "copper_bottom", 14));
     let inspected: Vec<Value> = copper
         .iter()
         .map(|(path, role, index)| {
@@ -1389,9 +1496,9 @@ fn six_layer_docs() -> Docs {
             "files": [{"path": "a.gbr"}, {"path": "b.gbr"}, {"path": "c.drl"}],
             "layers": inspected,
             "board": {
-                "copper_layer_count": 6,
+                "copper_layer_count": 14,
                 "outline": {"source": "profile_layer", "width_nm": 1000, "height_nm": 2000},
-                "job": {"layer_number": 6},
+                "job": {"layer_number": 14},
                 "holes": {"total_hits": 10, "total_slots": 1, "counts_trusted": true}
             }
         }
@@ -1417,7 +1524,7 @@ fn extract_fact(name: &str, docs: &Docs) -> Result<Known, FactError> {
 #[test]
 fn fact_extraction_reports_missing_blocked_type_and_guard() {
     let value = |name: &str, docs: &Docs| extract_fact(name, docs).map(|known| known.value).ok();
-    let good = six_layer_docs();
+    let good = fourteen_layer_docs();
     for def in &FACTS {
         assert!(extract(def, &good).is_ok(), "{}", def.name);
     }
@@ -1427,7 +1534,10 @@ fn fact_extraction_reports_missing_blocked_type_and_guard() {
         value("copper_area_inner4", &good),
         Some(Value::from(5_000_000))
     );
-    assert_eq!(value("min_spacing_bottom", &good), Some(Value::from(6000)));
+    assert_eq!(
+        value("min_spacing_bottom", &good),
+        Some(Value::from(14_000))
+    );
     assert_eq!(
         value("min_line_width_inner1", &good),
         Some(Value::from(200))
@@ -1435,7 +1545,7 @@ fn fact_extraction_reports_missing_blocked_type_and_guard() {
     assert_eq!(value("min_annular_ring", &good), Some(Value::from(150_000)));
 
     let edit = |label: &'static str, pointer: &str, value: Value| {
-        let mut docs = six_layer_docs();
+        let mut docs = fourteen_layer_docs();
         *docs
             .get_mut(label)
             .and_then(|doc| doc.pointer_mut(pointer))
@@ -1635,6 +1745,160 @@ fn annular_ring_takes_the_smaller_plating_class() {
 }
 
 #[test]
+fn output_matches_treats_star_as_one_segment() {
+    for (pattern, output, expected) in [
+        ("board:board/outline", "board:board/outline", true),
+        (
+            "layer:board.zip!/*/min_spacing",
+            "layer:board.zip!/top.gbr/min_spacing",
+            true,
+        ),
+        ("board:board/*", "board:board/annular_ring/plated", false),
+        (
+            "layer:board.zip!/a.gbr/*",
+            "layer:board.zip!/b.gbr/copper_area",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            output_matches(pattern, output),
+            expected,
+            "{pattern} {output}"
+        );
+    }
+}
+
+#[test]
+fn blocked_facts_list_the_codes_behind_their_outputs() {
+    let error = |name: &str, docs: &Docs| {
+        extract_fact(name, docs)
+            .expect_err("extraction must fail")
+            .to_string()
+    };
+    let layer = |path: &str, role: &str| serde_json::json!({"path": path, "role": role});
+    let blocked =
+        |path: &str| serde_json::json!({"path": path, "copper_area": null, "min_spacing": null});
+    let (top, bottom) = ("board.zip!/top.gbr", "board.zip!/bottom.gbr");
+    let region = || {
+        diag(
+            "geom_region_invalid",
+            &format!("layer:{bottom}/copper_area"),
+            "",
+        )
+    };
+    let docs = Docs::from([
+        (
+            "inspect",
+            serde_json::json!({"data": {"layers": [layer(top, "copper_top"), layer(bottom, "copper_bottom")]}}),
+        ),
+        (
+            "measure",
+            serde_json::json!({
+                "data": {"layers": [blocked(top), blocked(bottom)]},
+                "diagnostics": [
+                    diag(
+                        "measure_layer_geometry_blocked",
+                        &format!("layer:{top}/copper_area"),
+                        "not computed (see gerber_arc_tiny_chord@board.zip!/top.gbr:20, gerber_arc_center_unresolved@board.zip!/top.gbr:10)"
+                    ),
+                    diag("gerber_fs_missing", &format!("layer:{top}/geometry"), ""),
+                    diag("measure_work_budget_exceeded", "layer:board.zip!/*/min_spacing", ""),
+                    region(),
+                    region()
+                ]
+            }),
+        ),
+    ]);
+    for (name, expected) in [
+        (
+            "copper_area_top",
+            "blocked (null) measure layer \"board.zip!/top.gbr\" /copper_area [gerber_arc_center_unresolved gerber_arc_tiny_chord gerber_fs_missing measure_layer_geometry_blocked]",
+        ),
+        (
+            "min_spacing_top",
+            "blocked (null) measure layer \"board.zip!/top.gbr\" /min_spacing [gerber_fs_missing measure_work_budget_exceeded]",
+        ),
+        (
+            "copper_area_bottom",
+            "blocked (null) measure layer \"board.zip!/bottom.gbr\" /copper_area [geom_region_invalid]",
+        ),
+        (
+            "min_spacing_bottom",
+            "blocked (null) measure layer \"board.zip!/bottom.gbr\" /min_spacing [measure_work_budget_exceeded]",
+        ),
+    ] {
+        assert_eq!(error(name, &docs), expected);
+    }
+
+    // 环宽：整项为 null 时附 code；两类都不适用时不附
+    let ring = |annular_ring: Value| {
+        let measure = serde_json::json!({
+            "data": {"annular_ring": annular_ring},
+            "diagnostics": [diag(
+                "measure_annular_drill_format_blocked",
+                "board:board/annular_ring",
+                "not computed (see excellon_format_undeclared@board.zip!/a.drl:0)"
+            )]
+        });
+        error("min_annular_ring", &Docs::from([("measure", measure)]))
+    };
+    assert_eq!(
+        ring(Value::Null),
+        "blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]"
+    );
+    let none = serde_json::json!({"not_applicable": "no_measured_holes"});
+    assert_eq!(
+        ring(serde_json::json!({"plated": none.clone(), "unknown_plating": none})),
+        "not_applicable no_measured_holes /data/annular_ring/plated"
+    );
+    // 诊断只登记在某一类上，该类为 null
+    let ring_class = |plated: Value, unknown_plating: Value, output: &str| {
+        let measure = serde_json::json!({
+            "data": {"annular_ring": {"plated": plated, "unknown_plating": unknown_plating}},
+            "diagnostics": [diag("measure_layer_geometry_blocked", output, "")]
+        });
+        extract_fact("min_annular_ring", &Docs::from([("measure", measure)]))
+            .expect_err("extraction must fail")
+            .to_string()
+    };
+    let known = serde_json::json!({"value": 150_000});
+    assert_eq!(
+        ring_class(
+            Value::Null,
+            known.clone(),
+            "board:board/annular_ring/plated"
+        ),
+        "blocked (null) /data/annular_ring/plated [measure_layer_geometry_blocked]"
+    );
+    assert_eq!(
+        ring_class(
+            known,
+            Value::Null,
+            "board:board/annular_ring/unknown_plating"
+        ),
+        "blocked (null) /data/annular_ring/unknown_plating [measure_layer_geometry_blocked]"
+    );
+
+    // 只有 Blocked 附 code；没有 code 时原样返回
+    let codes = BTreeSet::from(["a".to_owned()]);
+    for (error, codes, expected) in [
+        (FactError::Guard("g".to_owned()), codes.clone(), "guard g"),
+        (
+            FactError::NotApplicable("n".to_owned()),
+            codes,
+            "not_applicable n",
+        ),
+        (
+            FactError::Blocked("b".to_owned()),
+            BTreeSet::new(),
+            "blocked (null) b",
+        ),
+    ] {
+        assert_eq!(with_codes(error, codes).to_string(), expected);
+    }
+}
+
+#[test]
 fn mm2_converts_to_um2_only_on_whole_quanta() {
     let um2 = |mm2: Value| mm2_to_um2(&mm2).map_err(|e| e.to_string());
     assert_eq!(
@@ -1653,7 +1917,7 @@ fn mm2_converts_to_um2_only_on_whole_quanta() {
 
 #[test]
 fn uncertain_values_are_compared_and_flagged() {
-    let mut docs = six_layer_docs();
+    let mut docs = fourteen_layer_docs();
     let measure = docs.get_mut("measure").expect("measure doc");
     measure["data"]["layers"][0]["min_spacing"]["uncertain"] = Value::Bool(true);
     let fact = |expect: i64| Fact {
@@ -1671,7 +1935,7 @@ fn uncertain_values_are_compared_and_flagged() {
     let certain = extract_fact("min_spacing_bottom", &docs).expect("known value");
     assert_eq!(
         fact_line("unit-a", &fact(1000), Some(&certain), &Outcome::Fail),
-        "CORPUS-FACT unit-a min_spacing_top expect=1000 actual=6000 result=fail"
+        "CORPUS-FACT unit-a min_spacing_top expect=1000 actual=14000 result=fail"
     );
     assert_eq!(
         fact_line("unit-a", &fact(1000), None, &Outcome::XFail),
@@ -1759,8 +2023,8 @@ fn known_defects_parser_rejects_malformed_rows_and_unwaivable_checks() {
     };
     assert_eq!(parse_known_defects(&rows(&[])).map(|d| d.len()), Ok(0));
     let valid = parse_known_defects(&rows(&[
-        "kicad-a\tfact:outline_width\tISS-20261221-026\toutline is null",
-        "kicad-a\tl1:inspect:blocked\tISS-20261221-027\tinspect blocked",
+        "kicad-a\tfact:outline_width\tISS-20261221-026\toutline is null\tguard /data/board/outline/source missing",
+        "kicad-a\tl1:inspect:blocked\tISS-20261221-027\tinspect blocked\tstatus is \"blocked\" [layer_outline_missing]",
     ]))
     .expect("valid known-defects");
     assert_eq!(valid.len(), 2);
@@ -1770,37 +2034,46 @@ fn known_defects_parser_rejects_malformed_rows_and_unwaivable_checks() {
     assert_eq!(first.check, "fact:outline_width");
     assert_eq!(first.issue, "ISS-20261221-026");
     assert_eq!(first.reason, "outline is null");
+    assert_eq!(first.observed, "guard /data/board/outline/source missing");
     assert_eq!(valid[1].line, 3);
 
-    let row = |check: &str| format!("kicad-a\t{check}\tISS-20261221-026\tr");
+    let row = |check: &str| format!("kicad-a\t{check}\tISS-20261221-026\tr\to");
     let mut cases: Vec<(String, &str)> = vec![
         (
             format!("{DEFECTS_HEADER}\r\n"),
             "known-defects.tsv:1: carriage return",
         ),
         (
-            "board\tcheck\tissue\n".to_owned(),
+            "board\tcheck\tissue\treason\n".to_owned(),
             "known-defects.tsv:1: header",
         ),
         (
-            rows(&["kicad-a\tfact:file_count\tISS-20261221-026"]),
-            "known-defects.tsv:2: expected 4 tab-separated fields",
+            rows(&["kicad-a\tfact:file_count\tISS-20261221-026\tr"]),
+            "known-defects.tsv:2: expected 5 tab-separated fields, found 4",
         ),
         (
-            rows(&["kicad-a\tfact:file_count\tISS-20261221-026\t"]),
+            rows(&["kicad-a\tfact:file_count\tISS-20261221-026\tr\t"]),
             "known-defects.tsv:2: empty field",
         ),
         (
-            rows(&["Kicad-a\tfact:file_count\tISS-20261221-026\tr"]),
+            rows(&["Kicad-a\tfact:file_count\tISS-20261221-026\tr\to"]),
             "known-defects.tsv:2: board",
         ),
         (
-            rows(&["kicad-a\tfact:file_count\tISS-1\tr"]),
+            rows(&["kicad-a\tfact:file_count\tISS-1\tr\to"]),
             "known-defects.tsv:2: issue",
         ),
         (
-            rows(&["kicad-a\tfact:file_count\tiss-20261221-001\tr"]),
+            rows(&["kicad-a\tfact:file_count\tiss-20261221-001\tr\to"]),
             "known-defects.tsv:2: issue",
+        ),
+        (
+            rows(&["kicad-a\tfact:file_count\tISS-20261221-026\tr\tvalue=1  x"]),
+            "known-defects.tsv:2: observed",
+        ),
+        (
+            rows(&["kicad-a\tfact:file_count\tISS-20261221-026\tr\tvalue=1 "]),
+            "known-defects.tsv:2: observed",
         ),
         (
             rows(&[&row("fact:file_count"), &row("fact:file_count")]),
@@ -1838,12 +2111,12 @@ fn known_defects_parser_rejects_malformed_rows_and_unwaivable_checks() {
 fn known_defects_stale_rows_and_outcome_classification() {
     let defects = parse_known_defects(&format!(
         "{DEFECTS_HEADER}\n\
-         board-b\tfact:file_count\tISS-20261221-001\tr\n\
-         board-a\tfact:total_hits\tISS-20261221-002\tr\n\
-         board-a\tfact:file_count\tISS-20261221-003\tr\n\
-         board-a\tl1:inspect:blocked\tISS-20261221-004\tr\n\
-         unit-pair\tfact:drill_hits_added\tISS-20261221-005\tr\n\
-         unit-pair\tfact:file_count\tISS-20261221-006\tr\n"
+         board-b\tfact:file_count\tISS-20261221-001\tr\to\n\
+         board-a\tfact:total_hits\tISS-20261221-002\tr\to\n\
+         board-a\tfact:file_count\tISS-20261221-003\tr\to\n\
+         board-a\tl1:inspect:blocked\tISS-20261221-004\tr\to\n\
+         unit-pair\tfact:drill_hits_added\tISS-20261221-005\tr\to\n\
+         unit-pair\tfact:file_count\tISS-20261221-006\tr\to\n"
     ))
     .expect("valid known-defects");
     let facts = |name: &str| {
@@ -1866,23 +2139,23 @@ fn known_defects_stale_rows_and_outcome_classification() {
         ]
     );
 
-    assert_eq!(classify(false, false), Outcome::Pass);
-    assert_eq!(classify(true, false), Outcome::Fail);
-    assert_eq!(classify(true, true), Outcome::XFail);
-    assert_eq!(classify(false, true), Outcome::XPass);
+    for (observed, registered, outcome) in [
+        (None, None, Outcome::Pass),
+        (Some("a"), None, Outcome::Fail),
+        (Some("a"), Some("a"), Outcome::XFail),
+        (Some("a"), Some("b"), Outcome::Fail),
+        (None, Some("a"), Outcome::XPass),
+    ] {
+        assert_eq!(
+            classify(observed, registered),
+            outcome,
+            "{observed:?} {registered:?}"
+        );
+    }
 }
 
 #[test]
-fn registered_facts_only_waive_missing_values() {
-    let defects = parse_known_defects(&format!(
-        "{DEFECTS_HEADER}\nunit-a\tfact:file_count\tISS-20261221-026\tr\n"
-    ))
-    .expect("valid known-defects");
-    let registered: BTreeMap<(&str, &str), &Defect> = defects
-        .iter()
-        .map(|defect| ((defect.board.as_str(), defect.check.as_str()), defect))
-        .collect();
-    let unregistered = BTreeMap::new();
+fn registered_checks_waive_only_the_recorded_fingerprint() {
     let fact = Fact {
         name: "file_count".to_owned(),
         expect: Number::Int(3),
@@ -1896,57 +2169,84 @@ fn registered_facts_only_waive_missing_values() {
         })
     };
 
-    // (登记, 取值结果, 判定, xfail, xpass, failures, 阻断行的开头)
-    let mismatch = "CORPUS-FAIL unit-a fact:file_count expected 3, got 4";
-    for (is_registered, actual, outcome, counts, blocked) in [
-        (true, missing(), Outcome::XFail, (1, 0, 0), None),
-        (true, known(4), Outcome::Fail, (0, 0, 1), Some(mismatch)),
+    // (登记的 observed, 取值结果, 判定, (xfail, xpass, failures), 阻断的整行)
+    for (observed, actual, outcome, counts, blocked) in [
         (
-            true,
+            Some("missing /data/files"),
+            missing(),
+            Outcome::XFail,
+            (1, 0, 0),
+            None,
+        ),
+        (
+            Some("blocked (null) x [a]"),
+            Err(FactError::Blocked("x [a b]".to_owned())),
+            Outcome::Fail,
+            (0, 0, 1),
+            Some("CORPUS-FAIL unit-a fact:file_count blocked (null) x [a b]; registered as ISS-20261221-026 with observed blocked (null) x [a] (known-defects.tsv:2) | observed: blocked (null) x [a b]"),
+        ),
+        (Some("value=4"), known(4), Outcome::XFail, (1, 0, 0), None),
+        (
+            Some("value=4"),
+            known(5),
+            Outcome::Fail,
+            (0, 0, 1),
+            Some("CORPUS-FAIL unit-a fact:file_count expected 3, got 5; registered as ISS-20261221-026 with observed value=4 (known-defects.tsv:2) | observed: value=5"),
+        ),
+        (
+            Some("missing /data/files"),
+            known(4),
+            Outcome::Fail,
+            (0, 0, 1),
+            Some("CORPUS-FAIL unit-a fact:file_count expected 3, got 4; registered as ISS-20261221-026 with observed missing /data/files (known-defects.tsv:2) | observed: value=4"),
+        ),
+        (
+            Some("value=4"),
             known(3),
             Outcome::XPass,
             (0, 1, 0),
-            Some("CORPUS-XPASS unit-a fact:file_count ISS-20261221-026"),
+            Some("CORPUS-XPASS unit-a fact:file_count ISS-20261221-026 remove this row from known-defects.tsv"),
         ),
         (
-            false,
+            None,
             missing(),
             Outcome::Fail,
             (0, 0, 1),
-            Some("CORPUS-FAIL unit-a fact:file_count missing /data/files"),
+            Some("CORPUS-FAIL unit-a fact:file_count missing /data/files | observed: missing /data/files"),
         ),
-        (false, known(4), Outcome::Fail, (0, 0, 1), Some(mismatch)),
-        (false, known(3), Outcome::Pass, (0, 0, 0), None),
+        (
+            None,
+            known(4),
+            Outcome::Fail,
+            (0, 0, 1),
+            Some("CORPUS-FAIL unit-a fact:file_count expected 3, got 4 | observed: value=4"),
+        ),
+        (None, known(3), Outcome::Pass, (0, 0, 0), None),
     ] {
-        let case = format!("registered={is_registered} {actual:?}");
+        let case = format!("registered={observed:?} {actual:?}");
+        let rows = observed.map_or_else(String::new, |observed| {
+            format!("unit-a\tfact:file_count\tISS-20261221-026\tr\t{observed}\n")
+        });
+        let defects = parse_known_defects(&format!("{DEFECTS_HEADER}\n{rows}"))
+            .expect("valid known-defects");
+        let registry: BTreeMap<(&str, &str), &Defect> = defects
+            .iter()
+            .map(|defect| ((defect.board.as_str(), defect.check.as_str()), defect))
+            .collect();
         let mut blocking = Vec::new();
-        let registry = if is_registered {
-            &registered
-        } else {
-            &unregistered
-        };
-        let mut judge = Judge::new("unit-a", registry, &mut blocking);
-        let waiver = is_registered && outcome == Outcome::Fail;
+        let mut judge = Judge::new("unit-a", &registry, &mut blocking);
         assert_eq!(judge.fact(&fact, &actual), outcome, "{case}");
         assert!(judge.evaluated.contains("fact:file_count"), "{case}");
         let tally = &judge.tally;
         assert_eq!((tally.xfail, tally.xpass, tally.failures), counts, "{case}");
-        assert_eq!(blocking.len(), usize::from(blocked.is_some()), "{case}");
-        if let (Some(line), Some(prefix)) = (blocking.first(), blocked) {
-            assert!(line.starts_with(prefix), "{case}: {line}");
-            assert_eq!(
-                line.contains("registered as ISS-20261221-026"),
-                waiver,
-                "{case}: {line}"
-            );
-        }
+        assert_eq!(blocking, Vec::from_iter(blocked), "{case}");
     }
 }
 
 #[test]
 fn pair_inspect_failures_merge_into_one_verdict() {
     let defects = parse_known_defects(&format!(
-        "{DEFECTS_HEADER}\nunit-pair\tl1:inspect:blocked\tISS-20261221-026\tr\n"
+        "{DEFECTS_HEADER}\nunit-pair\tl1:inspect:blocked\tISS-20261221-026\tr\told: status is \"blocked\"\n"
     ))
     .expect("valid known-defects");
     let registered: BTreeMap<(&str, &str), &Defect> = defects
@@ -1978,8 +2278,21 @@ fn pair_inspect_failures_merge_into_one_verdict() {
     let xpass = "CORPUS-XPASS unit-pair l1:inspect:blocked ISS-20261221-026";
     for (is_registered, old, new, counts, blocked_lines) in [
         (true, blocked(), Vec::new(), (1, 0, 0), vec![]),
-        (true, Vec::new(), blocked(), (1, 0, 0), vec![]),
-        (true, blocked(), blocked(), (1, 0, 0), vec![]),
+        // 指纹含版本：登记的是旧版失败，新版失败即不等
+        (
+            true,
+            Vec::new(),
+            blocked(),
+            (0, 0, 1),
+            vec!["CORPUS-FAIL unit-pair l1:inspect:blocked new: status is \"blocked\"; registered as ISS-20261221-026 with observed old: status is \"blocked\" (known-defects.tsv:2) | observed: new: status is \"blocked\""],
+        ),
+        (
+            true,
+            blocked(),
+            blocked(),
+            (0, 0, 1),
+            vec!["CORPUS-FAIL unit-pair l1:inspect:blocked old: status is \"blocked\"; new: status is \"blocked\"; registered as ISS-20261221-026 with observed old: status is \"blocked\" (known-defects.tsv:2) | observed: old: status is \"blocked\"; new: status is \"blocked\""],
+        ),
         (
             false,
             blocked(),
@@ -2016,6 +2329,10 @@ fn pair_inspect_failures_merge_into_one_verdict() {
         assert_eq!(blocking.len(), blocked_lines.len(), "{case}: {blocking:?}");
         for (line, prefix) in blocking.iter().zip(blocked_lines) {
             assert!(line.starts_with(prefix), "{case}: {line}");
+            // 只有可登记的失败行末带指纹
+            let waivable = line.starts_with("CORPUS-FAIL unit-pair l1:inspect:blocked ")
+                && !line.contains(" unevaluated: ");
+            assert_eq!(line.contains(" | observed: "), waivable, "{case}: {line}");
         }
     }
 }
@@ -2030,8 +2347,8 @@ fn pair_docs() -> Docs {
     };
     let diff = serde_json::json!({"data": {
         "drill_pools": [
-            {"old_layers": ["old:p.drl"], "new_layers": ["new:p.drl"], "unchanged": 4},
-            {"old_layers": ["old:n.drl"], "new_layers": ["new:n.drl", "new:p.drl"], "unchanged": 1}
+            {"plating": "plated", "old_layers": ["old:p.drl"], "new_layers": ["new:p.drl"], "unchanged": 4},
+            {"plating": "non_plated", "old_layers": ["old:n.drl"], "new_layers": ["new:n.drl", "new:p.drl"], "unchanged": 1}
         ],
         "layer_rows": [
             {"path": "old:top.gbr", "total": 100, "unchanged": 0, "blocked": 0},
@@ -2044,11 +2361,13 @@ fn pair_docs() -> Docs {
             {
                 "status": "paired",
                 "key": {"role": "copper_top"},
+                "new": "new:top.gbr",
                 "xor": {"area_mm2": {"value": 11.062842}, "uncertain": false}
             },
             {
                 "status": "paired",
                 "key": {"role": "copper_bottom"},
+                "new": "new:bottom.gbr",
                 "xor": {"area_mm2": {"value": 0.0}, "uncertain": true}
             }
         ]
@@ -2216,6 +2535,119 @@ fn outline_delta_is_signed_and_requires_profile_layers() {
         value("outline_height_delta", &docs),
         Err("blocked (null) old and new: /data/board/outline".to_owned())
     );
+}
+
+/// 一条诊断（单元测试用）
+fn diag(code: &str, output: &str, message: &str) -> Value {
+    serde_json::json!({"code": code, "affected_outputs": [output], "message": message})
+}
+
+#[test]
+fn blocked_board_and_pair_facts_list_the_codes_behind_their_outputs() {
+    let error = |name: &str, docs: &Docs| {
+        extract_fact(name, docs)
+            .expect_err("extraction must fail")
+            .to_string()
+    };
+
+    // 铜层数：诊断登记在铜层数本身，或登记在 role 未定的层上
+    let count = |role: Value| {
+        let inspect = serde_json::json!({
+            "data": {
+                "board": {"copper_layer_count": null},
+                "layers": [{"path": "in1.gbr", "role": role}]
+            },
+            "diagnostics": [
+                diag("layer_stackup_order_unknown", "board:board/copper_layer_count", ""),
+                diag("layer_role_ambiguous", "layer:in1.gbr/role", ""),
+                diag("layer_outline_missing", "board:board/outline", "")
+            ]
+        });
+        error("copper_layer_count", &Docs::from([("inspect", inspect)]))
+    };
+    assert_eq!(
+        count(Value::from("copper_inner")),
+        "blocked (null) /data/board/copper_layer_count [layer_stackup_order_unknown]"
+    );
+    assert_eq!(
+        count(Value::Null),
+        "blocked (null) /data/board/copper_layer_count [layer_role_ambiguous layer_stackup_order_unknown]"
+    );
+
+    // 板框差：只查板框为 null 的版本；诊断登记在板框本身，或登记在 Profile 层的几何、图元上
+    let inspect = |outline: Value, code: &str, output: &str| {
+        serde_json::json!({
+            "data": {
+                "board": {"outline": outline},
+                "layers": [
+                    {"path": "edge.gbr", "role": "profile"},
+                    {"path": "top.gbr", "role": "copper_top"}
+                ]
+            },
+            "diagnostics": [
+                diag(code, output, ""),
+                diag("gerber_fs_missing", "layer:top.gbr/geometry", "")
+            ]
+        })
+    };
+    for (output, old_outline, expected) in [
+        (
+            "board:board/outline",
+            Value::from("known"),
+            "blocked (null) new: /data/board/outline [layer_outline_multiple]",
+        ),
+        (
+            "layer:edge.gbr/items",
+            Value::Null,
+            "blocked (null) old and new: /data/board/outline [gerber_arc_tiny_chord layer_outline_multiple]",
+        ),
+    ] {
+        let docs = Docs::from([
+            ("inspect-old", inspect(old_outline, "gerber_arc_tiny_chord", "layer:edge.gbr/geometry")),
+            ("inspect-new", inspect(Value::Null, "layer_outline_multiple", output)),
+        ]);
+        assert_eq!(error("outline_width_delta", &docs), expected);
+    }
+
+    // XOR 与钻孔池：同一份 diff 的诊断按输出名区分
+    let mut docs = pair_docs();
+    let diff = docs.get_mut("diff").expect("diff doc");
+    diff["data"]["layer_pairs"][0]["xor"] = Value::Null;
+    diff["data"]["layer_pairs"][1]["xor"] = Value::Null;
+    diff["data"]["drill_pools"][0]["unchanged"] = Value::Null;
+    diff["diagnostics"] = Value::from(vec![
+        diag(
+            "diff_xor_layer_blocked",
+            "layer:new:top.gbr/xor",
+            "not computed (see gerber_arc_tiny_chord@new:top.gbr:20)",
+        ),
+        diag(
+            "measure_work_budget_exceeded",
+            "layer:new:bottom.gbr/xor",
+            "",
+        ),
+        diag(
+            "diff_drill_pool_blocked",
+            "board:board/drill_pools/plated",
+            "",
+        ),
+    ]);
+    for (name, expected) in [
+        (
+            "copper_xor_area_top",
+            "blocked (null) copper_top /xor [diff_xor_layer_blocked gerber_arc_tiny_chord]",
+        ),
+        (
+            "copper_xor_area_bottom",
+            "blocked (null) copper_bottom /xor [measure_work_budget_exceeded]",
+        ),
+        (
+            "drill_hits_unchanged",
+            "blocked (null) drill pool /unchanged [diff_drill_pool_blocked]",
+        ),
+    ] {
+        assert_eq!(error(name, &docs), expected);
+    }
 }
 
 #[test]
@@ -2583,8 +3015,14 @@ fn fact_def<'a>(defs: &'a [FactDef], name: &str) -> Option<&'a FactDef> {
     defs.iter().find(|def| def.name == name)
 }
 
-/// 按 FactDef 从命令输出中取事实值：先查前置守卫，再取值。调用前须确认 def.docs 都在 docs 中
+/// 按 FactDef 从命令输出中取事实值；值为 null（Blocked）时附上阻断它的诊断 code。调用前须确认 def.docs
+/// 都在 docs 中
 fn extract(def: &FactDef, docs: &Docs) -> Result<Known, FactError> {
+    extract_value(def, docs).map_err(|e| with_codes(e, null_codes(def, docs)))
+}
+
+/// 先查前置守卫，再取值
+fn extract_value(def: &FactDef, docs: &Docs) -> Result<Known, FactError> {
     let doc = &docs[def.docs[0]];
     check_guard(&def.guard, doc, "")?;
     let exact = |value: Value| Known {
@@ -2695,9 +3133,9 @@ fn mm2_to_um2(mm2: &Value) -> Result<Value, FactError> {
     }
 }
 
-/// 一个铜层的测量值。measure 的层按 path 排序且没有 copper_index，所以先在 inspect 的 layers 中定层。
-/// Top / Bottom 只看 role（2 层板 copper_bottom 的 copper_index 可以为 null）
-fn copper_metric(docs: &Docs, layer: CopperLayer, metric: Metric) -> Result<Known, FactError> {
+/// 一个铜层在 inspect 的 layers 中的 path。Top / Bottom 只看 role（2 层板 copper_bottom 的 copper_index
+/// 可以为 null）
+fn copper_path(docs: &Docs, layer: CopperLayer) -> Result<&Value, FactError> {
     let (role, index) = match layer {
         CopperLayer::Top => ("copper_top", None),
         CopperLayer::Bottom => ("copper_bottom", None),
@@ -2710,7 +3148,12 @@ fn copper_metric(docs: &Docs, layer: CopperLayer, metric: Metric) -> Result<Know
     let inspected = only(array(&docs["inspect"], "/data/layers")?, &what, |layer| {
         layer["role"] == role && index.is_none_or(|index| layer["copper_index"] == index)
     })?;
-    let path = present(inspected, "inspect layer ", "/path")?;
+    present(inspected, "inspect layer ", "/path")
+}
+
+/// 一个铜层的测量值。measure 的层按 path 排序且没有 copper_index，所以先在 inspect 的 layers 中定层
+fn copper_metric(docs: &Docs, layer: CopperLayer, metric: Metric) -> Result<Known, FactError> {
+    let path = copper_path(docs, layer)?;
     let what = format!("measure layer with path {path}");
     let layers = array(&docs["measure"], "/data/layers")?;
     let measured_layer = only(layers, &what, |layer| layer["path"] == *path)?;
@@ -2746,6 +3189,143 @@ fn annular_ring(doc: &Value) -> Result<Known, FactError> {
         }),
         (Ok((_, known)), Err(_)) | (Err(_), Ok((_, known))) => Ok(known),
         (Err(e), Err(_)) => Err(e),
+    }
+}
+
+/// affected_outputs 的一项是否匹配 output：按 `/` 分段，段数相同，每段相等或该项的段为 `*`
+fn output_matches(pattern: &str, output: &str) -> bool {
+    pattern.split('/').count() == output.split('/').count()
+        && pattern
+            .split('/')
+            .zip(output.split('/'))
+            .all(|(p, o)| p == "*" || p == o)
+}
+
+/// 诊断消息以 `see <id>, <id>` 引用的诊断的 code；id 形如 `<code>@<path>:<byte>`
+fn referenced_codes(message: &str) -> Vec<String> {
+    message
+        .match_indices('@')
+        .filter_map(|(at, _)| {
+            let head = &message[..at];
+            let before = head.trim_end_matches(|c: char| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+            });
+            let code = &head[before.len()..];
+            (!code.is_empty() && (before.ends_with("see ") || before.ends_with(", ")))
+                .then(|| code.to_owned())
+        })
+        .collect()
+}
+
+/// 阻断 outputs 中任一输出的诊断的 code，加上这些诊断消息引用的 code。不看 severity：
+/// affected_outputs 非空就是产品判 blocked 的规则
+fn related_codes(doc: &Value, outputs: &[String]) -> BTreeSet<String> {
+    let mut codes = BTreeSet::new();
+    for diag in doc["diagnostics"].as_array().into_iter().flatten() {
+        let blocks = diag["affected_outputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|pattern| outputs.iter().any(|output| output_matches(pattern, output)));
+        if blocks {
+            codes.insert(diag["code"].as_str().unwrap_or("?").to_owned());
+            codes.extend(referenced_codes(diag["message"].as_str().unwrap_or("")));
+        }
+    }
+    codes
+}
+
+/// 只给 Blocked 附 ` [<code> <code>]`（升序）；其他种类与没有 code 时原样返回
+fn with_codes(error: FactError, codes: BTreeSet<String>) -> FactError {
+    match error {
+        FactError::Blocked(detail) if !codes.is_empty() => {
+            let codes = codes.into_iter().collect::<Vec<_>>().join(" ");
+            FactError::Blocked(format!("{detail} [{codes}]"))
+        }
+        other => other,
+    }
+}
+
+/// inspect 中该 role（null 为 role 未定）的各层的输出名 `layer:<path>/<field>`
+fn layer_outputs(inspect: &Value, role: Value, fields: &[&str]) -> Vec<String> {
+    inspect["data"]["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|layer| layer["role"] == role)
+        .filter_map(|layer| layer["path"].as_str())
+        .flat_map(|path| {
+            fields
+                .iter()
+                .map(move |field| format!("layer:{path}/{field}"))
+        })
+        .collect()
+}
+
+/// 事实的值为 null 时阻断它的诊断 code：在取值的文档里，按产品登记 affected_outputs 的输出名查找
+fn null_codes(def: &FactDef, docs: &Docs) -> BTreeSet<String> {
+    let doc = &docs[def.docs[0]];
+    match def.extract {
+        Extract::Pointer(pointer) => {
+            let field = pointer.strip_prefix("/data/board/").unwrap_or(pointer);
+            let mut outputs = vec![format!("board:board/{field}")];
+            if field == "copper_layer_count" {
+                // 有层的 role 未定时铜层数也是 null，诊断只登记在该层的 role 上
+                outputs.extend(layer_outputs(doc, Value::Null, &["role"]));
+            }
+            related_codes(doc, &outputs)
+        }
+        // /data/files 不会为 null
+        Extract::Len(_) => BTreeSet::new(),
+        Extract::Copper { layer, metric } => {
+            let path = copper_path(docs, layer)
+                .ok()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let field = match metric {
+                Metric::Area => "copper_area",
+                Metric::Spacing => "min_spacing",
+                Metric::Width => "min_width",
+            };
+            let outputs = [field, "geometry"].map(|field| format!("layer:{path}/{field}"));
+            related_codes(&docs["measure"], &outputs)
+        }
+        Extract::AnnularRing => {
+            let outputs = ["", "/plated", "/unknown_plating"]
+                .map(|class| format!("board:board/annular_ring{class}"));
+            related_codes(doc, &outputs)
+        }
+        Extract::DrillHits(_) => {
+            let pools = doc["data"]["drill_pools"].as_array().into_iter().flatten();
+            let outputs: Vec<String> = pools
+                .filter_map(|pool| pool["plating"].as_str())
+                .map(|plating| format!("board:board/drill_pools/{plating}"))
+                .collect();
+            related_codes(doc, &outputs)
+        }
+        // pair.new 与 diff 的 affected_outputs 都带 `new:` 前缀
+        Extract::XorArea(role) => {
+            let pairs = doc["data"]["layer_pairs"].as_array().into_iter().flatten();
+            let outputs: Vec<String> = pairs
+                .filter(|pair| pair["key"]["role"] == role)
+                .filter_map(|pair| pair["new"].as_str())
+                .map(|path| format!("layer:{path}/xor"))
+                .collect();
+            related_codes(doc, &outputs)
+        }
+        // 唯一 Profile 层的几何或图元被阻断时板框也是 null，诊断只登记在该层自己的输出上
+        Extract::OutlineDelta(_) => VERSIONS
+            .iter()
+            .map(|(_, label)| &docs[label])
+            .filter(|doc| doc["data"]["board"]["outline"].is_null())
+            .flat_map(|doc| {
+                let mut outputs =
+                    layer_outputs(doc, Value::from("profile"), &["geometry", "items"]);
+                outputs.push("board:board/outline".to_owned());
+                related_codes(doc, &outputs)
+            })
+            .collect(),
     }
 }
 
@@ -2869,9 +3449,9 @@ fn compare(fact: &Fact, actual: &Value) -> Result<(), String> {
     }
 }
 
-/// 解析 known-defects.tsv：只用 LF；表头固定；每行 4 个非空 TAB 字段；check 为 fact:<name> 或
-/// WAIVABLE_L1 之一；issue 为 ISS-YYYYMMDD-NNN；(board, check) 不重复。消息以
-/// `known-defects.tsv:<物理行号>:` 开头
+/// 解析 known-defects.tsv：只用 LF；表头固定；每行 5 个非空 TAB 字段；check 为 fact:<name> 或
+/// WAIVABLE_L1 之一；issue 为 ISS-YYYYMMDD-NNN；observed 首尾无空白、中间只有单个空格（与 one_line 的
+/// 输出一致，否则永远不会相等）；(board, check) 不重复。消息以 `known-defects.tsv:<物理行号>:` 开头
 fn parse_known_defects(text: &str) -> Result<Vec<Defect>, String> {
     if let Some(at) = text.find('\r') {
         let line = text[..at].matches('\n').count() + 1;
@@ -2891,9 +3471,9 @@ fn parse_known_defects(text: &str) -> Result<Vec<Defect>, String> {
         let line = index + 2;
         let at = format!("known-defects.tsv:{line}");
         let fields: Vec<&str> = row.split('\t').collect();
-        let &[board, check, issue, reason] = fields.as_slice() else {
+        let &[board, check, issue, reason, observed] = fields.as_slice() else {
             return Err(format!(
-                "{at}: expected 4 tab-separated fields, found {}",
+                "{at}: expected 5 tab-separated fields, found {}",
                 fields.len()
             ));
         };
@@ -2915,6 +3495,11 @@ fn parse_known_defects(text: &str) -> Result<Vec<Defect>, String> {
         if !is_issue_id(issue) {
             return Err(format!("{at}: issue {issue:?} must match ISS-YYYYMMDD-NNN"));
         }
+        if one_line(observed) != observed {
+            return Err(format!(
+                "{at}: observed {observed:?} must be trimmed with single spaces"
+            ));
+        }
         if let Some(first) = seen.insert((board, check), line) {
             return Err(format!(
                 "{at}: duplicate row for ({board}, {check}) (first at line {first})"
@@ -2926,6 +3511,7 @@ fn parse_known_defects(text: &str) -> Result<Vec<Defect>, String> {
             check: check.to_owned(),
             issue: issue.to_owned(),
             reason: reason.to_owned(),
+            observed: observed.to_owned(),
         });
     }
     Ok(defects)
@@ -2952,12 +3538,13 @@ fn stale_defects(defects: &[Defect], truths: &BTreeMap<String, Vec<Fact>>) -> Ve
     problems
 }
 
-fn classify(failed: bool, registered: bool) -> Outcome {
-    match (failed, registered) {
-        (false, false) => Outcome::Pass,
-        (true, false) => Outcome::Fail,
-        (true, true) => Outcome::XFail,
-        (false, true) => Outcome::XPass,
+/// observed 为本次失败的指纹，registered 为登记的指纹；没有即 None
+fn classify(observed: Option<&str>, registered: Option<&str>) -> Outcome {
+    match (observed, registered) {
+        (None, None) => Outcome::Pass,
+        (None, Some(_)) => Outcome::XPass,
+        (Some(now), Some(was)) if now == was => Outcome::XFail,
+        (Some(_), _) => Outcome::Fail,
     }
 }
 
@@ -3117,7 +3704,13 @@ impl<'a> Judge<'a> {
     /// 一条命令的全部 L1 失败。只有没有不可豁免的失败时，未失败的可登记检查才算通过（可能是 xpass）
     fn l1_command(&mut self, cmd: Cmd, failures: &[Failure]) {
         for failure in failures {
-            self.l1(&failure.check, true, &failure.detail);
+            if failure.waivable {
+                self.l1(&failure.check, Some(Failed::same(&failure.detail)));
+            } else {
+                // 不可登记，所以行末不带指纹
+                self.fail(&failure.check, &failure.detail);
+                self.tally.l1_failed = true;
+            }
         }
         if !waivable_only(failures) {
             return;
@@ -3128,7 +3721,7 @@ impl<'a> Judge<'a> {
             .filter(|check| check.starts_with(&prefix))
         {
             if !failures.iter().any(|failure| failure.check == *check) {
-                self.l1(check, false, "");
+                self.l1(check, None);
             }
         }
     }
@@ -3178,52 +3771,57 @@ impl<'a> Judge<'a> {
     }
 
     /// L1 检查；Fail / XPass 时该板 l1=fail
-    fn l1(&mut self, check: &str, failed: bool, detail: &str) {
-        let outcome = self.report(check, failed, detail);
+    fn l1(&mut self, check: &str, failed: Option<Failed>) {
+        let outcome = self.report(check, failed);
         if matches!(outcome, Outcome::Fail | Outcome::XPass) {
             self.tally.l1_failed = true;
         }
     }
 
-    /// 一条事实：known-defects 只豁免取不到值（FactError）；取到值但与真值不符时，登记与否都失败
+    /// 一条事实：取不到值（FactError）或取到值但与真值不符即失败，两者都按指纹判定是否为 xfail
     fn fact(&mut self, fact: &Fact, actual: &Result<Known, FactError>) -> Outcome {
-        let check = format!("fact:{}", fact.name);
-        let value = match actual {
-            Ok(known) => &known.value,
-            Err(e) => return self.report(&check, true, &e.to_string()),
+        let failed = match actual {
+            Err(e) => Some(Failed::same(&e.to_string())),
+            Ok(known) => compare(fact, &known.value).err().map(|detail| Failed {
+                detail,
+                observed: one_line(&format!("value={}", known.value)),
+            }),
         };
-        let Err(mut detail) = compare(fact, value) else {
-            return self.report(&check, false, "");
-        };
-        if let Some(defect) = self.registry.get(&(self.board, check.as_str())) {
-            detail.push_str(&format!(
-                "; registered as {}, but known-defects only waives missing values",
-                defect.issue
-            ));
-        }
-        self.fail(&check, &detail);
-        self.evaluated.insert(check);
-        Outcome::Fail
+        self.report(&format!("fact:{}", fact.name), failed)
     }
 
-    /// 按 known-defects 分类一项已判定的检查并输出 FAIL / XFAIL / XPASS 行
-    fn report(&mut self, check: &str, failed: bool, detail: &str) -> Outcome {
+    /// 按 known-defects 分类一项已判定的检查并输出 FAIL / XFAIL / XPASS 行；FAIL 行末为本次的指纹
+    fn report(&mut self, check: &str, failed: Option<Failed>) -> Outcome {
         self.evaluated.insert(check.to_owned());
         let defect = self.registry.get(&(self.board, check)).copied();
-        let outcome = classify(failed, defect.is_some());
-        match (&outcome, defect) {
-            (Outcome::Fail, _) => self.fail(check, detail),
-            (Outcome::XFail, Some(defect)) => {
+        let outcome = classify(
+            failed.as_ref().map(|failed| failed.observed.as_str()),
+            defect.map(|defect| defect.observed.as_str()),
+        );
+        match (&outcome, failed, defect) {
+            (Outcome::Fail, Some(Failed { detail, observed }), defect) => {
+                let registered = defect.map_or_else(String::new, |defect| {
+                    format!(
+                        "; registered as {} with observed {} (known-defects.tsv:{})",
+                        defect.issue, defect.observed, defect.line
+                    )
+                });
+                self.fail(
+                    check,
+                    &format!("{detail}{registered} | observed: {observed}"),
+                );
+            }
+            (Outcome::XFail, Some(failed), Some(defect)) => {
                 println!(
                     "CORPUS-XFAIL {} {check} {} {} | actual: {}",
                     self.board,
                     defect.issue,
                     defect.reason,
-                    one_line(detail)
+                    one_line(&failed.detail)
                 );
                 self.tally.xfail += 1;
             }
-            (Outcome::XPass, Some(defect)) => {
+            (Outcome::XPass, _, Some(defect)) => {
                 self.block(format!(
                     "CORPUS-XPASS {} {check} {} remove this row from known-defects.tsv",
                     self.board, defect.issue
@@ -3582,7 +4180,7 @@ fn l1_failures(cmd: Cmd, reps: &[Rep]) -> (Vec<Failure>, Option<Value>) {
 
 /// inspect 结构检查（均可登记豁免）：status 为 ok；data.files 为非空数组且无 format 为 null 的文件；
 /// data.board.copper_layer_count 为 ≥ 1 的整数。status 失败的消息附上阻断诊断的 code，使已登记的 blocked
-/// 换了原因时 CORPUS-XFAIL 行随之变化
+/// 换了原因时指纹随之变化
 fn inspect_structure(doc: &Value) -> Vec<Failure> {
     let mut failures = Vec::new();
     let mut fail = |code: &str, detail: String| {
@@ -3676,7 +4274,7 @@ fn median_ms(reps: &[Rep]) -> Option<u128> {
     Some(walls[walls.len() / 2])
 }
 
-/// 压成单行，供 CORPUS-FAIL / XFAIL 输出
+/// 压成单行，供 CORPUS-FAIL / XFAIL 输出与 observed 指纹
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

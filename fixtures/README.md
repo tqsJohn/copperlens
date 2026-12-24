@@ -177,7 +177,7 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
 
 ## copperlens-corpus 外部语料验证（CI 阻断）
 
-[copperlens-corpus](https://github.com/tqsJohn/copperlens-corpus) 提供 12 块开源板（KiCad / Eagle / Altium / EasyEDA）、3 组新旧版本对（`pairs/<id>/` 的 `old.zip` 与 `new.zip`）与独立推导的真值事实（`truth.toml`：单板 schema 2，版本对 schema 1）。板文件不入库，只按固定 commit 拉到缓存。
+[copperlens-corpus](https://github.com/tqsJohn/copperlens-corpus) 提供 40 块开源板（KiCad / Altium / Allegro / EasyEDA / Eagle / DipTrace / DesignSpark / CircuitMaker / Siemens PADS）、3 组新旧版本对（`pairs/<id>/` 的 `old.zip` 与 `new.zip`）与独立推导的真值事实（`truth.toml`：单板 schema 2，版本对 schema 1）。板文件不入库，只按固定 commit 拉到缓存。
 
 1. pin：`external/copperlens-corpus/pin.tsv`，表头 `url<TAB>commit`，恰好一行；`url` 只接受 `https://`，`commit` 为 40 位小写十六进制。拉取脚本与测试都只从这里读 pin。
 2. 拉取：
@@ -198,18 +198,22 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
      每组版本对运行 `diff --old old.zip --new new.zip` 与两版各自的 inspect，同样各 3 次、同样判定；`diff` 的 `status` 只作度量。两版 inspect 的同名检查合并为一项 `l1:inspect:<code>`：任一版失败即失败，消息用 `old: ` / `new: ` 注明是哪一版；两版都通过才算通过。
    - L2：truth 事实按 `FACTS`、`PAIR_FACTS` 映射取自上述命令的第 1 次输出；无容差时整数精确相等，有容差时 `|actual - expect| <= max(abs_tol, rel_tol * |expect|)`。取不到值即该事实失败，不当作 0。measure 与版本对事实的取值：
      - `copper_area_*`、`min_spacing_*`、`min_line_width_*`：先在 inspect `data.layers` 中定层，再按 `path` 取 measure 的同一层；`top` / `bottom` 按 `role`，`inner<N>` 为 `copper_index` 等于 N+1 的内层（measure 的层按文件名排序，不能按顺序取）。面积由 mm² 换算为 um²，不是 1 um² 的整数倍时按类型错误处理。
-     - `min_annular_ring`：取 `plated` 与 `unknown_plating`（未声明镀铜按镀铜计）中较小的一个；`not_applicable` 的一类忽略，任一类为 null 即无值。
+     - `min_annular_ring`：取 `plated` 与 `unknown_plating`（未声明镀铜按镀铜计）中较小的一个；`not_applicable` 的一类忽略，任一类为 null 即无值。manifest 规定盲埋孔只计其贯穿的铜层，measure 不区分钻孔的层跨度：带盲埋孔的 `allegro-beaglev-ahead` 与 `allegro-beagley-ai` 目前因钻孔格式未声明而无值（已登记），格式确定后可能出现口径差异。
      - `drill_hits_unchanged`：diff 各钻孔池 `unchanged` 之和；`drill_hits_removed` / `drill_hits_added`：旧版 / 新版各钻孔层 `total − unchanged` 之和。要求两版 inspect 的 `counts_trusted` 为 true、没有槽孔，钻孔层没有 `blocked`，且各层 `total` 之和等于 inspect 的 `total_hits`，否则无值。
-       这三项以 diff 的判定为准，与 manifest 的定义（孔位、孔径相差 1 um 以内即 unchanged，不比较镀铜）不完全一致，主要有两处不同：同位同径但镀铜标注（或功能、属性）变化的孔，diff 记为 modified，不计入 unchanged，而同时计入 removed 与 added；diff 的匹配容差取自坐标打印精度，可以大于 1 um（`kicad-kvm-opto-harness` 的 NPTH 池为 55001 nm），移动量在此以内的孔仍计为 unchanged。现有 3 组版本对的取值不受影响；以后的版本对若含这类孔，会取到与真值不符的值而误报 `CORPUS-FAIL`，且不能登记豁免（ISS-20261222-017）。
+       这三项以 diff 的判定为准，与 manifest 的定义（孔位、孔径相差 1 um 以内即 unchanged，不比较镀铜）不完全一致，主要有两处不同：同位同径但镀铜标注（或功能、属性）变化的孔，diff 记为 modified，不计入 unchanged，而同时计入 removed 与 added；diff 的匹配容差取自坐标打印精度，可以大于 1 um（`kicad-kvm-opto-harness` 的 NPTH 池为 55001 nm），移动量在此以内的孔仍计为 unchanged。现有 3 组版本对的取值不受影响；以后的版本对若含这类孔，会取到与真值不符的值而误报 `CORPUS-FAIL`（ISS-20261222-017），可按下文以 `value=<v>` 登记。
      - `copper_xor_area_*`：diff 中该层唯一一对已配对铜层的 XOR 面积，换算同上。
      - `outline_width_delta` / `outline_height_delta`：两版 inspect 板框尺寸之差（new − old，可为负），两版板框都必须来自 Profile 层。
      - 值带 `uncertain: true` 时只在 `CORPUS-FACT` 行标出 `uncertain=true`，不影响判定。
-   - 输出行：L0 通过后先输出一行 `CORPUS-PIN`（pin commit、板数、版本对数、事实数、known-defects 行数）；每块板每条命令一行 `CORPUS-METRIC`（status 与耗时，只作度量；版本对的命令名为 `diff`、`inspect-old`、`inspect-new`）；每条事实一行 `CORPUS-FACT`；阻断项 `CORPUS-FAIL`、`CORPUS-XPASS`；已登记的失败 `CORPUS-XFAIL`（行末 `| actual: ` 后是本次实际原因，用来发现登记的原因已经变化）；每块板一行 `CORPUS-BOARD`，每组版本对一行 `CORPUS-PAIR`；末尾一行 `CORPUS-SUMMARY`。`CORPUS-BOARD`、`CORPUS-PAIR` 与 `CORPUS-SUMMARY` 中的 `pass` 只计事实，`xfail`、`xpass`、`failures` 同时计入 L1 检查与事实。
-4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason`，只用 LF，4 个字段非空，`board` 列可写板 id 或版本对 id，`issue` 为 `ISS-YYYYMMDD-NNN`。
+   - 输出行：L0 通过后先输出一行 `CORPUS-PIN`（pin commit、板数、版本对数、事实数、known-defects 行数）；每块板每条命令一行 `CORPUS-METRIC`（status 与耗时，只作度量；版本对的命令名为 `diff`、`inspect-old`、`inspect-new`）；每条事实一行 `CORPUS-FACT`；阻断项 `CORPUS-FAIL`（可登记的失败行末为 `| observed: <指纹>`）、`CORPUS-XPASS`；已登记且指纹相等的失败 `CORPUS-XFAIL`（行末 `| actual: ` 后是本次实际原因）；每块板一行 `CORPUS-BOARD`，每组版本对一行 `CORPUS-PAIR`；末尾一行 `CORPUS-SUMMARY`。`CORPUS-BOARD`、`CORPUS-PAIR` 与 `CORPUS-SUMMARY` 中的 `pass` 只计事实，`xfail`、`xpass`、`failures` 同时计入 L1 检查与事实。
+4. 已知缺陷：`external/copperlens-corpus/known-defects.tsv`，表头 `board<TAB>check<TAB>issue<TAB>reason<TAB>observed`，只用 LF，5 个字段非空，`board` 列可写板 id 或版本对 id，`issue` 为 `ISS-YYYYMMDD-NNN`，`observed` 为该项失败的指纹（首尾无空白，中间不连续出现空白）。
    - 只能登记 `fact:<name>`、`l1:inspect:blocked`、`l1:inspect:unrecognized_file`、`l1:inspect:no_copper`、`l1:inspect:no_files`、`l1:render:image_sha_mismatch`；超时、panic、退出码非 0、JSON 非法、`ok` 不为 true、多次输出不一致、缺 PNG 都不能豁免。
-   - `fact:<name>` 只豁免取不到值（字段缺失、null、`not_applicable`、前置条件不符，或在定层、计数、求和、求差、面积换算与 `min_annular_ring` 取较小值时遇到类型不符），此时记为 xfail（`CORPUS-XFAIL`，不失败）；取到值但与真值不符时，登记与否都记 `CORPUS-FAIL`；直接取字段的事实（`copper_layer_count`、`total_hits`、`total_slots`、`job_layer_number`、`outline_width` / `outline_height`、`min_spacing_*`、`min_line_width_*`）不在取值时检查类型，字段值类型不符也按此处理，不能豁免。登记的 L1 检查失败仍记为 xfail；版本对的 `l1:inspect:*` 登记后，只剩一版失败时仍为 xfail，靠 `| actual: ` 中的 `old: ` / `new: ` 发现。
+   - `observed` 与本次失败的指纹逐字节比较：相等记为 xfail（`CORPUS-XFAIL`，不失败）；不等记为 `CORPUS-FAIL`，消息同时给出登记的与本次的指纹。值变了、无值变成错值、无值的原因或诊断 code 变了都是不等，须查明原因后再改行。指纹写法：
+     - 事实取到值但与真值不符：`value=<v>`，`<v>` 为 JSON 值（面积为换算后的 um² 整数），不含真值、容差与 `uncertain`。
+     - 事实取不到值（字段缺失、null、`not_applicable`、前置条件不符，或取值时类型不符）：原因原文，例如 `guard /data/board/outline/source missing`。取值处为 null（`blocked (null)`）时，不论哪个事实，末尾都附阻断它的诊断 code：`affected_outputs` 匹配该输出的诊断（铜层数另看 `role` 未定的层，板框差另看 Profile 层的几何与图元）与其消息以 `see <id>` 引用的诊断，去重升序，例如 `blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]`。其他原因不附 code。同一 code 出现在新的位置时指纹不变。
+     - L1 检查：失败消息原文，例如 `status is "blocked" [layer_outline_missing]`；版本对的消息带 `old: ` / `new: `，失败的版本变化也是不等。
+   - 登记行由测试输出生成：先让文件只留表头运行一次测试，取每条 `CORPUS-FAIL <board> <check> …` 行末 `| observed: ` 之后的文本作 `observed` 列（测试失败时这些行会在断言消息里再出现一次，须去重），逐条归因后填 `issue` 与 `reason`。行末没有 `| observed: ` 的失败（不可豁免的 L1、`<cmd>_unavailable`、`unevaluated`）不能登记。
    - 登记项通过记为 xpass（`CORPUS-XPASS`，测试失败，须删除该行）；登记的板、版本对或事实已不在语料中时测试失败。
    - 某条命令出现不可豁免的 L1 失败时，该命令的可登记检查不再判定，其输出也不供 L2 使用：依赖它的事实（不论是否登记）记为 `CORPUS-FAIL <board> fact:<name> <cmd>_unavailable`；该板已登记、却因此未判定的行记为 `CORPUS-FAIL <board> <check> unevaluated: known-defects.tsv:<行号> could not be checked`。两者都阻断、不算 xfail，登记 known-defects 不能让这类失败不阻断。
-   - `external/` 不在 `fixture_policy` 的 PII 扫描范围内，`reason` 列只写检查与现象，不写个人信息。
+   - `external/` 不在 `fixture_policy` 的 PII 扫描范围内，`reason` 列只写检查与现象，不写个人信息；`observed` 列同样会打印到 CI 日志，登记前须确认其中的文件名与原因不含个人信息。
 
 CI 的 `corpus` 作业（ubuntu-latest，上限 45 分钟）依次运行拉取和上面的测试；不缓存、不上传语料或 render 产物。带 `corpus-validation` feature 的 clippy 在 `fmt-clippy` 作业运行，不需要语料。
