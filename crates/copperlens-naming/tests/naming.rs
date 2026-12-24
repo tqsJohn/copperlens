@@ -4,10 +4,10 @@
 use copperlens_model::drill::Plating;
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
-use copperlens_naming::allegro::{inner_indices, inner_layer_name, mixed_outline};
+use copperlens_naming::allegro::{allows_name, inner_indices, inner_layer_name, mixed_outline};
 use copperlens_naming::{
-    board_outline, classify, classify_header, diptrace, mechanical_layer, outline_fallback,
-    HeaderMatch, NamingMatch, Strength, Vendor,
+    board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_dielectric,
+    names_non_copper, outline_fallback, HeaderMatch, NamingMatch, Strength, Vendor,
 };
 
 fn found(
@@ -1068,6 +1068,176 @@ fn diptrace_inner_indices() {
     }
 }
 
+/// Mode 行为 mode（None 时没有）的 Allegro 识别记录；truncated 为文件头过长。
+fn allegro_film(layers: &[&str], mode: Option<&str>, truncated: bool) -> GerberHeader {
+    let mut header = allegro_record(layers);
+    let at = header.comments.len() - 2;
+    match mode {
+        Some(mode) => header.comments[at].text = format!("Mode:             {mode}"),
+        None => drop(header.comments.remove(at)),
+    }
+    header.truncated = truncated;
+    header
+}
+
+/// 文件头不能确定角色时，能读出的内容与文件名给出的角色是否矛盾；记录不完整或不是正片时同样判断。
+#[test]
+fn allegro_name_compatibility() {
+    use LayerRole::{
+        CopperBottom, CopperInner, CopperTop, Other, Profile, SoldermaskBottom, SoldermaskTop,
+    };
+    const OUTLINE: &str = "BOARD GEOMETRY/OUTLINE";
+    const DIMENSION: &str = "BOARD GEOMETRY/DIMENSION";
+    const MASK: &str = "PIN/SOLDERMASK_TOP";
+    const PASTE: &str = "PIN/PASTEMASK_TOP";
+    const KEEPOUT: &str = "ROUTE KEEPOUT/ALL";
+    const LEGEND: &str = "REF DES/SILKSCREEN_TOP";
+    const ASSEMBLY: &str = "PACKAGE GEOMETRY/ASSEMBLY_TOP";
+    let rows: [(&[&str], &str, LayerRole, bool); 23] = [
+        (&["ETCH/TOP", "ETCH/BOTTOM"], "Positive", CopperTop, false),
+        (&["ETCH/TOP"], "Negative", CopperTop, true),
+        (&["ETCH/TOP"], "Negative", CopperBottom, false),
+        (&["ETCH/L2"], "Negative", CopperInner, true),
+        (&[], "Positive", CopperTop, true),
+        (&["PIN/TOP"], "Positive", CopperTop, true),
+        (&[KEEPOUT], "Positive", CopperTop, true),
+        (&[MASK, PASTE], "Positive", CopperTop, false),
+        (&["PIN/TOP", MASK, PASTE], "Positive", CopperBottom, false),
+        (&[MASK, LEGEND], "Negative", CopperInner, false),
+        (&["PIN/TOP", ASSEMBLY], "Positive", CopperTop, false),
+        (&["PIN/TOP", ASSEMBLY], "Positive", Other, true),
+        (&[MASK, ASSEMBLY], "Positive", SoldermaskTop, true),
+        (&[MASK, PASTE], "Positive", SoldermaskTop, true),
+        (&[OUTLINE, MASK, PASTE], "Positive", SoldermaskTop, true),
+        (&[MASK], "Negative", SoldermaskBottom, false),
+        (&[OUTLINE], "Negative", Profile, true),
+        (&[OUTLINE], "Negative", Other, true),
+        (&[OUTLINE], "Negative", CopperTop, false),
+        (&[OUTLINE, DIMENSION, KEEPOUT], "Positive", Profile, false),
+        (&[OUTLINE, DIMENSION, KEEPOUT], "Positive", Other, false),
+        (&[OUTLINE, DIMENSION], "Negative", Other, false),
+        (&[DIMENSION], "Negative", Other, true),
+    ];
+    for (layers, mode, role, allowed) in rows {
+        let film = allegro_film(layers, Some(mode), false);
+        let found = allows_name(&film, role);
+        assert_eq!(found, Some(allowed), "{layers:?} {mode} {role:?}");
+    }
+    // 不是 Allegro 的文件头：不适用
+    assert_eq!(allows_name(&GerberHeader::default(), CopperTop), None);
+}
+
+/// Eagle 的层号从两端向中间使用：只有对称的集合能换算，与文件次序无关。
+#[test]
+fn eagle_inner_indices() {
+    let many: Vec<String> = (0..40).map(|i| format!("a{i}.ly2")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let all: Vec<String> = (2..=15).map(|i| format!("a.ly{i}")).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let consecutive: Vec<u32> = (2..=15).collect();
+    let rows: [(&[&str], Option<&[u32]>); 11] = [
+        (&["dir/p.ly2", "p.LY15"], Some(&[2, 3])),
+        (&["p.ly15", "p.ly2"], Some(&[3, 2])),
+        (&["p.ly2", "p.ly3", "p.ly14", "p.ly15"], Some(&[2, 3, 4, 5])),
+        (&all, Some(&consecutive)),
+        (&["p.ly2", "p.ly3"], None),
+        (&["p.ly2", "p.ly3", "p.ly15"], None),
+        (&["p.ly3", "p.ly14"], None),
+        (&["p.ly2", "p.ly2"], None),
+        (&["p.ly2"], None),
+        (&["p.ly2", "p.g15"], None),
+        (&many, None),
+    ];
+    for (paths, expected) in rows {
+        let found = eagle::inner_indices(paths);
+        assert_eq!(found.as_deref(), expected, "{paths:?}");
+    }
+}
+
+/// 介质层的扩展名只含数字，不分位数。
+#[test]
+fn dielectric_names() {
+    for name in ["b.1", "dir.x/b.v2.12"] {
+        assert!(names_dielectric(name), "{name}");
+    }
+    for name in ["b.G1", "b.1a", "b.", "1", "b.1/x", "b.\u{0661}", ""] {
+        assert!(!names_dielectric(name), "{name}");
+    }
+}
+
+/// 说明层的文件名不是铜层；铜层、板框与没有规则的文件名都不能这样断定。
+#[test]
+fn non_copper_names() {
+    for name in [
+        "b.GTS",
+        "b.gbp",
+        "b.GD1",
+        "b.GM2",
+        "b.GPT",
+        "p-B_Paste.gbr",
+        "p-Edge_Cuts.gml",
+        "dir/X.GTA",
+        "x.gba",
+        "x.GME",
+        "x.GML",
+        "x.GDL",
+        "x.GDD",
+        "x.GCL",
+        "x.GTSL",
+        "x.GBSL",
+        "x.GM",
+        "x-macro.APR_LIB",
+        "x.apr_lib",
+        "p-Drawings.gbr",
+        "p-Comments.gbr",
+        "p-Eco1.gbr",
+        "p-Eco2.gbr",
+        "p-PCB_Edges.gbr",
+        "p-pcb.edges.gbr",
+        "p-drl_map.pho",
+        "p-NPTH-drl_map.pho",
+        "p-drl.pho",
+        "p-F_Adhesive.gbr",
+        "p-B_Adhesive.gbr",
+        "p-F_Courtyard.gbr",
+        "p-B_Courtyard.gbr",
+        "p-User_Drawings.gbr",
+        "p-User_Comments.gbr",
+        "p-User_Eco1.gbr",
+        "p-User_Eco2.gbr",
+        "dir/p-Dwgs.User.gbr",
+        "p-B.Mask.gbr",
+    ] {
+        assert!(names_non_copper(name), "{name}");
+    }
+    for name in [
+        "b.GTL",
+        "b.G1",
+        "b.GP1",
+        "p-In1_Cu.gbr",
+        "p-In1_Cu.GTS",
+        "p-F_Cu.gml",
+        "p.ly2",
+        "b.GKO",
+        "b.txt",
+        "x.gbr",
+        "x.art",
+        "x.gl2",
+        "x.G2L",
+        "b.2",
+        "p-GND.gbr",
+        "p-Inner1_Cu.gbr",
+        "p-F.Cu.gbr",
+        "p-In1.Cu.gbr",
+        "Drawings.gbr",
+        "p-Drawings",
+        "GML",
+        "",
+    ] {
+        assert!(!names_non_copper(name), "{name}");
+    }
+}
+
 /// 只看内容：不能确定角色的底片也算，铜、阻焊、钢网、丝印除外。
 #[test]
 fn allegro_mixed_outline() {
@@ -1102,6 +1272,20 @@ fn allegro_mixed_outline() {
         assert!(!mixed_outline(&allegro_record(layers)), "{layers:?}");
     }
     assert!(!mixed_outline(&GerberHeader::default()));
+
+    // 记录不完整或不是正片时，按能读出的内容判断
+    for (mode, truncated) in [
+        (Some("Negative"), false),
+        (None, false),
+        (Some("Positive"), true),
+    ] {
+        let film = |layers: &[&str]| allegro_film(layers, mode, truncated);
+        assert!(mixed_outline(&film(mixed[0])), "{mode:?} {truncated}");
+        for layers in others {
+            assert!(!mixed_outline(&film(layers)), "{mode:?} {layers:?}");
+        }
+        assert!(!mixed_outline(&film(&[])), "{mode:?} {truncated}");
+    }
 }
 
 #[test]

@@ -22,10 +22,12 @@
 //! 8. 仍没有 Profile 层时，唯一的 Altium GM<n>（n ≥ 2）经几何证明闭合并包住全部铜后推断为板框
 //!    （[`crate::outline_infer`]；晚于步骤 7，推断的板框不作钻孔格式的证据；没有成为层的文件与 job
 //!    的声明表明可能有没检查到的铜或板框时不推断）；DesignSpark 的 Board Outline 文件同样推断，此时
-//!    去掉它已有的 layer_role_unknown。然后求叠层顺序；铜层取自文件头或弱文件名规则时，还要求没有角色
-//!    未知的 Gerber 层，没有成为层的文件与 job 的声明也没有表明可能有没检查到的铜
-//!    （`identify::open_stack_diag`）。这一条成立时才给 DipTrace 的内层编号
-//!    （`identify::number_diptrace_layers`），在求叠层顺序之前；
+//!    去掉它已有的 layer_role_unknown。然后求叠层顺序，还要求没有角色未知的 Gerber 层，没有成为层的文件与
+//!    job 的声明也没有表明可能有没检查到的铜（`identify::open_stack_diag`）。铜层都不是取自 Allegro 文件头
+//!    或弱文件名规则时有例外：底层声明的序号等于铜层数时不检查，文件名表明不是铜层的文件与
+//!    [`not_copper_files`] 不算；但文件名是铜层而文件头与之矛盾的底片总是算。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
+//!    （`identify::number_inner_layers`）；之后去掉由文件名推出而与位置不符的内层序号
+//!    （`identify::drop_misnumbered`）；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -54,13 +56,15 @@ use copperlens_model::diag::{
     assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, GerberCode, IngestCode, LayerCode,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
-use copperlens_model::graphics::{BBox, GerberHeader, ObjectKind, Polarity, Segment, SrcPos};
+use copperlens_model::graphics::{
+    BBox, FilePolarity, GerberHeader, ImagePolarity, ObjectKind, Polarity, Segment, SrcPos,
+};
 use copperlens_model::json::coord_in_json_range as json_coord_ok;
 use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Source, SourceFile, SourceFileId, Span};
-use copperlens_naming::mechanical_layer;
+use copperlens_naming::{classify, mechanical_layer, names_dielectric};
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
 
@@ -269,16 +273,20 @@ pub fn load_board(
         diagnostics.retain(|d| d.code != LayerCode::RoleUnknown.into() || !same_file(d));
         diagnostics.push(diag);
     }
-    let open_stack = identify::open_stack_diag(&layers, &unseen_copper, &unmatched_jobs);
+    let not_copper = not_copper_files(&files, &duplicates, &layers, &layer_files, &truncated);
+    let open_stack =
+        identify::open_stack_diag(&layers, &unseen_copper, &not_copper, &unmatched_jobs);
     if open_stack.is_none() {
-        identify::number_diptrace_layers(&mut layers);
+        identify::number_inner_layers(&mut layers);
     }
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (mut stack_order, mut stack_diags) =
         identify::stack_order(&identities, &layer_paths, job_layer_number);
-    // 叠层已阻断时不再报；DipTrace 的内层例外：没有编号正是因为可能有遗漏的铜层，要指出是哪些文件
-    let reported = stack_order.is_blocked() && !identify::has_diptrace_inner(&layers);
+    // 在核对之后：诊断要写出原来的序号
+    identify::drop_misnumbered(&mut layers);
+    // 叠层已阻断时不再报；有须按整包编号的声明时例外：没有编号可能正是因为有遗漏的铜层，要指出是哪些文件
+    let reported = stack_order.is_blocked() && !identify::has_package_numbered_inner(&layers);
     if let Some(diag) = open_stack.filter(|_| !reported) {
         let mut ids = push_blocking(&mut stack_diags, diag);
         if let ResultValue::Blocked(missing) = stack_order {
@@ -706,7 +714,7 @@ fn jobs_with_unseen_copper<'a>(
 
 /// 没有成为层、可能是铜层的文件：
 ///
-/// - 无法识别的文件（含它们的重复拷贝）与跳过的符号链接，扩展名与某个 Gerber 层相同，或为 .art / .pho，
+/// - 无法识别的文件（含它们的重复拷贝）与跳过的符号链接，扩展名与某个 Gerber 层相同，或为 .art / .pho / .gbr，
 ///   或按文件名规则是铜层（[`names_copper`]）；
 /// - 内容与某个 Gerber 层相同而被丢弃的文件，不限扩展名：空层的内容可以完全相同，层只写在文件名里。
 ///   没有遗漏铜层的除外（[`is_settled_copy`]）。
@@ -719,14 +727,7 @@ fn unseen_copper_files<'a>(
     skipped_links: &'a [String],
     layers: &[BoardLayer],
 ) -> Vec<&'a str> {
-    let extension = |path: &str| split_path(path).2.to_ascii_lowercase();
-    let gerber_layers = || {
-        layers
-            .iter()
-            .filter(|l| matches!(l.content, LayerContent::Gerber(_)))
-    };
-    let mut extensions: BTreeSet<String> = gerber_layers().map(|l| extension(&l.path)).collect();
-    extensions.extend(["art", "pho"].map(str::to_owned));
+    let extensions = copper_extensions(layers);
     let unrecognized = files
         .iter()
         .filter(|f| f.format.is_none())
@@ -734,13 +735,80 @@ fn unseen_copper_files<'a>(
         .chain(skipped_links.iter().map(String::as_str))
         .filter(|path| extensions.contains(&extension(path)) || names_copper(path));
     let dropped = duplicates.iter().filter(|d| {
-        gerber_layers()
+        layers
+            .iter()
+            .filter(|l| matches!(l.content, LayerContent::Gerber(_)))
             .find(|l| l.file == d.kept)
             .is_some_and(|kept| !is_settled_copy(&d.path, kept))
     });
     unrecognized
         .chain(dropped.map(|d| d.path.as_str()))
         .collect()
+}
+
+/// 从文件名看可能是铜层，但结合内容或其他层看不是的文件：
+///
+/// - Altium 的介质层（`copperlens_naming::names_dielectric`），含内容相同而被丢弃的拷贝：对应的层是正片，没有
+///   图元，也没有缺少结束标记；
+/// - 无法识别的文件，只因文件名是顶层或底层铜而列入 [`unseen_copper_files`]，而该侧铜层已经识别到：KiCad 的
+///   .cmp 是元件对应表，按 Eagle 规则是顶层铜。
+///
+/// layer_files 与 layers 下标对齐。
+fn not_copper_files<'a>(
+    files: &'a [SourceFile],
+    duplicates: &'a [Duplicate],
+    layers: &[BoardLayer],
+    layer_files: &[&'a SourceFile],
+    truncated: &BTreeSet<SourceFileId>,
+) -> BTreeSet<&'a str> {
+    let is_empty = |layer: &BoardLayer| match &layer.content {
+        LayerContent::Gerber(doc) => {
+            let geometry = doc.geometry.known();
+            geometry.is_some_and(|stream| stream.objects.is_empty())
+                && doc.image_polarity.known() == Some(&ImagePolarity::Positive)
+                && doc.file_polarity != Some(FilePolarity::Negative)
+                && !truncated.contains(&layer.file)
+        }
+        LayerContent::Drill(_) | LayerContent::Unparsed => false,
+    };
+    let dielectrics = layers
+        .iter()
+        .zip(layer_files)
+        .filter(|(layer, _)| is_empty(layer))
+        .flat_map(|(_, file)| all_paths(file, duplicates))
+        .filter(|path| names_dielectric(path));
+
+    let identified = |role| {
+        role != LayerRole::CopperInner
+            && layers
+                .iter()
+                .any(|l| l.identity.role == ResultValue::Known(role))
+    };
+    let extensions = copper_extensions(layers);
+    let known_sides = files
+        .iter()
+        .filter(|f| f.format.is_none())
+        .flat_map(|f| all_paths(f, duplicates))
+        .filter(|path| {
+            let mut named = classify(path).into_iter().filter(|m| m.role.is_copper());
+            !extensions.contains(&extension(path)) && named.all(|m| identified(m.role))
+        });
+    dielectrics.chain(known_sides).collect()
+}
+
+/// 无法识别的文件可能是铜层的扩展名（小写）：各 Gerber 层的扩展名与 .art / .pho / .gbr。
+fn copper_extensions(layers: &[BoardLayer]) -> BTreeSet<String> {
+    layers
+        .iter()
+        .filter(|l| matches!(l.content, LayerContent::Gerber(_)))
+        .map(|l| extension(&l.path))
+        .chain(["art", "pho", "gbr"].map(str::to_owned))
+        .collect()
+}
+
+/// path 的扩展名（小写），没有时为空。
+fn extension(path: &str) -> String {
+    split_path(path).2.to_ascii_lowercase()
 }
 
 /// 内容与 kept 层相同而被丢弃的文件没有遗漏铜层：文件名相同（同一套文件放了两份）；或用它自己的文件名

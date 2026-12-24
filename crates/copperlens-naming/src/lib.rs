@@ -8,7 +8,8 @@
 //!
 //! Allegro、PADS 与 DipTrace 的文件名没有约定，由 [`classify_header`] 先凭文件头注释确认生成器，再按各自的规则
 //! 判断。每条规则只看一个文件，需要整包才能下的结论（内层序号、同侧唯一）由层识别给出。DesignSpark
-//! 的板框文件（[`board_outline`]）与 [`outline_fallback`] 一样只是候选。
+//! 的板框文件（[`board_outline`]）与 [`outline_fallback`] 一样只是候选。[`names_non_copper`] 与
+//! [`names_dielectric`] 只用于判断叠层是否可能不全。
 
 use copperlens_model::drill::Plating;
 use copperlens_model::graphics::{GerberHeader, SrcPos};
@@ -18,7 +19,7 @@ pub mod allegro;
 mod altium;
 mod designspark;
 pub mod diptrace;
-mod eagle;
+pub mod eagle;
 mod kicad;
 mod pads;
 
@@ -117,6 +118,24 @@ pub fn outline_fallback(path: &str) -> Option<NamingMatch> {
 /// Altium 机械层文件（扩展名 GM<n>，n ≥ 1）的编号 n：层识别据此找出可能是板框的机械层。
 pub fn mechanical_layer(path: &str) -> Option<u32> {
     altium::mechanical_layer(basename(path))
+}
+
+/// 从文件名看不是铜层：Exact 规则都给出其他角色，或扩展名、KiCad 的层名是没有识别规则的说明层。只用于
+/// 判断叠层是否可能不全，不给出角色。
+pub fn names_non_copper(path: &str) -> bool {
+    let name = basename(path);
+    let found = classify(path);
+    if found.is_empty() {
+        return altium::is_non_copper(name) || kicad::is_non_copper(name);
+    }
+    found
+        .iter()
+        .all(|m| m.strength == Strength::Exact && !m.role.is_copper())
+}
+
+/// 文件名可能是 Altium 的介质层（扩展名只含数字）。只看文件名不能确定：有图元时可能是铜层。
+pub fn names_dielectric(path: &str) -> bool {
+    altium::is_dielectric(basename(path))
 }
 
 /// path 中最后一个 "/" 之后的部分。

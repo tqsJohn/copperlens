@@ -449,7 +449,7 @@ fn copper_missing_resolve_with_is_usable() {
     assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
 }
 
-/// 反例：有角色已知为铜的层时层数照常给出，其余层未知也不影响。
+/// 有角色已知为铜的层时不报 layer_copper_missing；其余 Gerber 层未知时可能还有铜层，层数为 null。
 #[test]
 fn copper_known_has_no_copper_missing() {
     let out = inspect(&[fixture("generated/packages/kicad-style.zip")]);
@@ -465,8 +465,21 @@ fn copper_known_has_no_copper_missing() {
         &gerber(&["%TF.FileFunction,Copper,L1,Top*%"], &[(9_000_000, 0)]),
     ));
     let out = inspect(&inputs);
-    assert_eq!(out["data"]["board"]["copper_layer_count"], 1, "{out}");
+    let board = &out["data"]["board"];
+    assert_eq!(board["copper_layer_count"], Value::Null, "{out}");
     assert!(diags(&out, "layer_copper_missing").is_empty(), "{out}");
+    let open = diags(&out, "layer_stackup_order_unknown");
+    assert_eq!(open.len(), 1, "{out}");
+    let spans = open[0]["spans"].as_array().expect("spans");
+    let paths: Vec<&Value> = spans.iter().map(|s| &s["path"]).collect();
+    assert_eq!(
+        paths,
+        [
+            "EtchLayerBottom.gdo",
+            "EtchLayerTop.gdo",
+            "SoldermaskTop.gdo"
+        ]
+    );
 }
 
 /// 覆盖参数消除钻孔格式的阻断；只有钻孔文件，剩下的唯一阻断来自没有铜层。

@@ -1,9 +1,10 @@
 //! Eagle CAM 文件名规则：旧式扩展名（最后一个 "." 之后），以及 Eagle 9 的文件名（stem 最后一个
-//! "." 分段整段匹配，扩展名限定 gbr / ger / xln）。
+//! "." 分段整段匹配，扩展名限定 gbr / ger / xln）。ly<n> 的 n 是 Eagle 的层号，需要整包才能换算成叠层序号
+//! （[`inner_indices`]）。
 
 use copperlens_model::layer::LayerRole;
 
-use crate::{lookup, numbered, NamingMatch, Rule, Strength, Vendor};
+use crate::{basename, lookup, numbered, NamingMatch, Rule, Strength, Vendor};
 
 /// 固定扩展名。
 const EXTENSIONS: &[Rule] = &[
@@ -84,7 +85,31 @@ fn layer_pair_drill(seg: &str) -> Option<NamingMatch> {
     })
 }
 
-/// ly<n>（n = 2..=15）：内层铜，X2 序号即 n。
+/// 由全部内层的扩展名 ly<n> 推出各层的 X2 序号，与 paths 一一对应；不是两端对称的编号时为 None。
+///
+/// n 是 Eagle 的层号：顶层为 1，底层固定为 16，内层从两端向中间使用（4 层板为 2、15，6 层板为 2、3、14、15）。
+/// 对称是换算的必要条件，不能证明没有缺层：6 层板缺 3 与 14 时，剩下的 2、15 同样对称。调用方须另行确认没有可能
+/// 遗漏的铜层。连续编号（2、3）时 n 本来就是序号，不需要换算。
+pub fn inner_indices(paths: &[&str]) -> Option<Vec<u32>> {
+    let numbers: Vec<u32> = paths
+        .iter()
+        .map(|path| inner_layer(basename(path).rsplit_once('.')?.1)?.copper_index)
+        .collect::<Option<_>>()?;
+    let mut sorted = numbers.clone();
+    sorted.sort_unstable();
+    // 两端各 half 层
+    let half = u32::try_from(numbers.len() / 2).ok()?;
+    let symmetric = (2..=15).filter(|&n: &u32| (n - 1).min(16 - n) <= half);
+    if !sorted.iter().copied().eq(symmetric) {
+        return None;
+    }
+    // 底层 16 是第 2·half + 2 层
+    let index = |&n: &u32| if n <= half + 1 { n } else { n + 2 * half - 14 };
+    Some(numbers.iter().map(index).collect())
+}
+
+/// ly<n>（n = 2..=15）：内层铜。n 是 Eagle 的层号，这里先当作序号给出；从底层一侧编号的内层（如 4 层板的 15）
+/// 须按整包换算（[`inner_indices`]）。
 fn inner_layer(ext: &str) -> Option<NamingMatch> {
     numbered(ext, "ly", "")
         .filter(|n| (2..=15).contains(n))
