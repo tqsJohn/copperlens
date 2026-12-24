@@ -34,6 +34,32 @@ const LAYERS: &[Rule] = &[
     Rule::exact("Margin", LayerRole::Other),
 ];
 
+/// 旧版 KiCad 的说明层、板框与钻孔图：没有识别规则，但不是铜层。
+const LEGACY_NON_COPPER: [&str; 7] = [
+    "Drawings",
+    "Comments",
+    "Eco1",
+    "Eco2",
+    "PCB_Edges",
+    "drl_map",
+    "drl",
+];
+
+/// 层名在 [`LEGACY_NON_COPPER`] 中，或是 [`LAYERS`] 中铜以外的层。旧版也把层名写成 `Dwgs.User`，比较前把 "."
+/// 换成 "_"。
+pub(crate) fn is_non_copper(name: &str) -> bool {
+    let layer = name
+        .rsplit_once('.')
+        .and_then(|(stem, _)| stem.rsplit_once('-'));
+    layer.is_some_and(|(_, layer)| {
+        let layer = layer.replace('.', "_");
+        LEGACY_NON_COPPER
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(&layer))
+            || lookup(LAYERS, Vendor::Kicad, &layer).is_some_and(|found| !found.role.is_copper())
+    })
+}
+
 pub(crate) fn classify(name: &str) -> Option<NamingMatch> {
     let (stem, _ext) = name.rsplit_once('.')?;
     let (_, layer) = stem.rsplit_once('-')?;

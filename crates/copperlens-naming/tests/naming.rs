@@ -6,8 +6,8 @@ use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
 use copperlens_naming::allegro::{allows_name, inner_indices, inner_layer_name, mixed_outline};
 use copperlens_naming::{
-    board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_non_copper,
-    outline_fallback, HeaderMatch, NamingMatch, Strength, Vendor,
+    board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_dielectric,
+    names_non_copper, outline_fallback, HeaderMatch, NamingMatch, Strength, Vendor,
 };
 
 fn found(
@@ -1145,6 +1145,17 @@ fn eagle_inner_indices() {
     }
 }
 
+/// 介质层的扩展名只含数字，不分位数。
+#[test]
+fn dielectric_names() {
+    for name in ["b.1", "dir.x/b.v2.12"] {
+        assert!(names_dielectric(name), "{name}");
+    }
+    for name in ["b.G1", "b.1a", "b.", "1", "b.1/x", "b.\u{0661}", ""] {
+        assert!(!names_dielectric(name), "{name}");
+    }
+}
+
 /// 说明层的文件名不是铜层；铜层、板框与没有规则的文件名都不能这样断定。
 #[test]
 fn non_copper_names() {
@@ -1166,6 +1177,19 @@ fn non_copper_names() {
         "x.GTSL",
         "x.GBSL",
         "x.GM",
+        "x-macro.APR_LIB",
+        "x.apr_lib",
+        "p-Drawings.gbr",
+        "p-Comments.gbr",
+        "p-Eco1.gbr",
+        "p-Eco2.gbr",
+        "p-PCB_Edges.gbr",
+        "p-pcb.edges.gbr",
+        "p-drl_map.pho",
+        "p-NPTH-drl_map.pho",
+        "p-drl.pho",
+        "dir/p-Dwgs.User.gbr",
+        "p-B.Mask.gbr",
     ] {
         assert!(names_non_copper(name), "{name}");
     }
@@ -1182,6 +1206,13 @@ fn non_copper_names() {
         "x.art",
         "x.gl2",
         "x.G2L",
+        "b.2",
+        "p-GND.gbr",
+        "p-Inner1_Cu.gbr",
+        "p-F.Cu.gbr",
+        "p-In1.Cu.gbr",
+        "Drawings.gbr",
+        "p-Drawings",
         "GML",
         "",
     ] {

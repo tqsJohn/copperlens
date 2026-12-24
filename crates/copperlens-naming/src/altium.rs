@@ -26,9 +26,9 @@ const EXTENSIONS: &[Rule] = &[
 ];
 
 /// 不是铜层，但没有识别规则的扩展名：EasyEDA 的装配（GTA / GBA）、机械（GME / GML）、文档（GDL）、钻孔图
-/// （GDD）、自定义（GCL）与补强（GTSL / GBSL）层，Altium 不带编号的机械层（GM）。
-const NON_COPPER: [&str; 10] = [
-    "GTA", "GBA", "GME", "GML", "GDL", "GDD", "GCL", "GTSL", "GBSL", "GM",
+/// （GDD）、自定义（GCL）与补强（GTSL / GBSL）层，Altium 不带编号的机械层（GM）与光圈宏库（APR_LIB）。
+const NON_COPPER: [&str; 11] = [
+    "GTA", "GBA", "GME", "GML", "GDL", "GDD", "GCL", "GTSL", "GBSL", "GM", "APR_LIB",
 ];
 
 /// 映射到 Other 的带编号扩展名：机械层 GM<n>、钻孔图 GD<n>、钻孔引导 GG<n>（n ≥ 1）。
@@ -67,6 +67,12 @@ pub(crate) fn is_non_copper(name: &str) -> bool {
             .iter()
             .any(|known| known.eq_ignore_ascii_case(ext))
     })
+}
+
+/// 扩展名只含数字：Altium 把叠层中的介质层输出为 .1、.2……
+pub(crate) fn is_dielectric(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// 内层扩展名 G<n>（n = 1..=30，ASCII 大小写不敏感）的编号。

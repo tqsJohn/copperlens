@@ -2324,6 +2324,179 @@ fn stack_stays_known_beside_documentation() {
     assert_known(with(kicad_board(), paste), "empty KiCad paste layer");
 }
 
+/// 没有 X2 的 Altium 四层板。
+fn altium_board() -> Files {
+    with(plain_board(), [("b.G1", plain(3)), ("b.G2", plain(4))])
+}
+
+/// 没有图元的 Gerber。
+fn no_objects() -> String {
+    gerber("", "")
+}
+
+/// Altium 的光圈宏库 .APR_LIB，与没有图元的介质层 .1、.2、.3（内容相同时只留一份）都不是铜层。
+#[test]
+fn altium_stack_known_beside_library_and_dielectrics() {
+    let library = "G04:AMPARAMS|DCode=10|Shape=RoundedRectangle|*\n\
+                   %AMROUNDEDRECTD10*\n21,1,1.0,0.5,0,0,0.0*\n%\n"
+        .to_owned();
+    let out = inspect(&outlined(with(
+        altium_board(),
+        [("b-macro.APR_LIB", library)],
+    )));
+    assert_eq!(layer(&out, "b-macro.APR_LIB")["role"], "unknown");
+    assert_eq!(copper_count(&out), 4, "library");
+    assert_ne!(out["data"]["board"]["stackup"], Value::Null, "library");
+    let open = diags(&out, "layer_stackup_order_unknown");
+    assert_eq!(open.len(), 0, "library");
+
+    for names in [&["b.1"][..], &["b.1", "b.2", "b.3"], &["a.GTP", "b.1"]] {
+        let mut board = altium_board();
+        board.extend(names.iter().map(|n| (n.to_string(), no_objects())));
+        let out = inspect(&outlined(board));
+        assert_eq!(out["status"], "ok", "{names:?}");
+        assert_eq!(copper_count(&out), 4, "{names:?}");
+        let copies = diags(&out, "ingest_duplicate_content");
+        assert_eq!(copies.len(), names.len() - 1, "{names:?}");
+    }
+}
+
+/// 反例：.2 / .3 有图元、可能被截断或为负片（没有图元的负片是整面铜），或扩展名不是纯数字时，仍可能是铜层；
+/// 丢弃的拷贝按保留的那一层判断。
+#[test]
+fn stack_open_for_numbered_layers_with_copper() {
+    let truncated = no_objects().replace("M02*\n", "");
+    let negative = no_objects().replace("%LPD*%", "%IPNEG*%\n%LPD*%");
+    let negative_x2 = gerber("%TF.FilePolarity,Negative*%\n", "");
+    let rows: [(&str, Files, &[&str]); 6] = [
+        (
+            "with objects",
+            files([("b.2", plain(3)), ("b.3", plain(4))]),
+            &["b.2", "b.3"],
+        ),
+        (
+            "same objects",
+            files([("b.2", plain(3)), ("b.3", plain(3))]),
+            &["b.2", "b.3"],
+        ),
+        ("truncated", files([("b.2", truncated)]), &["b.2"]),
+        ("negative", files([("b.2", negative.clone())]), &["b.2"]),
+        ("X2 negative", files([("b.2", negative_x2)]), &["b.2"]),
+        (
+            "other names",
+            files([("b.2", no_objects()), ("b.2a", no_objects())]),
+            &["b.2a"],
+        ),
+    ];
+    for (row, extra, open) in rows {
+        let mut board = plain_board();
+        board.extend(extra);
+        let out = inspect(&outlined(board));
+        assert_eq!(out["status"], "blocked", "{row}");
+        assert_stack_open(&out, open, row);
+    }
+    let declared = FileOverride {
+        file: "pkg/b.2".to_owned(),
+        arg: "image_polarity".to_owned(),
+        value: "negative".to_owned(),
+    };
+    let board = with(plain_board(), [("b.2", negative)]);
+    let out = inspect_with(&board, &[declared]);
+    assert_stack_open(&out, &["b.2"], "declared negative");
+}
+
+/// 旧版 KiCad 的说明层、板框与钻孔图没有识别规则，但不是铜层；层名中的 "." 与 "_" 相同。
+#[test]
+fn kicad_stack_known_beside_legacy_documentation() {
+    for name in [
+        "p-Drawings.gbr",
+        "p-Comments.gbr",
+        "p-Eco1.gbr",
+        "p-Eco2.gbr",
+        "p-PCB_Edges.gbr",
+        "p-drl_map.pho",
+        "p-NPTH-drl_map.pho",
+        "p-drl.pho",
+        "p-Dwgs.User.gbr",
+        "p-Edge.Cuts.gbr",
+    ] {
+        let out = inspect(&outlined(with(kicad_board(), [(name, plain(3))])));
+        assert_eq!(out["status"], "ok", "{name}");
+        assert_eq!(copper_count(&out), 2, "{name}");
+    }
+    for name in [
+        "p-GND.gbr",
+        "p-Inner1_Cu.gbr",
+        "p-Inner1.Cu.gbr",
+        "p-In1.Cu.gbr",
+        "p-F.Cu.gbr",
+        "p-Drawings2.gbr",
+    ] {
+        let out = inspect(&outlined(with(kicad_board(), [(name, plain(3))])));
+        assert_eq!(out["status"], "blocked", "{name}");
+        assert_stack_open(&out, &[name], name);
+    }
+    // 铜层取自 Allegro 文件头时没有例外
+    let name = "p-Drawings.gbr";
+    let out = inspect(&with(allegro_board(), [(name, plain(3))]));
+    assert_stack_open(&out, &[name], "Allegro");
+}
+
+/// 无法识别的文件只因文件名是顶层铜或底层铜而可疑时，该侧铜层已经识别到就不算：KiCad 的 .cmp 是元件对应表。
+#[test]
+fn unrecognized_side_file_beside_identified_copper() {
+    let text = || "Cmp-Mod V01 Created by CvPcb\n".to_owned();
+    for name in ["p.cmp", "p.sol", "p.GTL"] {
+        let out = inspect(&outlined(with(kicad_board(), [(name, text())])));
+        assert_eq!(out["status"], "ok", "{name}");
+        assert_eq!(copper_count(&out), 2, "{name}");
+    }
+
+    let bottom = || files([("p-B_Cu.gbr", plain(2))]);
+    let eagle = || files([("a.cmp", plain(1)), ("a.sol", plain(2))]);
+    let rows: [(&str, Files, &str); 5] = [
+        ("no top", with(bottom(), [("p.cmp", text())]), "p.cmp"),
+        (
+            "two sides in the name",
+            with(bottom(), [("p-B_Cu.cmp", text())]),
+            "p-B_Cu.cmp",
+        ),
+        ("inner", with(kicad_board(), [("p.ly2", text())]), "p.ly2"),
+        (
+            "extension of a layer",
+            with(eagle(), [("b.cmp", text())]),
+            "b.cmp",
+        ),
+        (
+            ".gbr",
+            with(kicad_board(), [("q-F_Cu.gbr", text())]),
+            "q-F_Cu.gbr",
+        ),
+    ];
+    for (row, files, open) in rows {
+        let out = inspect(&outlined(files));
+        assert_eq!(out["status"], "blocked", "{row}");
+        assert_stack_open(&out, &[open], row);
+    }
+    // 铜层取自 Allegro 文件头或弱文件名规则时没有例外
+    for (row, board) in [("Allegro", allegro_board()), ("PADS", pads_board())] {
+        for name in ["p.cmp", "p.GTL"] {
+            let out = inspect(&with(board.clone(), [(name, text())]));
+            assert_stack_open(&out, &[name], &format!("{row} {name}"));
+        }
+    }
+}
+
+/// 跳过的符号链接没有读过内容，文件名是已识别到的一侧铜层时仍可能是铜层。
+#[cfg(unix)]
+#[test]
+fn stack_open_for_skipped_symlink_named_as_side_copper() {
+    for link in ["x.cmp", "x.GTL"] {
+        let out = with_symlink(&kicad_board(), "p-F_Cu.gbr", link);
+        assert_stack_open(&out, &[link], link);
+    }
+}
+
 /// 两个及以上铜层的序号必须与从顶到底的位置相符，且顶层、底层都在：否则叠层与层数为 null。由文件名推出的
 /// 内层序号随之为 null，X2 声明的序号保留。
 #[test]
@@ -2578,6 +2751,108 @@ fn eagle_inner_layers_number_from_both_ends() {
     for name in ["p.ly2", "p.ly3", "p.ly15"] {
         assert_eq!(layer(&out, name)["copper_index"], Value::Null, "{name}");
     }
+}
+
+/// 可能还有铜层，或顶层、底层不是各一个时，{2, 15} 不能说明是四层板：内层都没有序号，叠层为 null，诊断仍列出
+/// 可能是铜层的文件。
+#[test]
+fn eagle_inner_layers_need_a_closed_stack() {
+    let board = || {
+        files([
+            ("p.cmp", plain(1)),
+            ("p.sol", plain(2)),
+            ("p.ly2", plain(3)),
+            ("p.ly15", plain(4)),
+        ])
+    };
+    let without = |name: &str| {
+        let mut files = board();
+        files.retain(|(n, _)| n != name);
+        files
+    };
+    let two_functions = |x| {
+        let head = file_function("Copper,L3,Inr") + &file_function("Copper,L4,Inr");
+        gerber(&head, &pad(x, 5))
+    };
+    let rows: [(&str, Files, &[&str]); 8] = [
+        (
+            "empty inner layers",
+            with(
+                board(),
+                [("p.ly3", String::new()), ("p.ly14", "\n".to_owned())],
+            ),
+            &["p.ly14", "p.ly3"],
+        ),
+        (
+            "unknown inner layers",
+            with(board(), [("l3.gbr", plain(5)), ("l14.gbr", plain(6))]),
+            &["l14.gbr", "l3.gbr"],
+        ),
+        (
+            "role conflicts",
+            with(
+                board(),
+                [("p.ly3", two_functions(5)), ("p.ly14", two_functions(6))],
+            ),
+            &[],
+        ),
+        ("no top", without("p.cmp"), &[]),
+        ("no bottom", without("p.sol"), &[]),
+        (
+            "empty top",
+            with(without("p.cmp"), [("p.cmp", String::new())]),
+            &["p.cmp"],
+        ),
+        ("two tops", with(board(), [("q.cmp", plain(5))]), &[]),
+        (
+            "X2 on one inner layer",
+            edited(board(), "p.ly15", |_| x2("Copper,L5,Inr", 4)),
+            &[],
+        ),
+    ];
+    for (row, files, open) in rows {
+        let declared = row == "X2 on one inner layer";
+        let out = inspect(&outlined(files));
+        assert_eq!(out["status"], "blocked", "{row}");
+        assert_eq!(copper_count(&out), &Value::Null, "{row}");
+        assert_eq!(out["data"]["board"]["stackup"], Value::Null, "{row}");
+        for (name, index) in [("p.ly2", 2), ("p.ly15", 15)] {
+            let inner = layer(&out, name);
+            let kept = (declared && name == "p.ly15").then_some(5);
+            assert_eq!(inner["copper_index"], json!(kept), "{row} {name}");
+            let claims = inner["claims"].as_array().expect("claims");
+            let claim = claims.last().expect("claim");
+            assert_eq!(claim["copper_index"], index, "{row} {name}");
+        }
+        let found = diags(&out, "layer_stackup_order_unknown");
+        assert_eq!(found.len(), 1 + usize::from(!open.is_empty()), "{row}");
+        let listed = |diag: &&Value| {
+            let spans = diag["spans"].as_array().expect("spans");
+            let paths: Vec<&str> = spans.iter().filter_map(|s| s["path"].as_str()).collect();
+            let open: Vec<String> = open.iter().map(|n| format!("pkg/{n}")).collect();
+            paths == open
+        };
+        assert!(open.is_empty() || found.iter().any(listed), "{row}");
+    }
+}
+
+/// 旧版少了两个内层文件时，它的 ly15 不与完整的新版中的 L3 配对。
+#[test]
+fn eagle_diff_does_not_pair_unnumbered_layers() {
+    let complete = files([
+        ("p.cmp", plain(1)),
+        ("p.sol", plain(2)),
+        ("p.ly2", plain(3)),
+        ("p.ly3", plain(4)),
+        ("p.ly14", plain(5)),
+        ("p.ly15", plain(6)),
+    ]);
+    let partial = edited(complete.clone(), "p.ly3", |_| String::new());
+    let partial = edited(partial, "p.ly14", |_| "\n".to_owned());
+    let out = diff_sides(&partial, &complete);
+    let pairs = out["data"]["layer_pairs"].as_array().expect("layer_pairs");
+    let mut inner = pairs.iter().filter(|p| p["key"]["role"] == "copper_inner");
+    assert!(inner.all(|p| p["status"] != "paired"), "{pairs:?}");
 }
 
 /// 角色冲突的层可能是铜层：layer_role_ambiguous 同时登记为 null 的铜层数，叠层照常列出。

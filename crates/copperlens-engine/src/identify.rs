@@ -17,9 +17,8 @@
 //! Allegro、PADS 与 DipTrace 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明
 //! 一起传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。只有
 //! 文件名给出角色时，Allegro 文件头写明的内容与它矛盾则不采用，不矛盾则采用并报 layer_role_conflict。有
-//! DipTrace 的声明时不用文件名规则给出的内层铜（[`naming_claims`]），它的内层在全部层识别之后才编号
-//! （[`number_diptrace_layers`]）；文件名表明其他用途时仍按下述优先级处理。Eagle 的 ly<n> 也要看整包，由
-//! [`number_eagle_layers`] 换算成叠层序号。
+//! DipTrace 的声明时不用文件名规则给出的内层铜（[`naming_claims`]）；文件名表明其他用途时仍按下述优先级处理。
+//! DipTrace 的 G<n> 与 Eagle 的 ly<n> 都要看整包，在全部层识别之后才编号（[`number_inner_layers`]）。
 //!
 //! 不论铜层来自哪个来源，都由 [`open_stack_diag`] 检查输入是否都已识别，以及 gbrjob 声明的铜层是否都在；
 //! Allegro 文件头与弱文件名规则给出的铜层没有例外。
@@ -60,7 +59,7 @@ use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Spa
 use copperlens_naming::allegro::MIXED_OUTLINE_RULE;
 use copperlens_naming::{
     classify, diptrace, eagle, mechanical_layer, names_non_copper, outline_fallback, NamingMatch,
-    Strength, Vendor,
+    Strength,
 };
 
 /// 消歧参数名。
@@ -322,8 +321,8 @@ pub fn stack_order(
 }
 
 /// 序号与位置不符的铜层：(layers 的下标, 序号, 应有的序号)，从顶到底。两个及以上铜层从顶到底必须依次为 1..=n，
-/// 没有顶层时从 2 起。没有序号的底层（文件名规则）不核对。只有一个铜层（单层板或单个文件）时没有可核对的，
-/// 内层缺序号与位置重复另行阻断，都为空。
+/// 没有顶层时从 2 起；同一位置有多个时只看第一个。没有序号的底层（文件名规则）不核对。只有一个铜层（单层板或
+/// 单个文件）时没有可核对的，内层缺序号另行阻断，都为空。
 fn misnumbered<'a>(layers: impl IntoIterator<Item = &'a LayerIdentity>) -> Vec<(usize, u32, u32)> {
     // 键的次序就是从顶到底的次序
     let mut copper = BTreeMap::new();
@@ -332,9 +331,10 @@ fn misnumbered<'a>(layers: impl IntoIterator<Item = &'a LayerIdentity>) -> Vec<(
             continue;
         };
         let key = position_key(role, layer.copper_index);
-        if key.is_none() || copper.insert(key, (i, layer.copper_index)).is_some() {
+        if key.is_none() {
             return Vec::new();
         }
+        copper.entry(key).or_insert((i, layer.copper_index));
     }
     if copper.len() < 2 {
         return Vec::new();
@@ -578,9 +578,9 @@ fn override_claims(
 
 /// 文件名规则：Drill 规则只用于 Excellon，其余规则只用于 Gerber。
 /// 文件头已说明是 DipTrace 的 G<n> 时不用其中的内层铜声明：扩展名与主干都由用户填写，内层序号只由整包判断
-/// （[`number_diptrace_layers`]）。文件名表明其他用途时仍按优先级处理。
+/// （[`number_inner_layers`]）。文件名表明其他用途时仍按优先级处理。
 fn naming_claims(input: &IdentifyInput) -> Vec<RoleClaim> {
-    let by_diptrace = input.claims.iter().any(is_diptrace_inner);
+    let by_diptrace = input.claims.iter().any(|c| is_by_rule(c, DIPTRACE_INNER));
     classify(&input.path)
         .into_iter()
         .filter(|found| !(by_diptrace && found.role == LayerRole::CopperInner))
@@ -1144,13 +1144,14 @@ fn incomplete_diag(
 /// 对不上的 gbrjob jobs 时，识别出的铜层可能不全：返回阻断叠层与铜层数的 layer_stackup_order_unknown。
 ///
 /// 铜层都由 X2、gbrjob 或确定的文件名规则等给出时：底层声明的序号等于铜层数且各层齐全的不检查，文件名表明不是
-/// 铜层的文件不算。有铜层取自 Allegro 文件头或弱文件名规则时没有这两条例外。文件名是铜层而文件头与之矛盾的
-/// 底片，任何情况下都算。
+/// 铜层的文件，与 not_copper（文件名不能排除，但结合内容或其他层看不是铜层）中的文件不算。有铜层取自 Allegro
+/// 文件头或弱文件名规则时没有这些例外。文件名是铜层而文件头与之矛盾的底片，任何情况下都算。
 ///
-/// DipTrace 的内层只在这里返回 None 时才编号（[`number_diptrace_layers`]）。
+/// 内层须按整包编号的，只在这里返回 None 时才编号（[`number_inner_layers`]）。
 pub(crate) fn open_stack_diag(
     layers: &[BoardLayer],
     unseen: &[&str],
+    not_copper: &BTreeSet<&str>,
     jobs: &[&str],
 ) -> Option<Diagnostic> {
     let copper: Vec<&LayerIdentity> = layers
@@ -1175,8 +1176,10 @@ pub(crate) fn open_stack_diag(
         });
     // 齐全时 gbrjob 与它不一致只报 layer_job_layer_count_mismatch
     let jobs = if complete { &[] } else { jobs };
-    // 没有遗漏，或从文件名看是说明性的层；文件名是铜层而文件头与之矛盾的底片总是可能的铜层
-    let settled = |path: &str| complete || !unconfirmed && names_non_copper(path);
+    // 没有遗漏，或已知不是铜层；文件名是铜层而文件头与之矛盾的底片总是可能的铜层
+    let settled = |path: &str| {
+        complete || !unconfirmed && (names_non_copper(path) || not_copper.contains(path))
+    };
     let unknown = layers.iter().filter(|l| {
         matches!(l.content, LayerContent::Gerber(_))
             && l.identity.role == ResultValue::Known(LayerRole::Unknown)
@@ -1221,24 +1224,35 @@ pub(crate) fn open_stack_diag(
     )
 }
 
-/// DipTrace 的 G<n> 声明（DipTrace 只有这一条规则）：识别单个文件时没有序号。
-fn is_diptrace_inner(claim: &RoleClaim) -> bool {
-    claim.source == Source::NamingRule && claim.detail.starts_with(Vendor::DipTrace.as_str())
+/// 内层序号须按整包推出的文件名规则：声明的 detail，与由全部内层的 path 推出序号的函数。
+type InnerRule = (&'static str, fn(&[&str]) -> Option<Vec<u32>>);
+
+const DIPTRACE_INNER: &str = "diptrace:G<n>";
+
+/// DipTrace 的声明没有序号，只看一个文件不能确定；Eagle 的声明带层号，须换算。
+const INNER_RULES: [InnerRule; 2] = [
+    (DIPTRACE_INNER, diptrace::inner_indices),
+    ("eagle:ly<n>", eagle::inner_indices),
+];
+
+fn is_by_rule(claim: &RoleClaim, rule: &str) -> bool {
+    claim.source == Source::NamingRule && claim.detail == rule
 }
 
-/// 有 DipTrace 的 G<n> 声明的层。
-pub(crate) fn has_diptrace_inner(layers: &[BoardLayer]) -> bool {
+/// 有 [`INNER_RULES`] 的声明的层。
+pub(crate) fn has_package_numbered_inner(layers: &[BoardLayer]) -> bool {
     let mut claims = layers.iter().flat_map(|l| &l.identity.claims);
-    claims.any(is_diptrace_inner)
+    claims.any(|c| INNER_RULES.iter().any(|(rule, _)| is_by_rule(c, rule)))
 }
 
-/// 按最终角色给 DipTrace 的内层编号，序号同时写入各层的 diptrace:G<n> 声明。调用方须先确认没有遗漏的铜层
+/// 按最终角色给 [`INNER_RULES`] 的内层编号，序号同时写入各层中该规则的声明。调用方须先确认没有遗漏的铜层
 /// （[`open_stack_diag`] 为 None）。以下任一条不成立时都不编号，不给部分序号，叠层由 [`stack_order`] 阻断：
 ///
 /// - 恰有一个顶层铜与一个底层铜，没有角色被阻断的 Gerber 层（它可能是铜）；
-/// - 内层都有 diptrace:G<n> 声明，且 `copperlens_naming::diptrace::inner_indices` 能确定；
-/// - 其他来源已给出的内层序号与推出的一致。
-pub(crate) fn number_diptrace_layers(layers: &mut [BoardLayer]) {
+/// - 内层都有同一条规则的声明，且该规则能推出序号；
+/// - 声明没有序号的（DipTrace），其他来源已给出的内层序号与推出的一致；声明带层号的（Eagle），角色都取自该
+///   规则。
+pub(crate) fn number_inner_layers(layers: &mut [BoardLayer]) {
     let has_role = |l: &BoardLayer, role| l.identity.role == ResultValue::Known(role);
     let count = |role| layers.iter().filter(|l| has_role(l, role)).count();
     let undecided = |l: &BoardLayer| {
@@ -1254,48 +1268,27 @@ pub(crate) fn number_diptrace_layers(layers: &mut [BoardLayer]) {
         .iter_mut()
         .filter(|l| has_role(l, LayerRole::CopperInner))
         .collect();
-    if !inner
-        .iter()
-        .all(|l| l.identity.claims.iter().any(is_diptrace_inner))
-    {
-        return;
-    }
     let paths: Vec<&str> = inner.iter().map(|l| l.path.as_str()).collect();
-    let Some(indices) = diptrace::inner_indices(&paths) else {
-        return;
-    };
-    let mut numbered = inner.iter().zip(&indices);
-    if !numbered.all(|(l, &index)| agrees(l.identity.copper_index, Some(index))) {
-        return;
-    }
-    for (layer, index) in inner.iter_mut().zip(indices) {
-        let identity = &mut layer.identity;
-        identity.copper_index = Some(index);
-        for claim in identity.claims.iter_mut().filter(|c| is_diptrace_inner(c)) {
-            claim.copper_index = Some(index);
-        }
-    }
-}
-
-/// 内层都由 Eagle 的 ly<n> 识别时，把 Eagle 层号换算成叠层序号（[`eagle::inner_indices`]）。
-pub(crate) fn number_eagle_layers(layers: &mut [BoardLayer]) {
-    let mut inner: Vec<&mut BoardLayer> = layers
-        .iter_mut()
-        .filter(|l| l.identity.role == ResultValue::Known(LayerRole::CopperInner))
-        .collect();
-    let by_eagle = |l: &&mut BoardLayer| l.identity.detail.as_deref() == Some("eagle:ly<n>");
-    let paths: Vec<&str> = inner.iter().map(|l| l.path.as_str()).collect();
-    let Some(indices) = eagle::inner_indices(&paths).filter(|_| inner.iter().all(by_eagle)) else {
+    let numbered = INNER_RULES.iter().find_map(|&(rule, inner_indices)| {
+        let indices = inner_indices(&paths)?;
+        let fits = |identity: &LayerIdentity, index| {
+            let claim = identity.claims.iter().find(|c| is_by_rule(c, rule));
+            claim.is_some_and(|claim| match claim.copper_index {
+                None => agrees(identity.copper_index, Some(index)),
+                Some(_) => identity.detail.as_deref() == Some(rule),
+            })
+        };
+        let mut all = inner.iter().zip(&indices);
+        all.all(|(l, &index)| fits(&l.identity, index))
+            .then_some((rule, indices))
+    });
+    let Some((rule, indices)) = numbered else {
         return;
     };
     for (layer, index) in inner.iter_mut().zip(indices) {
         let identity = &mut layer.identity;
         identity.copper_index = Some(index);
-        for claim in identity
-            .claims
-            .iter_mut()
-            .filter(|c| c.detail == "eagle:ly<n>")
-        {
+        for claim in identity.claims.iter_mut().filter(|c| is_by_rule(c, rule)) {
             claim.copper_index = Some(index);
         }
     }

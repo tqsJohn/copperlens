@@ -88,7 +88,8 @@ fn layer_pair_drill(seg: &str) -> Option<NamingMatch> {
 /// 由全部内层的扩展名 ly<n> 推出各层的 X2 序号，与 paths 一一对应；不是两端对称的编号时为 None。
 ///
 /// n 是 Eagle 的层号：顶层为 1，底层固定为 16，内层从两端向中间使用（4 层板为 2、15，6 层板为 2、3、14、15）。
-/// 只有这种对称的集合能确定没有缺层；连续编号（2、3）时 n 本来就是序号。
+/// 对称是换算的必要条件，不能证明没有缺层：6 层板缺 3 与 14 时，剩下的 2、15 同样对称。调用方须另行确认没有可能
+/// 遗漏的铜层。连续编号（2、3）时 n 本来就是序号，不需要换算。
 pub fn inner_indices(paths: &[&str]) -> Option<Vec<u32>> {
     let numbers: Vec<u32> = paths
         .iter()
@@ -107,7 +108,8 @@ pub fn inner_indices(paths: &[&str]) -> Option<Vec<u32>> {
     Some(numbers.iter().map(index).collect())
 }
 
-/// ly<n>（n = 2..=15）：内层铜，n 是 Eagle 的层号，多数情况下就是 X2 序号（见 [`inner_indices`]）。
+/// ly<n>（n = 2..=15）：内层铜。n 是 Eagle 的层号，这里先当作序号给出；从底层一侧编号的内层（如 4 层板的 15）
+/// 须按整包换算（[`inner_indices`]）。
 fn inner_layer(ext: &str) -> Option<NamingMatch> {
     numbered(ext, "ly", "")
         .filter(|n| (2..=15).contains(n))
