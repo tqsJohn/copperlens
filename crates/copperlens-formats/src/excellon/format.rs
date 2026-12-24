@@ -23,14 +23,15 @@ use copperlens_model::graphics::SrcPos;
 use copperlens_model::nm::Nm;
 use copperlens_model::source::{Provenance, Source, Span};
 
-use super::body::{self, Stmt};
+use super::body;
 use super::coord::{self, zero_mode_rule, Shape};
 use super::header::Scan;
 use super::overrides::{self, digits_text, format_value, unit_text, zeros_text, FormatSpec};
 use super::rerank;
 
-/// 候选表（action (5)，按表序）：(单位, 零省略, 整数位, 小数位)。
-const CANDIDATE_TABLE: [(LengthUnit, ZeroMode, u8, u8); 9] = [
+/// 候选表（action (5)，按表序）：(单位, 零省略, 整数位, 小数位)。末尾两行 metric 2:5 是语料实测读法
+/// （D-4），追加在最后以保持原有行的表序。
+const CANDIDATE_TABLE: [(LengthUnit, ZeroMode, u8, u8); 11] = [
     (LengthUnit::Inch, ZeroMode::Tz, 2, 4),
     (LengthUnit::Inch, ZeroMode::Tz, 2, 5),
     (LengthUnit::Inch, ZeroMode::Tz, 2, 6),
@@ -40,6 +41,8 @@ const CANDIDATE_TABLE: [(LengthUnit, ZeroMode, u8, u8); 9] = [
     (LengthUnit::Mm, ZeroMode::Tz, 4, 4),
     (LengthUnit::Mm, ZeroMode::Lz, 3, 3),
     (LengthUnit::Mm, ZeroMode::Lz, 4, 4),
+    (LengthUnit::Mm, ZeroMode::Tz, 2, 5),
+    (LengthUnit::Mm, ZeroMode::Lz, 2, 5),
 ];
 
 /// 格式不能确定时阻断的输出字段。
@@ -79,13 +82,27 @@ pub(super) struct DigitStats {
     pub lead_zero: Option<(usize, SrcPos)>,
     /// 以 0 结尾的数字串中最短的位数及其行。
     pub trail_zero: Option<(usize, SrcPos)>,
+    /// 第一处无法解析的坐标数字串或坐标行（D-1：有它时不按满位豁免零省略）。
+    pub undecodable: Option<SrcPos>,
 }
 
 impl DigitStats {
-    /// 统计一个坐标数字串（含小数点或全为 0 的不计）。
+    /// 统计一个坐标数字串（含小数点或全为 0 的不计）；不是合法数字、或带小数点却无法解析的数字串记入
+    /// undecodable。
     pub(super) fn add(&mut self, text: &[u8], pos: SrcPos) {
-        let Shape::Fixed { digits, .. } = coord::shape(text) else {
-            return;
+        let digits = match coord::shape(text) {
+            Shape::Fixed { digits, .. } => digits,
+            Shape::Invalid => {
+                self.undecodable.get_or_insert(pos);
+                return;
+            }
+            Shape::Decimal => {
+                if coord::decode(text, NumberFormat::Decimal).is_err() {
+                    self.undecodable.get_or_insert(pos);
+                }
+                return;
+            }
+            Shape::Zero => return,
         };
         let len = digits.len();
         self.min_len = if self.count == 0 {
@@ -157,11 +174,14 @@ impl<'d> Sets<'d> {
         self.unit.len() > 1 || self.zeros.len() > 1 || self.digits.len() > 1
     }
 
-    /// 各分量的取值：覆盖给出的分量优先，否则取唯一的声明值。
-    fn resolve(&self, ovr: Option<FormatSpec>) -> Resolved {
+    /// 各分量的取值：覆盖给出的分量优先，否则取唯一的声明值；零省略最后才取满位豁免（D-1）。
+    fn resolve(&self, ovr: Option<FormatSpec>, exempt: Option<ZeroMode>) -> Resolved {
         Resolved {
             unit: ovr.map(|o| o.unit).or_else(|| single(&self.unit)),
-            zeros: ovr.and_then(|o| o.zeros).or_else(|| single(&self.zeros)),
+            zeros: ovr
+                .and_then(|o| o.zeros)
+                .or_else(|| single(&self.zeros))
+                .or(exempt),
             digits: ovr.and_then(|o| o.digits).or_else(|| single(&self.digits)),
         }
     }
@@ -248,13 +268,33 @@ pub(super) struct Decision {
     pub diags: Vec<Diagnostic>,
 }
 
+/// D-1 满位豁免：单位与位数各自只有一个文件声明值、任何分量都没有冲突、零省略未声明（也没有 decimal
+/// 声明：KiCad 在零省略位置写 decimal 与定宽坐标矛盾），且全部需要格式才能解码的数字串（孔坐标、R 增量、
+/// G00–G03 的 X / Y 与 A / I / J、G85 两端）都恰为 整数位 + 小数位 位、没有无法解析的坐标数字串或坐标行
+/// 时，LZ 与 TZ 的取值逐一相同，零省略按 TZ。只看文件声明，用户覆盖给出的单位或位数不触发豁免。
+fn full_width_zeros(scan: &Scan<'_>, sets: &Sets<'_>) -> Option<ZeroMode> {
+    let (int_digits, dec_digits) = single(&sets.digits)?;
+    let exempt = !sets.conflict()
+        && sets.zeros.is_empty()
+        && sets.decimal.is_empty()
+        && single(&sets.unit).is_some()
+        && scan.digits.undecodable.is_none()
+        && scan
+            .digits
+            .all_full_width(usize::from(int_digits) + usize::from(dec_digits));
+    exempt.then_some(ZeroMode::Tz)
+}
+
 /// 按声明与覆盖判定格式。
 pub(super) fn decide(scan: &Scan<'_>, ovr: Option<FormatSpec>, path: &str) -> Decision {
     let sets = Sets::new(&scan.decls);
     let needs_fixed = scan.digits.count > 0;
     let decimal_declared = !sets.decimal.is_empty();
-    let declared = sets.resolve(None).format(needs_fixed, decimal_declared);
-    let effective = sets.resolve(ovr);
+    let exempt = full_width_zeros(scan, &sets);
+    let declared = sets
+        .resolve(None, exempt)
+        .format(needs_fixed, decimal_declared);
+    let effective = sets.resolve(ovr, exempt);
     let format = effective.format(needs_fixed, decimal_declared);
     let mut diags = Vec::new();
     if sets.conflict() || declared.is_none() {
@@ -270,7 +310,7 @@ pub(super) fn decide(scan: &Scan<'_>, ovr: Option<FormatSpec>, path: &str) -> De
         diags.extend(override_applied(&sets, spec, path));
     }
     let provenance = format
-        .map(|f| provenance(&sets, ovr, f, path))
+        .map(|f| provenance(&sets, ovr, f, exempt.is_some(), path))
         .unwrap_or_default();
     Decision {
         format,
@@ -282,7 +322,7 @@ pub(super) fn decide(scan: &Scan<'_>, ovr: Option<FormatSpec>, path: &str) -> De
 /// 覆盖值是否使该文件的格式确定。
 pub(super) fn resolved_by(scan: &Scan<'_>, ovr: FormatSpec) -> bool {
     let sets = Sets::new(&scan.decls);
-    sets.resolve(Some(ovr))
+    sets.resolve(Some(ovr), full_width_zeros(scan, &sets))
         .format(scan.digits.count > 0, !sets.decimal.is_empty())
         .is_some()
 }
@@ -398,8 +438,9 @@ fn candidate_specs(sets: &Sets<'_>, stats: &DigitStats, full: bool) -> Vec<Forma
         }
     }
     if sets.digits.is_empty() {
-        // 只保留 整数位 + 小数位 ≥ 已观察最大位数的候选
+        // 只保留 整数位 + 小数位 ≥ 已观察最大位数的候选，再合并取值完全相同的候选
         rows.retain(|&spec| width(spec) >= stats.max_len());
+        rows = merge_equivalent(rows);
     }
     let mut out: Vec<FormatSpec> = Vec::new();
     for spec in rows {
@@ -410,6 +451,27 @@ fn candidate_specs(sets: &Sets<'_>, stats: &DigitStats, full: bool) -> Vec<Forma
                 .iter()
                 .any(|kept| kept.unit == spec.unit && kept.digits == spec.digits);
         if !twin {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+/// 取值完全相同的候选只保留表序靠前的一个（D-4）：宽度都已不小于最长位数时，TZ 按小数位右对齐，
+/// 小数位相同的 TZ 读法逐一同值；LZ 按整数位左对齐，整数位相同的 LZ 读法逐一同值。
+fn merge_equivalent(rows: Vec<FormatSpec>) -> Vec<FormatSpec> {
+    let mut out: Vec<FormatSpec> = Vec::new();
+    for spec in rows {
+        let same = out.iter().any(|kept| {
+            kept.unit == spec.unit
+                && kept.zeros == spec.zeros
+                && match (spec.zeros, kept.digits, spec.digits) {
+                    (Some(ZeroMode::Tz), Some((_, a)), Some((_, b))) => a == b,
+                    (Some(ZeroMode::Lz), Some((a, _)), Some((b, _))) => a == b,
+                    _ => false,
+                }
+        });
+        if !same {
             out.push(spec);
         }
     }
@@ -452,13 +514,14 @@ fn candidate(scan: &Scan<'_>, sets: &Sets<'_>, spec: FormatSpec, path: &str) -> 
     Candidate {
         interpretation: overrides::interpretation(spec),
         evidence,
-        consequence: consequence(&scan.stmts, spec, path),
+        consequence: consequence(scan, spec, path),
         confidence: Confidence::Low,
         recommended: false,
     }
 }
 
-/// 位数分布证据（Source::GeometryEvidence）：最长数字串恰为 整数位 + 小数位 时支持；TZ 省略前导零、
+/// 位数分布证据（Source::GeometryEvidence）：只有全部数字串都恰为 整数位 + 小数位 位时才支持（有不满位的
+/// 数字串时最长位数说明不了位数，记为中性，只保留候选宽度 ≥ 最长位数的过滤，D-4）；TZ 省略前导零、
 /// LZ 省略尾随零，出现不满位却带前导 / 尾随零的数字串时反对。
 fn digit_evidence(stats: &DigitStats, spec: FormatSpec, path: &str) -> Vec<Evidence> {
     let (Some(zeros), Some((int_digits, dec_digits))) = (spec.zeros, spec.digits) else {
@@ -466,19 +529,15 @@ fn digit_evidence(stats: &DigitStats, spec: FormatSpec, path: &str) -> Vec<Evide
     };
     let width = width(spec);
     let mut out = Vec::new();
-    if let Some((len, pos)) = stats.longest.filter(|&(len, _)| len == width) {
-        let note = if stats.all_full_width(width) {
-            "; every such coordinate has all digits, so lz and tz read the same"
-        } else {
-            ""
-        };
+    if let Some((len, pos)) = stats.longest.filter(|_| stats.all_full_width(width)) {
         out.push(digit_note(
             Stance::Supports,
             pos,
             path,
             format!(
                 "digits: the longest coordinate without a decimal point has {len} digits, \
-                 matching {int_digits}:{dec_digits}{note}"
+                 matching {int_digits}:{dec_digits}; every such coordinate has all digits, so lz \
+                 and tz read the same"
             ),
         ));
     }
@@ -557,11 +616,11 @@ fn stances<T: Copy + PartialEq>(
 
 /// 用候选格式重新执行得到的后果预览：孔位 / 槽孔包围盒与孔径范围（nm）。
 fn consequence(
-    stmts: &[Stmt<'_>],
+    scan: &Scan<'_>,
     spec: FormatSpec,
     path: &str,
 ) -> BTreeMap<String, ConsequenceValue> {
-    let exec = body::execute(stmts, Some(spec.format()), path);
+    let exec = body::execute(scan, Some(spec.format()), path);
     let bbox = exec.bbox();
     let range = exec.diameter_range();
     let values: [(&str, Option<Nm>); 4] = [
@@ -784,11 +843,12 @@ fn differ<T: Copy + PartialEq>(
     }
 }
 
-/// 格式确定时每个分量的来源。
+/// 格式确定时每个分量的来源；零省略来自满位豁免（D-1）时，按位数声明记录“未声明；满位”。
 fn provenance(
     sets: &Sets<'_>,
     ovr: Option<FormatSpec>,
     format: ExcellonFormat,
+    exempt: bool,
     path: &str,
 ) -> Vec<Provenance> {
     let mut out = Vec::new();
@@ -805,13 +865,30 @@ fn provenance(
             int_digits,
             dec_digits,
         } => {
-            origin(
-                &mut out,
-                ovr.and_then(|o| o.zeros),
-                &sets.zeros,
-                path,
-                &format!("zeros={}; {}", zeros_text(zeros), zero_mode_rule(zeros)),
-            );
+            let overridden = ovr.and_then(|o| o.zeros);
+            if overridden.is_none() && sets.zeros.is_empty() && exempt {
+                let width = u16::from(int_digits) + u16::from(dec_digits);
+                let detail = format!(
+                    "zeros=not declared; full width: every coordinate without a decimal point has \
+                     all {width} digits of {int_digits}:{dec_digits}, so zero suppression does not \
+                     affect any value (decoded as tz)"
+                );
+                if let Some((_, decls)) = sets.digits.first() {
+                    out.extend(
+                        decls
+                            .iter()
+                            .map(|decl| declared(decl, path, detail.clone())),
+                    );
+                }
+            } else {
+                origin(
+                    &mut out,
+                    overridden,
+                    &sets.zeros,
+                    path,
+                    &format!("zeros={}; {}", zeros_text(zeros), zero_mode_rule(zeros)),
+                );
+            }
             origin(
                 &mut out,
                 ovr.and_then(|o| o.digits),
@@ -859,5 +936,64 @@ fn declared(decl: &Decl, path: &str, detail: String) -> Provenance {
         source: decl.source,
         span: Some(decl.pos.to_span(path)),
         detail: Some(detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_equivalent_keeps_first_value_reading() {
+        let spec =
+            |unit, zeros, int_digits, dec_digits| table_spec((unit, zeros, int_digits, dec_digits));
+        let (inch, mm) = (LengthUnit::Inch, LengthUnit::Mm);
+        let (tz, lz) = (ZeroMode::Tz, ZeroMode::Lz);
+        let rows = vec![
+            spec(inch, tz, 2, 4),
+            spec(inch, tz, 3, 4),
+            spec(mm, lz, 3, 3),
+            spec(mm, lz, 3, 4),
+            spec(mm, tz, 3, 3),
+            spec(inch, lz, 2, 4),
+        ];
+        assert_eq!(
+            merge_equivalent(rows),
+            [
+                spec(inch, tz, 2, 4),
+                spec(mm, lz, 3, 3),
+                spec(mm, tz, 3, 3),
+                spec(inch, lz, 2, 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_digit_string_marks_undecodable() {
+        let at = |line: u32| SrcPos {
+            byte_start: 0,
+            byte_end: 0,
+            line,
+            col: 1,
+        };
+        let mut a = DigitStats::default();
+        a.add(b"1.2.3", at(1));
+        assert_eq!(a.count, 0);
+        assert_eq!(a.undecodable, Some(at(1)));
+        a.add(b"0125", at(2));
+        assert_eq!(a.count, 1);
+        assert_eq!(a.undecodable, Some(at(1)));
+
+        let mut b = DigitStats::default();
+        b.add(b"1-2", at(3));
+        assert_eq!(b.undecodable, Some(at(3)));
+        assert_eq!(b.count, 0);
+
+        let mut c = DigitStats::default();
+        for text in [&b"1.5"[..], b"1.", b".5", b"0000"] {
+            c.add(text, at(4));
+        }
+        assert_eq!(c.undecodable, None);
+        assert_eq!(c.count, 0);
     }
 }

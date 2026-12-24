@@ -71,7 +71,8 @@ pub enum Source {
     StandardHeader,
     /// XNC 属性。
     XncAttribute,
-    /// 白名单生成器注释（;FILE_FORMAT= 与 ;FORMAT={…}），文法严格且互不冲突。
+    /// 白名单生成器注释（;FILE_FORMAT= 与 ;FORMAT={…}），文法严格且互不冲突；Allegro 的 `Holesize`
+    /// 注释（严格文法）只声明对应 tool 的孔径与镀铜，从不声明坐标格式。
     GeneratorComment,
     /// G04 注释中的元数据。
     G04Metadata,
@@ -81,7 +82,8 @@ pub enum Source {
     NamingRule,
     /// 用户覆盖参数。
     UserOverride,
-    /// 几何印证，只影响候选的 confidence。
+    /// 几何印证（含坐标位数分布等文件内容的印证），只影响候选的 confidence；由它推断出的值（如按 M00
+    /// 分段孔数归属的 Allegro 刀具镀铜）以它为来源，与声明区分。
     GeometryEvidence,
 }
 

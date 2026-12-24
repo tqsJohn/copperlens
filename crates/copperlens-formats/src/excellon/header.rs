@@ -10,22 +10,24 @@
 //!   的文法严格：`#@! TF.*`（FileAttribute）/ `#@! TA.*` / `#@! TD`（Source::XncAttribute；TA 字典原值
 //!   快照到随后定义的 tool）/ `#@! TO.*`（不支持，发 excellon_object_attribute_ignored）、
 //!   `FILE_FORMAT=<i>:<d>` 与 `FORMAT={…}`（Source::GeneratorComment）、`TYPE=PLATED|NON_PLATED`、
-//!   `T<n> Holesize …`；其他注释（含 Eagle 头部 `;…*%`）只是说明文字，不参与格式，也不产生诊断。
+//!   Allegro `Holesize` 注释（holesize.rs 的严格文法，T 前缀可选；只声明该 tool 的孔径与镀铜）；其他注释（含 Eagle 头部 `;…*%`）只是说明文字，不参与格式，也不产生诊断。
 
 use std::collections::BTreeMap;
 
 use copperlens_model::attrs::{Attribute, FileAttribute};
 use copperlens_model::decimal::LengthUnit;
-use copperlens_model::diag::{Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX};
+use copperlens_model::diag::{Candidate, Diagnostic, ExcellonCode, DIAG_PER_CODE_MAX};
 use copperlens_model::drill::{DrillFunction, Plating, ZeroMode};
 use copperlens_model::graphics::SrcPos;
 use copperlens_model::source::Source;
 
 use super::body::{self, Stmt, StmtKind};
 use super::format::{Comp, Decl, DigitStats};
+use super::holesize::{self, Holesize};
 use super::lexer::Line;
 use super::overrides::parse_digits;
 use super::plating::PlatingClaim;
+use super::sections::{self, Assignment};
 
 use crate::gerber::attributes::valid_name;
 
@@ -48,6 +50,12 @@ pub(super) struct Scan<'a> {
     pub digits: DigitStats,
     /// 第一条依赖格式的语句（tool 定义或坐标）。
     pub first_dependent: Option<SrcPos>,
+    /// 符合严格文法的 Allegro Holesize 注释（按文件顺序）及其行。
+    pub holesizes: Vec<(Holesize, SrcPos)>,
+    /// 没有选刀时按 M00 分段归属的 tool（第 i 段属于 sections[i]，D-3）；不归属时为空。
+    pub sections: Vec<u32>,
+    /// 分段归属的守卫不成立时按顺序归属的候选（只附在 excellon_tool_change_missing 上）。
+    pub section_candidate: Option<Candidate>,
     /// 扫描阶段的诊断：incremental_mode、unknown_command、end_missing、object_attribute_ignored。
     pub diags: Vec<Diagnostic>,
 }
@@ -74,6 +82,9 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             tool_attrs: BTreeMap::new(),
             digits: DigitStats::default(),
             first_dependent: None,
+            holesizes: Vec::new(),
+            sections: Vec::new(),
+            section_candidate: None,
             diags: Vec::new(),
         },
         aper_plating: None,
@@ -95,7 +106,50 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             scanner.comment(text, pos);
         }
     }
-    scanner.finish(eof)
+    let mut out = scanner.finish(eof);
+    if !out.holesizes.is_empty() {
+        assign_sections(&mut out, path);
+    }
+    out
+}
+
+/// D-3：在同一扫描结果上做一次只计数的执行，按全组守卫决定 M00 分段是否归属 Holesize 的 tool。归属时
+/// 不带 T 前缀的记录给出该 tool 的镀铜：来源标为推断（Source::GeometryEvidence，不是声明；detail
+/// "allegro:Holesize+M00"），并出 Info 诊断标明是推断。
+fn assign_sections(out: &mut Scan<'_>, path: &str) {
+    let pre = body::execute(out, None, path);
+    match sections::assign(out, &pre, path) {
+        Assignment::NotApplicable => {}
+        Assignment::Rejected(candidate) => out.section_candidate = Some(candidate),
+        Assignment::Tools(tools) => {
+            for (&(h, pos), &tool) in out.holesizes.iter().zip(&tools) {
+                if h.tool.is_none() {
+                    out.claims.push(PlatingClaim {
+                        tool: Some(tool),
+                        value: h.plating,
+                        source: Source::GeometryEvidence,
+                        detail: "allegro:Holesize+M00",
+                        pos,
+                    });
+                }
+            }
+            let k = tools.len();
+            out.sections = tools;
+            let message = format!(
+                "no tool is selected; the {k} M00 sections are assigned to the Holesize tools in \
+                 order because every section's hole count equals its Quantity (inferred, not \
+                 declared)"
+            );
+            let mut diag = Diagnostic::new(ExcellonCode::ToolsInferredFromSections, message);
+            if let Some(&(_, first)) = out.holesizes.first() {
+                diag = diag.with_span(first.to_span(path));
+            }
+            if let Some(pause) = out.stmts.iter().find(|s| matches!(s.kind, StmtKind::Pause)) {
+                diag = diag.with_span(pause.pos.to_span(path));
+            }
+            out.diags.push(diag);
+        }
+    }
 }
 
 struct Scanner<'a, 'p> {
@@ -148,10 +202,16 @@ impl<'a> Scanner<'a, '_> {
                     StmtKind::ToolDef {
                         number, diameter, ..
                     } => self.tool_def(number, diameter, false, pos),
-                    kind @ (StmtKind::Absolute | StmtKind::Incremental | StmtKind::NoOp) => {
-                        self.push(kind, pos)
-                    }
+                    kind @ (StmtKind::Absolute
+                    | StmtKind::Incremental
+                    | StmtKind::NoOp
+                    | StmtKind::Pause) => self.push(kind, pos),
                     StmtKind::Unknown => self.unknown(code, pos),
+                    // 头中的 R（含体中再次进入的头）同样结束头，但不展开，X / Y 也不计入位数
+                    StmtKind::Repeat { .. } => {
+                        self.section = Section::Body;
+                        self.push(StmtKind::RepeatInHeader, pos);
+                    }
                     // 缺少 `%` 的头：第一条体语句结束头
                     _ => {
                         self.section = Section::Body;
@@ -173,8 +233,17 @@ impl<'a> Scanner<'a, '_> {
                 } => self.tool_def(number, diameter, true, pos),
                 StmtKind::Unknown => self.unknown(code, pos),
                 kind => {
+                    if matches!(kind, StmtKind::Untrusted("R")) {
+                        self.out.digits.undecodable.get_or_insert(pos);
+                    }
                     if let StmtKind::Coord(coord) = &kind {
                         for text in coord.numbers() {
+                            self.out.digits.add(text, pos);
+                        }
+                        self.out.first_dependent.get_or_insert(pos);
+                    }
+                    if let StmtKind::Repeat { x, y, .. } = &kind {
+                        for text in [*x, *y].into_iter().flatten() {
                             self.out.digits.add(text, pos);
                         }
                         self.out.first_dependent.get_or_insert(pos);
@@ -247,6 +316,11 @@ impl<'a> Scanner<'a, '_> {
     }
 
     fn unknown(&mut self, code: &[u8], pos: SrcPos) {
+        if coordinate_like(code) {
+            self.out.digits.undecodable.get_or_insert(pos);
+            // 它可能移动了当前位置：执行时其后的 R 不展开
+            self.push(StmtKind::Unknown, pos);
+        }
         let key = command_key(code);
         if self.unknown.len() >= DIAG_PER_CODE_MAX && !self.unknown.contains_key(&key) {
             self.unknown_overflow.get_or_insert((pos, 0)).1 += 1;
@@ -282,14 +356,17 @@ impl<'a> Scanner<'a, '_> {
             self.type_section = Some((Plating::Plated, pos));
         } else if text == b"TYPE=NON_PLATED" {
             self.type_section = Some((Plating::NonPlated, pos));
-        } else if let Some((tool, value)) = holesize(text) {
-            self.out.claims.push(PlatingClaim {
-                tool: Some(tool),
-                value,
-                source: Source::GeneratorComment,
-                detail: "allegro:Holesize",
-                pos,
-            });
+        } else if let Some(h) = holesize::parse(text) {
+            if let Some(tool) = h.tool {
+                self.out.claims.push(PlatingClaim {
+                    tool: Some(tool),
+                    value: h.plating,
+                    source: Source::GeneratorComment,
+                    detail: "allegro:Holesize",
+                    pos,
+                });
+            }
+            self.out.holesizes.push((h, pos));
         }
     }
 
@@ -539,33 +616,45 @@ fn kicad_format(fields: &[u8]) -> Option<KicadFormat> {
     })
 }
 
-/// Allegro `T<n> Holesize … PLATED|NON_PLATED|OPTIONAL …`：返回 tool 与镀铜状态（OPTIONAL 为 Unknown）；
-/// 没有或有多个不一致的镀铜词时返回 None。
-fn holesize(text: &[u8]) -> Option<(u32, Plating)> {
-    let text = std::str::from_utf8(text).ok()?;
-    let mut words = text.split_ascii_whitespace();
-    let tool = words.next()?.strip_prefix('T')?;
-    if tool.is_empty() || tool.len() > 9 || !tool.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if words.next()? != "Holesize" {
-        return None;
-    }
-    let mut found = None;
-    for word in words {
-        let value = match word {
-            "PLATED" => Plating::Plated,
-            "NON_PLATED" => Plating::NonPlated,
-            "OPTIONAL" => Plating::Unknown,
-            _ => continue,
-        };
-        if found.is_some_and(|f| f != value) {
-            return None;
+/// 形如坐标的行：以 X / Y 开头，以 R 加数字（重复码的计数）开头，以 G0–G3（1–2 位数字，其后不再是数字）
+/// 开头，或含带数字的 X / Y 字（`G81X..Y..`、`G05X..` 等）。字母不区分大小写，字母与数值之间可有空白；
+/// `R,T` 等复位命令不算。这样的行无法解析时，其中的数字串无法计入位数分布（D-1 不按满位豁免），当前位置
+/// 也可能已被它改变（其后的 R 不展开）。
+fn coordinate_like(code: &[u8]) -> bool {
+    let leading = match code.first().map(u8::to_ascii_uppercase) {
+        Some(b'X' | b'Y') => true,
+        Some(b'R') => after_letter(code, 0)
+            .first()
+            .is_some_and(u8::is_ascii_digit),
+        Some(b'G') => {
+            let rest = after_letter(code, 0);
+            let len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            (1..=2).contains(&len)
+                && rest[..len]
+                    .iter()
+                    .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0'))
+                    <= 3
         }
-        found = Some(value);
-    }
-    let tool: u32 = tool.parse().ok().filter(|&n| n != 0)?;
-    Some((tool, found?))
+        _ => false,
+    };
+    leading || has_axis_number(code)
+}
+
+/// 行中有 X 或 Y（不区分大小写，其后可有空白）跟着一段数值字符（数字、符号、小数点），且这段数值含数字。
+fn has_axis_number(code: &[u8]) -> bool {
+    code.iter().enumerate().any(|(i, letter)| {
+        matches!(letter.to_ascii_uppercase(), b'X' | b'Y')
+            && after_letter(code, i)
+                .iter()
+                .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.'))
+                .any(u8::is_ascii_digit)
+    })
+}
+
+/// code[i] 处字母之后、跳过 ASCII 空白的其余部分。
+fn after_letter(code: &[u8], i: usize) -> &[u8] {
+    let rest = &code[i + 1..];
+    &rest[rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..]
 }
 
 /// 未知命令的归并键：逗号之前的部分；以字母 + 数字开头时只取到数字结束（`G04X1` → `G04`）。
@@ -716,6 +805,48 @@ mod tests {
         assert_eq!(unit_line(b"METRICS"), None);
         assert_eq!(command_key(b"G04X1"), "G04");
         assert_eq!(command_key(b"DETECT,ON"), "DETECT");
+    }
+
+    #[test]
+    fn coordinate_like_ignores_case_and_spacing() {
+        // 字母不区分大小写，字母与数值之间可有空白；以 R 开头时其后须是数字（RV2-COR-001 / RV2-MAINT-002）
+        for code in [
+            &b"X1.0"[..],
+            b"x2.0y1.0",
+            b"G81Y1.0",
+            b"G81 X 2.0 Y 1.0",
+            b"g81 y 1.0",
+            b"R2",
+            b"r 2",
+            b"g01",
+            b"G 3",
+        ] {
+            assert!(coordinate_like(code), "{}", String::from_utf8_lossy(code));
+        }
+        for code in [
+            &b"R,T"[..],
+            b"r,h",
+            b"R",
+            b"G81",
+            b"g04",
+            b"G 04",
+            b"M00",
+            b"G81 X",
+            b"DETECT,ON",
+        ] {
+            assert!(!coordinate_like(code), "{}", String::from_utf8_lossy(code));
+        }
+    }
+
+    #[test]
+    fn repeat_numbers_count_as_digits() {
+        let scan = scan_text(b"M48\nINCH,TZ\nT01C.010\n%\nT01\nX125000Y125000\nR02X0250\nM30\n");
+        assert_eq!(scan.digits.count, 3);
+        assert_eq!(scan.digits.min_len, 4);
+        assert_eq!(
+            scan.digits.lead_zero.map(|(len, pos)| (len, pos.line)),
+            Some((4, 7))
+        );
     }
 
     #[test]

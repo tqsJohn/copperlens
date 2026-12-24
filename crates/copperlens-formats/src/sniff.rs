@@ -9,6 +9,9 @@
 //! 4. 含 `%FS`、`%MO`、`%AD`、`%LP`、`%TF.`、`%TA.` 之一，或有一行以 `G04` 开头 → Gerber；
 //! 5. 同时有以 `T` + 1–3 位数字开头的行与以 `X` / `Y` + 可选符号 + 数字开头的行 → Excellon
 //!    （无头 Excellon，如 PADS）；
+//!
+//!    5b. 有一行为 `;` + Allegro Holesize 注释（严格文法，见 excellon::holesize）且有一行整行为
+//!    `X<数>Y<数>` → Excellon（无 M48 头的 Allegro 钻孔；EasyEDA `;Holesize 1 = …` 不匹配）；
 //! 6. 其余 → None。
 //!
 //! 行分隔符接受 `\n`、`\r\n`、`\r`，按行判定前去掉行首 ASCII 空白；扩展名不参与判定。
@@ -49,6 +52,9 @@ pub fn detect(bytes: &[u8]) -> Option<FormatKind> {
     if lines(body).any(is_tool_line) && lines(body).any(is_coordinate_line) {
         return Some(FormatKind::Excellon);
     }
+    if lines(body).any(is_holesize_line) && lines(body).any(is_coordinate_pair) {
+        return Some(FormatKind::Excellon);
+    }
     None
 }
 
@@ -67,6 +73,12 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn lines(body: &[u8]) -> impl Iterator<Item = &[u8]> {
     body.split(|&b| b == b'\n' || b == b'\r')
         .map(<[u8]>::trim_ascii_start)
+}
+
+/// `;` + 符合严格文法的 Allegro Holesize 注释。
+fn is_holesize_line(line: &[u8]) -> bool {
+    line.strip_prefix(b";")
+        .is_some_and(|text| crate::excellon::holesize::parse(text).is_some())
 }
 
 /// 以 `T` + 1–3 位数字开头（第 4 个字符不是数字）。
@@ -178,6 +190,34 @@ mod tests {
         assert_eq!(detect(b"T01\nM30\n"), None);
         assert_eq!(detect(b"X1Y1\nM30\n"), None);
         assert_eq!(detect(b"T01\nXa\n"), None);
+    }
+
+    #[test]
+    fn headless_allegro_needs_holesize_and_coordinate_pair() {
+        let holesize =
+            ";   Holesize 1. = 0.250000 Tolerance = +0.080000/-0.080000 PLATED MM Quantity = 3";
+        let allegro = format!(";LEADER: 12\n{holesize}\n%\nG90\nX2839580Y1784500\nM00\nM30\n");
+        assert_eq!(detect(allegro.as_bytes()), Some(FormatKind::Excellon));
+        let crlf = allegro.replace('\n', "\r\n");
+        assert_eq!(detect(crlf.as_bytes()), Some(FormatKind::Excellon));
+        for text in [
+            // EasyEDA 的 Holesize 注释不符合严格文法
+            ";Holesize 1 = 0.8 mm\nX1000Y1000\n".to_owned(),
+            format!("{holesize}\nM30\n"),
+            format!("{holesize}\nX1000Y1000G85X2000Y1000\n"),
+            "; plated\n%\nG90\nX001000Y002000\nM00\nR3X01Y00\nM30\n".to_owned(),
+        ] {
+            assert_eq!(detect(text.as_bytes()), None, "{text:?}");
+        }
+        // Gerber 规则在前
+        assert_eq!(
+            detect(format!("{holesize}\n%FSLAX24Y24*%\nX1000Y1000\n").as_bytes()),
+            Some(FormatKind::Gerber)
+        );
+        assert_eq!(
+            detect(format!("{holesize}\nG04 x*\nX1000Y1000\n").as_bytes()),
+            Some(FormatKind::Gerber)
+        );
     }
 
     #[test]

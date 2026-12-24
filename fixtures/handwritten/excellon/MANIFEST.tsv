@@ -1,13 +1,22 @@
 path	origin	license	sha256	generator	notes
-allegro-m00-no-toolchange.drl	handwritten	MIT	fd9a153e781c95dc53476392821d3b450d66d92634cfe49d2a2ab2f8bb13f729	-	PITFALLS E5/E10/E12: Allegro-style ;LEADER and Holesize comments, M00 sections without tool changes
+allegro-headless.drl	handwritten	MIT	12c511a5b0dd2ebcfe7f90e238380f74be57eeeb39e2f84e0060d1edbdedd695	-	Allegro-style drill without M48 or unit line: T-less MM Holesize, 7-digit coordinates, M00 sections, R
+allegro-m00-holesize.drl	handwritten	MIT	5b22933b2cb80f390586cf140e3cdedf2d0e6ba0cfb32d2c6874dd5ecf19dc12	-	Allegro-style INCH,TZ without tool selection, T-less Holesize, three M00 sections (R right after M00) whose counts equal Quantity
+allegro-m00-no-toolchange.drl	handwritten	MIT	fd9a153e781c95dc53476392821d3b450d66d92634cfe49d2a2ab2f8bb13f729	-	PITFALLS E5/E10/E12: Allegro-style ;LEADER and T-prefixed Holesize comments, M00 sections without tool changes assigned in Holesize order
+allegro-m00-quantity-mismatch.drl	handwritten	MIT	9e02240a3497ca2e4e86f32eccfccc4c3fa1657a099a2b2d243b12f3751c3a7b	-	Allegro-style M00 sections whose hole counts do not match Holesize Quantity (no assignment)
+allegro-repeat-fixed.drl	handwritten	MIT	3fbb31989571801dce95fff91eb32e7f706095d32af334eb47a4e2a5afc9fead	-	Allegro-style bare INCH, 7-digit full-width coordinates, T-prefixed Holesize, R repeats with X-only and Y-only increments, R right after a tool change
+allegro-repeat-tz.drl	handwritten	MIT	5e0c69241360e06fafcff47a15127570a549be5e529040606da78e6e6bddbb90	-	Allegro-style INCH,TZ without digits, short TZ coordinates and R increments
+altium-full-width.drl	handwritten	MIT	769e682ea39f040005434f0fc31bd6ee8232dfabe91c6b7c0169f8783fad4e77	-	;FILE_FORMAT=4:4 + METRIC without zero suppression, every coordinate 8 digits including a route
 altium-lz-file-format.drl	handwritten	MIT	9ab5d8829e3518a442202d7ea230e5ac9d7c36b83bb4398330ed6ad62fac98cc	-	PITFALLS E2/E8: Altium-style METRIC,LZ with ;FILE_FORMAT=4:4; X0185225 decodes to 185.225 mm
+altium-not-full-width.drl	handwritten	MIT	42249b1b7e61f7fe9e91c42d99323d03f006eccf24eaf3ababc69cb8f2a6e45f	-	;FILE_FORMAT=4:4 + METRIC without zero suppression, one 7-digit coordinate (stays undeclared)
 altium-type-sections.drl	handwritten	MIT	0f8f8e13c301ccd027dea6873a536e513190e89a9cebe284936a07f97a038211	-	PITFALLS E10: Altium-style ;TYPE=PLATED and ;TYPE=NON_PLATED sections in one file
+diptrace-full-width.drl	handwritten	MIT	85ce7282d87c0b02b8ce44146a8b2f2abe12999cabef3bba293dfb37a88be535	-	METRIC,0000.00 without zero suppression, every coordinate 6 digits
 eagle-tz-suffix.drl	handwritten	MIT	91ae33d3bfe0d446e5c0f508235c10b5bd9eb181229677285e41b7ff2cce112a	-	PITFALLS E8/E12: Eagle-style METRIC,TZ,000.000 suffix and ;GenerationSoftware...*% header comment
 ici-incremental.drl	handwritten	MIT	7a0e6542baba96693a9ef5cfc3ce523886c8b3fa057f83aed72f6b819b439525	-	PITFALLS E11: ICI,ON incremental X1 steps on a 2:6 inch grid, accumulated before conversion
 inch-only-header.drl	handwritten	MIT	2cc3a9d4d0006f7dd5f33f1019808f829409288293e7b5874d5376e2e815af32	-	PITFALLS E3: bare INCH without zeros or digits; no implicit 2.4, expected excellon_format_undeclared
 kicad4-tz-decimal.drl	handwritten	MIT	c08463b21dcac92ccfb4aab1b27994eca5ba257010935e1c76f12bc4a64b6cbe	-	PITFALLS E7: KiCad 4 style INCH,TZ with decimal-point coordinates and FORMAT decimal comment
 plating-conflict.drl	handwritten	MIT	c5c0a59ae2333e2df95b8be9dd3a2efb722ac45c226afad9b7076ced128a71e6	-	PITFALLS E10: XNC Plated file attribute against ;TYPE=NON_PLATED for T2, expected excellon_plating_conflict
-repeat-code.drl	handwritten	MIT	9a4714c16d5435450911e4cfafefa2563fec2ae2eddc07d81fc33232c6c4004e	-	PITFALLS E11: R repeat code, hole counts not trusted
+repeat-code.drl	handwritten	MIT	9a4714c16d5435450911e4cfafefa2563fec2ae2eddc07d81fc33232c6c4004e	-	PITFALLS E11: R repeat code expanded by relative increments (4 holes)
+repeat-edge-cases.drl	handwritten	MIT	77586296f4c409d4416ce37d664d2cda331a7f765fae9701fb89d8f0929daee0	-	R repeat codes that are not expanded: before any hole, R0, no X / Y, after a G85 slot, after a route
 route-slot.drl	handwritten	MIT	90ce50a80c8b381df4ea6406233614809b92b553cc5d75da6f34fd405b5622c5	-	PITFALLS E9: G85 canned slot plus G00/M15/G01/G02 A-radius/M16 routed slot
 suffix-file-format-conflict.drl	handwritten	MIT	83c024ef6dc52407c5e1f7d2fc3502bb09fda36fee46d1910dff09a0f8c9bba5	-	PITFALLS E8: 000.000 suffix (3:3) contradicts ;FILE_FORMAT=4:4, expected excellon_format_conflict
 target3001-zeros.drl	handwritten	MIT	7a81e2393038e0c9bb64a714b3e63767c2892c9a2ceff5b89a4e5a5c053a52af	-	PITFALLS E7: Target3001 style decimal coordinates with 00 zero values

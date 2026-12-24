@@ -1,0 +1,18 @@
+;LEADER: 12
+;HEADER:
+;CODE  : ASCII
+;FILE  : demo-board-1-6.drl
+;DESIGN: demo-board.brd
+;   Holesize 1. = 0.300000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 3
+;   Holesize 2. = 0.800000 Tolerance = +0.050000/-0.050000 PLATED MM Quantity = 2
+;   Holesize 3. = 3.000000 Tolerance = +0.100000/-0.000000 NON_PLATED MM Quantity = 1
+%
+G90
+X1125000Y2250000
+R02X0050000
+M00
+X1500000Y2250000
+X1600000Y2250000
+M00
+X2000000Y2000000
+M30

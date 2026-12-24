@@ -8,7 +8,7 @@ use copperlens_formats::excellon::plating::unknown_plating_diagnostic;
 use copperlens_formats::excellon::sidecar::hints_from_package;
 use copperlens_formats::excellon::{apply_hints, parse, rerank_with_geometry};
 use copperlens_model::attrs::{Attribute, FileAttribute};
-use copperlens_model::decimal::LengthUnit;
+use copperlens_model::decimal::{Decimal, LengthUnit};
 use copperlens_model::diag::{
     Candidate, Confidence, ConsequenceValue, Diagnostic, Severity, Stance,
 };
@@ -153,6 +153,10 @@ fn headless_outputs_diagnostic_not_numbers() {
     );
     // 没有几何印证时不推荐任何候选
     assert!(diag.candidates.iter().all(|c| !c.recommended));
+    // 候选表覆盖 metric 2:5 的两种读法（D-4）
+    assert_eq!(candidate(diag, "metric,tz,2:5").confidence, Confidence::Low);
+    assert_eq!(candidate(diag, "metric,lz,2:5").confidence, Confidence::Low);
+    assert_eq!(diag.candidates.len(), 8);
 }
 
 #[test]
@@ -295,6 +299,361 @@ fn suffix_conflicts_with_file_format_is_error() {
         Severity::Info
     );
     assert_eq!(points(&doc), [pt(185_225_000, 12_500_000)]);
+}
+
+/// 没有以 excellon_format 开头的诊断。
+fn no_format_diagnostic(diags: &[Diagnostic]) {
+    assert!(
+        diags
+            .iter()
+            .all(|d| !d.code.as_str().starts_with("excellon_format")),
+        "{:?}",
+        codes(diags)
+    );
+}
+
+fn mm_tz(int_digits: u8, dec_digits: u8) -> ExcellonFormat {
+    ExcellonFormat {
+        unit: LengthUnit::Mm,
+        number: NumberFormat::Fixed {
+            zeros: ZeroMode::Tz,
+            int_digits,
+            dec_digits,
+        },
+    }
+}
+
+/// 满位豁免写进 provenance，而不是 LZ / TZ 声明。
+fn full_width_provenance(doc: &DrillDoc, prefix: &str) {
+    let details: Vec<&str> = doc
+        .format_provenance
+        .iter()
+        .filter_map(|p| p.detail.as_deref())
+        .collect();
+    assert!(details.iter().any(|d| d.starts_with(prefix)), "{details:?}");
+    assert!(
+        details
+            .iter()
+            .all(|d| *d != "zeros=tz" && !d.starts_with("zeros=tz;") && !d.starts_with("zeros=lz")),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn full_width_declared_digits_determine_format() {
+    let (doc, diags) = run(&excellon("altium-full-width.drl"), &[]);
+    no_format_diagnostic(&diags);
+    assert!(!codes(&diags).contains(&"excellon_slot_unsupported"));
+    assert_eq!(*known(&doc.format), mm_tz(4, 4));
+    assert_eq!(
+        points(&doc),
+        [pt(12_500_000, 25_000_000), pt(13_500_000, 25_000_000)]
+    );
+    assert_eq!(doc.counts[&2].slots, 1);
+    let prefix = "zeros=not declared; full width: every coordinate without a decimal point has all 8 digits of 4:4";
+    assert!(
+        doc.format_provenance
+            .iter()
+            .any(|p| p.source == Source::GeneratorComment
+                && p.span.as_ref().is_some_and(|s| s.line == 3)
+                && p.detail.as_deref().is_some_and(|d| d.starts_with(prefix))),
+        "{:?}",
+        doc.format_provenance
+    );
+    assert!(doc
+        .format_provenance
+        .iter()
+        .any(|p| p.detail.as_deref() == Some("digits=4:4")));
+    full_width_provenance(&doc, prefix);
+}
+
+#[test]
+fn full_width_suffix_digits_determine_format() {
+    let (doc, diags) = run(&excellon("diptrace-full-width.drl"), &[]);
+    no_format_diagnostic(&diags);
+    assert_eq!(*known(&doc.format), mm_tz(4, 2));
+    assert_eq!(
+        points(&doc),
+        [
+            pt(25_400_000, 50_800_000),
+            pt(50_800_000, 50_800_000),
+            pt(101_600_000, 25_400_000)
+        ]
+    );
+    let zeros: Vec<_> = doc
+        .format_provenance
+        .iter()
+        .filter(|p| p.detail.as_deref().is_some_and(|d| d.starts_with("zeros=")))
+        .collect();
+    assert_eq!(zeros.len(), 1, "{:?}", doc.format_provenance);
+    assert_eq!(zeros[0].source, Source::StandardHeader);
+    assert_eq!(zeros[0].span.as_ref().map(|s| s.line), Some(2));
+    full_width_provenance(&doc, "zeros=not declared; full width");
+}
+
+#[test]
+fn full_width_zeros_override_is_attributed_to_user() {
+    // 满位文件上用户覆盖零省略：零省略的来源是用户覆盖，不能仍写成满位豁免
+    let file = excellon("altium-full-width.drl");
+    let ovr = file_override("excellon_format", &file.path, "metric,lz");
+    let (doc, _) = run(&file, &[ovr]);
+    assert_eq!(
+        *known(&doc.format),
+        ExcellonFormat {
+            unit: LengthUnit::Mm,
+            number: NumberFormat::Fixed {
+                zeros: ZeroMode::Lz,
+                int_digits: 4,
+                dec_digits: 4,
+            },
+        }
+    );
+    let zeros: Vec<_> = doc
+        .format_provenance
+        .iter()
+        .filter(|p| p.detail.as_deref().is_some_and(|d| d.starts_with("zeros=")))
+        .collect();
+    assert_eq!(zeros.len(), 1, "{:?}", doc.format_provenance);
+    assert_eq!(zeros[0].source, Source::UserOverride);
+    assert!(
+        zeros[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("zeros=lz;")),
+        "{:?}",
+        zeros[0]
+    );
+}
+
+#[test]
+fn not_full_width_stays_blocked() {
+    let (doc, diags) = run(&excellon("altium-not-full-width.drl"), &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing zero suppression"),
+        "{}",
+        diag.message
+    );
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        ["metric,tz,4:4", "metric,lz,4:4"]
+    );
+    assert!(diag
+        .candidates
+        .iter()
+        .all(|c| c.confidence == Confidence::Low && !c.recommended));
+    assert!(diag.chosen.is_none());
+    assert!(doc.hits.is_blocked());
+}
+
+/// 未声明零省略的原因只是零省略（单位已声明）：格式被阻断，provenance 为空。
+fn zeros_undeclared(text: &str) {
+    let file = source("fw.drl", text.as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing zero suppression"),
+        "{text}: {}",
+        diag.message
+    );
+    assert!(!diag.message.contains("missing unit"), "{text}");
+    assert!(doc.format.is_blocked(), "{text}");
+    assert!(doc.format_provenance.is_empty(), "{text}");
+}
+
+#[test]
+fn full_width_exemption_negatives() {
+    let lines = [
+        "M48",
+        ";FILE_FORMAT=4:4",
+        "METRIC",
+        "T1C0.8000",
+        "%",
+        "T1",
+        "X00125000Y00250000",
+        "R02X00010000",
+        "X00300000Y00250000G85X00310000Y00250000",
+        "M30",
+    ];
+    let text = |lines: &[&str]| lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+    // 第 n 行（从 1 起）换成 line
+    let replaced = |n: usize, line: &'static str| {
+        let mut out = lines.to_vec();
+        out[n - 1] = line;
+        text(&out)
+    };
+    // 在第 n 行之后插入 line
+    let inserted = |n: usize, line: &'static str| {
+        let mut out = lines.to_vec();
+        out.insert(n, line);
+        text(&out)
+    };
+
+    // 正对照：孔坐标、R 增量与 G85 两端都是 8 位
+    let file = source("fw.drl", text(&lines).as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    no_format_diagnostic(&diags);
+    assert_eq!(*known(&doc.format), mm_tz(4, 4));
+    assert_eq!(
+        points(&doc),
+        [
+            pt(12_500_000, 25_000_000),
+            pt(13_500_000, 25_000_000),
+            pt(14_500_000, 25_000_000)
+        ]
+    );
+    assert_eq!(doc.counts[&1].hits, 3);
+    assert_eq!(doc.counts[&1].slots, 1);
+    full_width_provenance(
+        &doc,
+        "zeros=not declared; full width: every coordinate without a decimal point has all 8 digits of 4:4",
+    );
+
+    // (a) 孔坐标不满位；(b) R 增量不满位；(c) G85 终点不满位；(d) 无法解析的坐标行
+    zeros_undeclared(&replaced(7, "X0125000Y00250000"));
+    zeros_undeclared(&replaced(8, "R02X0010000"));
+    zeros_undeclared(&replaced(9, "X00300000Y00250000G85X0310000Y00250000"));
+    zeros_undeclared(&inserted(7, "X00125000Y"));
+    // (d') 格式不对的 R（TEST-005 #11）与带坐标数字的无法解析行（COR-004）
+    zeros_undeclared(&inserted(7, "R02X"));
+    zeros_undeclared(&inserted(7, "R2X1X2"));
+    zeros_undeclared(&inserted(7, "G81X00125000Y00250000"));
+    zeros_undeclared(&inserted(7, "G05X00125000"));
+    // (d'') 只带 Y 的、小写的、字母与数值之间有空白的、以小写 r 加数字开头的无法解析坐标行（RV2-COR-001）
+    zeros_undeclared(&inserted(7, "G81Y00250000"));
+    zeros_undeclared(&inserted(7, "x00125000y00250000"));
+    zeros_undeclared(&inserted(7, "G81 X 0125 Y 0250"));
+    zeros_undeclared(&inserted(7, "r02"));
+    // (e) 没有位数声明
+    let mut missing = lines.to_vec();
+    missing.remove(1);
+    let file = source("fw.drl", text(&missing).as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing zero suppression, digits"),
+        "{}",
+        diag.message
+    );
+    assert!(!diag.message.contains("missing unit"));
+    assert!(doc.format.is_blocked());
+    assert!(doc.format_provenance.is_empty());
+    // (f) 单位冲突
+    let file = source("fw.drl", inserted(3, "INCH").as_bytes());
+    let (doc, diags) = run(&file, &[]);
+    only(&diags, "excellon_format_conflict");
+    assert!(doc.format.is_blocked());
+    // (g) 位数冲突
+    let (doc, diags) = run(&excellon("suffix-file-format-conflict.drl"), &[]);
+    only(&diags, "excellon_format_conflict");
+    assert!(doc.format.is_blocked());
+    // (h) 单位只来自用户覆盖：不触发豁免（TEST-001）
+    let mut no_unit = lines.to_vec();
+    no_unit.remove(2);
+    let file = source("fw.drl", text(&no_unit).as_bytes());
+    let ovr = file_override("excellon_format", &file.path, "metric");
+    let (doc, diags) = run(&file, &[ovr]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(
+        diag.message.contains("missing unit, zero suppression"),
+        "{}",
+        diag.message
+    );
+    assert!(diag.chosen.is_none());
+    assert!(doc.format.is_blocked());
+    assert!(doc.hits.is_blocked());
+    assert!(doc.format_provenance.is_empty());
+}
+
+#[test]
+fn decimal_declaration_breaks_full_width_exemption() {
+    // KiCad 的零省略字段写 decimal：与定宽坐标矛盾，不在 D-1 前提内，维持未声明（COR-001）
+    zeros_undeclared(
+        "M48\n; FORMAT={3:3/ absolute / metric / decimal}\nMETRIC\nT1C0.800\n%\nT1\nX001000Y002000\nX003000Y004000\nM30\n",
+    );
+}
+
+#[test]
+fn decimal_garbage_breaks_full_width_exemption() {
+    zeros_undeclared(
+        "M48\n;FILE_FORMAT=4:4\nMETRIC\nT1C0.8000\n%\nT1\nX00125000Y00250000\nX1.2.3Y00250000\nM30\n",
+    );
+}
+
+#[test]
+fn designspark_c_width_never_fills_chosen() {
+    // D-6：刀具 C 值的字段宽度不是位数声明
+    let file = source(
+        "ds.drl",
+        b"M48\nINCH\nT1C000.02500\n%\nT1\nX012500Y012500\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(diag.chosen.is_none());
+    assert!(doc.format.is_blocked());
+}
+
+#[test]
+fn short_strings_never_support_a_candidate() {
+    let file = source(
+        "short.drl",
+        b"M48\nINCH,TZ\nT01C.012\n%\nT01\nX125000Y35000\nX12500Y3500\nX125Y35\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        ["inch,tz,2:4", "inch,tz,2:5", "inch,tz,2:6"]
+    );
+    assert!(diag
+        .candidates
+        .iter()
+        .all(|c| c.evidence.iter().all(|e| e.stance != Stance::Supports)));
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
+}
+
+#[test]
+fn seven_digit_no_unit_candidates() {
+    let file = source(
+        "seven.drl",
+        b"M48\nT01C.010\n%\nT01\nX1125000Y2250000\nX1500000Y2250000\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        [
+            "inch,tz,2:5",
+            "inch,tz,2:6",
+            "metric,tz,4:4",
+            "metric,lz,4:4",
+            "metric,tz,2:5"
+        ]
+    );
+    assert_eq!(
+        diag.candidates
+            .iter()
+            .map(|c| c.confidence)
+            .collect::<Vec<_>>(),
+        [
+            Confidence::Medium,
+            Confidence::Low,
+            Confidence::Low,
+            Confidence::Low,
+            Confidence::Medium
+        ]
+    );
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
+}
+
+#[test]
+fn bare_inch_seven_digits_keeps_recommendation() {
+    let (_, diags) = run(&excellon("allegro-repeat-fixed.drl"), &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    let recommended: Vec<&Candidate> = diag.candidates.iter().filter(|c| c.recommended).collect();
+    assert_eq!(recommended.len(), 1, "{:?}", diag.candidates);
+    assert_eq!(reading(recommended[0]), "inch,tz,2:5");
+    assert_eq!(recommended[0].confidence, Confidence::Medium);
 }
 
 #[test]
@@ -526,15 +885,203 @@ fn plating_override() {
         assert_eq!(tool.plating.value, Plating::NonPlated);
         assert_eq!(tool.plating.source, Some(Source::UserOverride));
     }
+    let applied = only(&diags, "excellon_override_applied");
+    assert_eq!(applied.severity, Severity::Info);
+    // 被替换的是声明：措辞不变（RV2-MAINT-003）
     assert_eq!(
-        only(&diags, "excellon_override_applied").severity,
-        Severity::Info
+        applied.message,
+        "drill_plating override non_plated replaces the plating declared in the file"
     );
     let conflict = only(&diags, "excellon_plating_conflict");
     assert_eq!(
         conflict.chosen.as_ref().map(|c| c.source),
         Some(Source::UserOverride)
     );
+}
+
+#[test]
+fn holesize_diameter_is_not_reported_as_c_value() {
+    // Holesize 派生的孔径不是 C 定义：诊断不写虚构的 C 值，diameter_text（文件单位的 C 原文）为 None；
+    // 有 C 定义的 tool 不变（MAINT-001）
+    let file = source(
+        "hs-msg.drl",
+        b"M48\nINCH,TZ,00.0000\n;T01 Holesize 1. = 1.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\nT02C.0100\n%\nT01\nX001000Y001000\nT02\nX002000Y001000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_diameter_suspicious");
+    assert_eq!(
+        diag.message,
+        "T1 diameter 25400 nm from Holesize 1. is outside 0.05–10 mm; check the Holesize comment \
+         (the value is not converted automatically)"
+    );
+    assert_eq!(diag.spans[0].line, 3);
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(25_400)));
+    assert_eq!(doc.tools[&1].diameter_text, None);
+    assert_eq!(doc.tools[&2].diameter, ResultValue::Known(Nm(254_000)));
+    assert_eq!(
+        doc.tools[&2].diameter_text,
+        Some(Decimal {
+            mantissa: 100,
+            scale: 4
+        })
+    );
+}
+
+#[test]
+fn holesize_defines_selected_tool_without_c() {
+    let file = source(
+        "hs-noc.drl",
+        b"M48\nINCH,TZ,00.0000\n;T01 Holesize 1. = 31.500000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert!(
+        !codes(&diags).contains(&"excellon_tool_undefined"),
+        "{:?}",
+        codes(&diags)
+    );
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(800_100)));
+    let plating = &doc.tools[&1].plating;
+    assert_eq!(
+        (plating.value, plating.source, plating.detail.as_deref()),
+        (
+            Plating::Plated,
+            Some(Source::GeneratorComment),
+            Some("allegro:Holesize")
+        )
+    );
+}
+
+#[test]
+fn unprefixed_holesize_defines_no_tool_without_sections() {
+    // 不带 T 前缀的 Holesize 只在按 M00 分段归属时才对应 tool；文件自己选刀时序号不能当刀号
+    let file = source(
+        "hs-unprefixed.drl",
+        b"M48\nINCH,TZ,00.0000\n;   Holesize 1. = 31.500000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_undefined");
+    assert_eq!(
+        doc.tools[&1].diameter,
+        ResultValue::Blocked(vec![diag.id.clone()])
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+}
+
+#[test]
+fn holesize_conflicts_with_c_value() {
+    let file = source(
+        "hs-conflict.drl",
+        b"M48\nMETRIC,TZ,000.000\n;T01 Holesize 1. = 0.900000 Tolerance = +0.050000/-0.050000 PLATED MM Quantity = 1\nT01C0.800\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_diameter_conflict");
+    assert_eq!(diag.severity, Severity::Error);
+    assert_eq!(
+        diag.affected_outputs,
+        [format!("file:{}/tools/T1/diameter", file.path)]
+    );
+    let mut lines: Vec<u32> = diag.spans.iter().map(|s| s.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [3, 4]);
+    // message 只有刀号与 nm 数值，不回显注释文本
+    assert!(diag.message.contains("800000"), "{}", diag.message);
+    assert!(diag.message.contains("900000"), "{}", diag.message);
+    assert!(!diag.message.contains("Tolerance") && !diag.message.contains("Holesize 1."));
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn holesize_duplicate_records_conflict() {
+    let file = source(
+        "hs-dup.drl",
+        b"M48\nMETRIC,TZ,000.000\n;T01 Holesize 1. = 0.800000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n;T01 Holesize 1. = 0.900000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_diameter_conflict");
+    let mut lines: Vec<u32> = diag.spans.iter().map(|s| s.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [3, 4]);
+    assert!(!codes(&diags).contains(&"excellon_tool_undefined"));
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn holesize_duplicates_not_compared_while_format_undetermined() {
+    // 同一 tool 的两条 Holesize 也只在格式已确定、可以解码时比较：格式未定时不报孔径冲突
+    let file = source(
+        "hs-dup-undetermined.drl",
+        b"M48\nMETRIC\n;T01 Holesize 1. = 0.800000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n;T01 Holesize 1. = 0.900000 Tolerance = +0.000000/-0.000000 PLATED MM Quantity = 1\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let found = codes(&diags);
+    assert!(
+        !found.contains(&"excellon_tool_diameter_conflict"),
+        "{found:?}"
+    );
+    only(&diags, "excellon_format_undeclared");
+    assert!(doc.format.is_blocked());
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn holesize_not_compared_with_c_while_format_undetermined() {
+    // D-2 的孔径比较只在格式已确定、可以解码时进行：体内 M71 让 C 定义带上单位也不例外（TEST-005 #21）
+    let file = source(
+        "hs-m71.drl",
+        b"M48\n;T1 Holesize 1. = 31.500000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n%\nM71\nT1C0.800\nX1000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let found = codes(&diags);
+    assert!(
+        !found.contains(&"excellon_tool_diameter_conflict"),
+        "{found:?}"
+    );
+    only(&diags, "excellon_format_undeclared");
+    assert!(doc.format.is_blocked());
+    assert!(doc.tools[&1].diameter.is_blocked());
+}
+
+#[test]
+fn holesize_mils_equal_to_inch_c_no_conflict() {
+    let file = source(
+        "hs-equal.drl",
+        b"M48\nINCH,TZ,00.0000\n;T01 Holesize 1. = 21.650000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\nT01C.02165\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert!(diags.is_empty(), "{:?}", codes(&diags));
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(549_910)));
+}
+
+#[test]
+fn holesize_is_not_a_format_declaration() {
+    let file = source(
+        "hs-unit.drl",
+        b"M48\n;T01 Holesize 1. = 0.800000 Tolerance = +0.050000/-0.050000 PLATED MM Quantity = 1\nT01C0.800\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(diag.message.contains("missing unit"), "{}", diag.message);
+    let units: Vec<&str> = diag
+        .candidates
+        .iter()
+        .map(|c| c.interpretation["unit"].as_str())
+        .collect();
+    assert!(
+        units.contains(&"inch") && units.contains(&"metric"),
+        "{units:?}"
+    );
+    assert!(doc.format_provenance.is_empty());
+}
+
+#[test]
+fn holesize_loose_line_is_ignored() {
+    let file = source(
+        "hs-loose.drl",
+        b"M48\nMETRIC,TZ,000.000\n;T01 Holesize 1. = 0.800000 NON_PLATED MM\nT01C0.800\n%\nT01\nX010000Y010000\nM30\n",
+    );
+    let (doc, _) = run(&file, &[]);
+    assert_eq!(doc.tools[&1].plating.source, None);
+    assert_eq!(doc.tools[&1].plating.value, Plating::Unknown);
 }
 
 #[test]
@@ -598,20 +1145,307 @@ fn tool_diameter_suspicious_no_autoconvert() {
 }
 
 #[test]
-fn repeat_code_marks_counts_untrusted() {
+fn repeat_code_expands_holes() {
     let file = excellon("repeat-code.drl");
     let (doc, diags) = run(&file, &[]);
-    let diag = only(&diags, "excellon_hit_count_untrusted");
-    assert_eq!(diag.severity, Severity::Degraded);
+    assert!(
+        !codes(&diags).contains(&"excellon_hit_count_untrusted"),
+        "{:?}",
+        codes(&diags)
+    );
+    assert!(doc.counts_trusted);
+    assert_eq!(doc.counts[&1].hits, 4);
     assert_eq!(
-        diag.affected_outputs,
+        points(&doc),
         [
-            format!("file:{}/hits", file.path),
-            format!("file:{}/counts", file.path)
+            pt(1_000_000, 1_000_000),
+            pt(2_000_000, 1_000_000),
+            pt(3_000_000, 1_000_000),
+            pt(4_000_000, 1_000_000)
         ]
     );
+    let hits = known(&doc.hits);
+    assert_eq!(hits[0].pos.line, 6);
+    // 展开的孔共用 R 行的位置
+    assert!(hits[1..].iter().all(|h| h.pos.line == 7));
+}
+
+/// tool 的孔位（按文件顺序）。
+fn tool_points(doc: &DrillDoc, tool: u32) -> Vec<Point> {
+    known(&doc.hits)
+        .iter()
+        .filter(|h| h.tool == tool)
+        .map(|h| h.at)
+        .collect()
+}
+
+#[test]
+fn repeat_fixed_width_with_override() {
+    let file = excellon("allegro-repeat-fixed.drl");
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:5");
+    let (doc, diags) = run(&file, &[ovr]);
+    assert!(!codes(&diags).contains(&"excellon_hit_count_untrusted"));
+    // R 只沿 X 或只沿 Y 增量；换刀不重置位置
+    assert_eq!(
+        tool_points(&doc, 1),
+        [
+            pt(25_400_000, 50_800_000),
+            pt(27_940_000, 50_800_000),
+            pt(30_480_000, 50_800_000),
+            pt(33_020_000, 50_800_000)
+        ]
+    );
+    assert_eq!(
+        tool_points(&doc, 2),
+        [
+            pt(33_020_000, 54_610_000),
+            pt(33_020_000, 58_420_000),
+            pt(101_600_000, 58_420_000)
+        ]
+    );
+    let counts: Vec<(u32, u64)> = doc.counts.iter().map(|(&t, c)| (t, c.hits)).collect();
+    assert_eq!(counts, [(1, 4), (2, 3)]);
+}
+
+#[test]
+fn repeat_counts_trusted_while_format_undetermined() {
+    // D-7：R 展开后的孔数与坐标格式无关
+    let file = excellon("allegro-repeat-fixed.drl");
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert!(doc.hits.is_blocked());
+    assert_eq!(doc.counts[&1].hits, 4);
+    assert_eq!(doc.counts[&2].hits, 3);
+    assert!(doc.counts_trusted);
+    assert!(!codes(&diags).contains(&"excellon_hit_count_untrusted"));
+    let recommended: Vec<&Candidate> = diag.candidates.iter().filter(|c| c.recommended).collect();
+    assert_eq!(recommended.len(), 1, "{:?}", diag.candidates);
+    assert_eq!(reading(recommended[0]), "inch,tz,2:5");
+    assert!(diag.chosen.is_none());
+}
+
+#[test]
+fn repeat_tz_increments() {
+    let file = excellon("allegro-repeat-tz.drl");
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:4");
+    let (doc, _) = run(&file, &[ovr]);
+    assert_eq!(
+        points(&doc),
+        [
+            pt(12_700_000, 25_400_000),
+            pt(13_335_000, 25_400_000),
+            pt(13_970_000, 25_400_000),
+            pt(14_605_000, 25_400_000),
+            pt(14_605_000, 24_130_000),
+            pt(14_605_000, 22_860_000)
+        ]
+    );
+    assert_eq!(doc.counts[&1].hits, 6);
+}
+
+#[test]
+fn repeat_conservative_cases_stay_untrusted() {
+    let (doc, diags) = run(&excellon("repeat-edge-cases.drl"), &[]);
+    let untrusted: Vec<&Diagnostic> = diags
+        .iter()
+        .filter(|d| d.code.as_str() == "excellon_hit_count_untrusted")
+        .collect();
+    assert_eq!(untrusted.len(), 4, "{:?}", codes(&diags));
+    let mut starts = Vec::new();
+    for prefix in [
+        "R before any hole",
+        "R0 repeats no hole",
+        "R without an X or Y increment",
+        "R after a G85 slot or a route",
+    ] {
+        let found: Vec<&&Diagnostic> = untrusted
+            .iter()
+            .filter(|d| d.message.starts_with(prefix))
+            .collect();
+        assert_eq!(found.len(), 1, "{prefix}: {untrusted:?}");
+        starts.push(found[0]);
+    }
+    assert!(
+        starts[3].message.contains("(2 occurrences"),
+        "{}",
+        starts[3].message
+    );
+    assert_eq!(doc.counts[&1].hits, 1);
+    assert_eq!(doc.counts[&1].slots, 2);
     assert!(!doc.counts_trusted);
-    assert_eq!(doc.hits, ResultValue::Blocked(vec![diag.id.clone()]));
+    assert!(doc.hits.is_blocked());
+}
+
+#[test]
+fn repeat_after_undrilled_line_stays_untrusted() {
+    // 钻孔模式下带 A / I / J 的行按不支持的槽处理、不钻孔却移动了位置，无法解析的坐标行可能移动了位置：
+    // 其后的 R 都不展开，孔数不可信、孔位被阻断（COR-003）
+    // 轴字母不区分大小写，字母与数值之间可有空白，只带 Y 也算（RV2-COR-001、RV2-TEST-001）
+    for line in [
+        "X2.0Y1.0A0.5",
+        "X2.0Y1.0I0.5J0",
+        "X2.0Y1.0X3.0",
+        "G81X2.0Y1.0",
+        "G81Y1.0",
+        "x2.0y1.0",
+        "G81 X 2.0 Y 1.0",
+        "g81 y 1.0",
+        "r2",
+    ] {
+        let text = format!("M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n{line}\nR2X1.0\nM30\n");
+        let (doc, diags) = run(&source("r-undrilled.drl", text.as_bytes()), &[]);
+        let diag = only(&diags, "excellon_hit_count_untrusted");
+        assert!(
+            diag.message
+                .starts_with("R after a line that is not drilled"),
+            "{line}: {}",
+            diag.message
+        );
+        assert_eq!(diag.spans[0].line, 8, "{line}");
+        assert_eq!(doc.counts[&1].hits, 1, "{line}");
+        assert!(!doc.counts_trusted, "{line}");
+        assert!(doc.hits.is_blocked(), "{line}");
+    }
+}
+
+#[test]
+fn reset_commands_are_not_coordinate_lines() {
+    // R,T / R,C / R,H 等复位命令不是 R 重复码：不阻止满位豁免，任何孔之前的 R 仍按“R before any hole”
+    // 报告（RV2-MAINT-002）
+    for line in ["R,T", "R,C", "R,H"] {
+        let text = format!(
+            "M48\n;FILE_FORMAT=4:4\nMETRIC\n{line}\nT1C0.8000\n%\nT1\nX00125000Y00250000\nM30\n"
+        );
+        let (doc, diags) = run(&source("rt.drl", text.as_bytes()), &[]);
+        no_format_diagnostic(&diags);
+        assert_eq!(*known(&doc.format), mm_tz(4, 4), "{line}");
+        assert_eq!(points(&doc), [pt(12_500_000, 25_000_000)], "{line}");
+
+        let text = format!("M48\nMETRIC\n{line}\nT1C0.800\n%\nT1\nR2X1.0\nX1.0Y1.0\nM30\n");
+        let (doc, diags) = run(&source("rt.drl", text.as_bytes()), &[]);
+        let diag = only(&diags, "excellon_hit_count_untrusted");
+        assert!(
+            diag.message.starts_with("R before any hole"),
+            "{line}: {}",
+            diag.message
+        );
+        assert_eq!(diag.spans[0].line, 7, "{line}");
+        assert_eq!(doc.counts[&1].hits, 1, "{line}");
+        assert!(!doc.counts_trusted, "{line}");
+    }
+}
+
+#[test]
+fn repeat_in_header_is_not_expanded() {
+    // 第一个头中的 R
+    let file = source(
+        "r-header.drl",
+        b"M48\nMETRIC\nR2X1.0\nT1C0.800\n%\nT1\nX1.0Y1.0\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_hit_count_untrusted");
+    assert!(
+        diag.message.starts_with("R inside the M48 header"),
+        "{}",
+        diag.message
+    );
+    assert_eq!(diag.spans[0].line, 3);
+    assert_eq!(doc.counts[&1].hits, 1);
+    assert!(!doc.counts_trusted);
+
+    // 钻过孔之后再次进入的头中的 R：已有孔与 tool 也不展开
+    let file = source(
+        "r-reenter.drl",
+        b"M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\nM48\nR2X1.0\n%\nX2.0Y1.0\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_hit_count_untrusted");
+    assert!(
+        diag.message.starts_with("R inside the M48 header"),
+        "{}",
+        diag.message
+    );
+    assert_eq!(diag.spans[0].line, 8);
+    assert_eq!(doc.counts[&1].hits, 2);
+    assert!(!doc.counts_trusted);
+    assert!(doc.hits.is_blocked());
+}
+
+#[test]
+fn repeat_without_stored_hits_moves_to_last_hole() {
+    // 不保存孔位（无刀）时 R 一次跳到最后一个孔：之后的 M15 路由起点就是该位置（TEST-005 #20）
+    let file = source(
+        "r-jump.drl",
+        b"M48\nMETRIC\nT1C0.800\n%\nX1.0Y1.0\nR2X1.0\nT1\nM15\nG01X0Y0\nM16\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert!(codes(&diags).contains(&"excellon_tool_change_missing"));
+    assert!(doc.hits.is_blocked());
+    let slots = known(&doc.slots);
+    assert_eq!(slots.len(), 1);
+    assert_eq!(
+        slots[0].path,
+        SlotPath::Route {
+            start: pt(3_000_000, 1_000_000),
+            segments: vec![Segment::Line { to: pt(0, 0) }]
+        }
+    );
+}
+
+#[test]
+fn repeat_without_tool_reports_tool_change_missing() {
+    let file = source("r-notool.drl", b"M48\nMETRIC\n%\nX1.0Y1.0\nR2X1.0\nM30\n");
+    let (doc, diags) = run(&file, &[]);
+    let found = codes(&diags);
+    assert!(found.contains(&"excellon_tool_change_missing"), "{found:?}");
+    assert!(
+        !found.contains(&"excellon_hit_count_untrusted"),
+        "{found:?}"
+    );
+    assert!(doc.counts.is_empty());
+    assert!(!doc.counts_trusted);
+}
+
+#[test]
+fn repeat_budget_blocks_hits_keeps_counts() {
+    let file = source(
+        "r-budget.drl",
+        b"M48\nMETRIC\nT1C0.100\n%\nT1\nX0Y0\nR999999999X0.001\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert_eq!(doc.counts[&1].hits, 1_000_000_000);
+    let budget = only(&diags, "excellon_hit_budget_exceeded");
+    assert_eq!(budget.severity, Severity::Degraded);
+    assert_eq!(
+        budget.affected_outputs,
+        [format!("file:{}/hits", file.path)]
+    );
+    assert!(doc.counts_trusted);
+    // 没有格式诊断：孔位只被孔数上限阻断
+    assert_eq!(doc.hits, ResultValue::Blocked(vec![budget.id.clone()]));
+    assert!(doc.slots.known().is_some());
+}
+
+#[test]
+fn repeat_increment_digits_feed_format_evidence() {
+    let file = source(
+        "r-digits.drl",
+        b"M48\nINCH,TZ\nT01C.010\n%\nT01\nX125000Y125000\nR02X0250\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_format_undeclared");
+    let c = candidate(diag, "inch,tz,2:4");
+    assert!(
+        c.evidence.iter().any(|e| e.stance == Stance::Contradicts
+            && e.provenance.span.as_ref().is_some_and(|s| s.line == 7)
+            && e.provenance
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("leading zero has only 4 of 6 digits"))),
+        "{:?}",
+        c.evidence
+    );
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
 }
 
 #[test]
@@ -635,15 +1469,500 @@ fn m71_m72_unit_switch() {
 }
 
 #[test]
-fn tool_change_missing_is_ambiguous() {
+fn allegro_m00_prefixed_holesize_assigns_tools() {
     let (doc, diags) = run(&excellon("allegro-m00-no-toolchange.drl"), &[]);
-    let diag = only(&diags, "excellon_tool_change_missing");
-    assert_eq!(diag.severity, Severity::Ambiguous);
-    assert!(diag.chosen.is_none());
-    assert_eq!(doc.hits, ResultValue::Blocked(vec![diag.id.clone()]));
-    assert!(!doc.counts_trusted);
+    let found = codes(&diags);
+    assert!(
+        !found.contains(&"excellon_tool_change_missing"),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&"excellon_tools_inferred_from_sections"),
+        "{found:?}"
+    );
+    assert!(
+        !found.contains(&"excellon_tool_diameter_conflict"),
+        "{found:?}"
+    );
+    assert_eq!(hit_counts(&doc), [(1, 2), (2, 1)]);
+    assert!(doc.counts_trusted);
+    assert_eq!(
+        points(&doc),
+        [
+            pt(5_000_000, 5_000_000),
+            pt(10_000_000, 5_000_000),
+            pt(15_000_000, 5_000_000)
+        ]
+    );
+    assert_eq!(known(&doc.hits)[2].tool, 2);
     // 格式本身已由 M48 头声明
     assert!(doc.format.known().is_some());
+    // 带 T 前缀的 Holesize 是该 tool 的声明：镀铜来源仍为 GeneratorComment（ARCH-002 不改变声明来源）
+    let plating: Vec<(Plating, Option<Source>, Option<&str>)> = doc
+        .tools
+        .values()
+        .map(|t| {
+            (
+                t.plating.value,
+                t.plating.source,
+                t.plating.detail.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        plating,
+        [
+            (
+                Plating::Plated,
+                Some(Source::GeneratorComment),
+                Some("allegro:Holesize")
+            ),
+            (
+                Plating::NonPlated,
+                Some(Source::GeneratorComment),
+                Some("allegro:Holesize")
+            )
+        ]
+    );
+}
+
+/// 每把 tool 的孔数（按 tool 号）。
+fn hit_counts(doc: &DrillDoc) -> Vec<(u32, u64)> {
+    doc.counts.iter().map(|(&t, c)| (t, c.hits)).collect()
+}
+
+/// tool_change_missing 上唯一的候选：按 Holesize 顺序归属，Low、不推荐。
+fn section_candidate(diags: &[Diagnostic]) -> &Candidate {
+    let diag = only(diags, "excellon_tool_change_missing");
+    assert_eq!(diag.severity, Severity::Ambiguous);
+    assert!(diag.chosen.is_none());
+    assert_eq!(diag.candidates.len(), 1, "{:?}", diag.candidates);
+    let c = &diag.candidates[0];
+    assert_eq!(
+        c.interpretation,
+        [(
+            "tool_assignment".to_owned(),
+            "m00_sections_in_holesize_order".to_owned()
+        )]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(c.confidence, Confidence::Low);
+    assert!(!c.recommended);
+    assert!(c.evidence.iter().all(
+        |e| e.stance == Stance::Contradicts && e.provenance.source == Source::GeometryEvidence
+    ));
+    c
+}
+
+fn evidence_details(c: &Candidate) -> Vec<&str> {
+    c.evidence
+        .iter()
+        .filter_map(|e| e.provenance.detail.as_deref())
+        .collect()
+}
+
+#[test]
+fn m00_sections_assign_holesize_tools() {
+    let file = excellon("allegro-m00-holesize.drl");
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:4");
+    let (doc, diags) = run(&file, &[ovr]);
+    let info = only(&diags, "excellon_tools_inferred_from_sections");
+    assert_eq!(info.severity, Severity::Info);
+    let mut lines: Vec<u32> = info.spans.iter().map(|s| s.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [7, 16]);
+    assert!(!codes(&diags).contains(&"excellon_tool_change_missing"));
+    assert_eq!(hit_counts(&doc), [(1, 3), (2, 3), (3, 1)]);
+    assert!(doc.counts_trusted);
+    assert_eq!(
+        tool_points(&doc, 1),
+        [
+            pt(2_540_000, 2_540_000),
+            pt(5_080_000, 2_540_000),
+            pt(7_620_000, 2_540_000)
+        ]
+    );
+    assert_eq!(
+        tool_points(&doc, 2),
+        [
+            pt(7_620_000, 1_270_000),
+            pt(7_620_000, 0),
+            pt(10_160_000, 10_160_000)
+        ]
+    );
+    assert_eq!(tool_points(&doc, 3), [pt(12_700_000, 12_700_000)]);
+    let diameters: Vec<ResultValue<Nm>> = doc.tools.values().map(|t| t.diameter.clone()).collect();
+    assert_eq!(
+        diameters,
+        [
+            ResultValue::Known(Nm(304_800)),
+            ResultValue::Known(Nm(508_000)),
+            ResultValue::Known(Nm(3_175_000))
+        ]
+    );
+    // 按 M00 分段推断的镀铜来源不是声明（ARCH-002）；孔径也不是 C 定义（MAINT-001）
+    let inferred = Some(Source::GeometryEvidence);
+    let plating: Vec<(Plating, Option<Source>, Option<&str>)> = doc
+        .tools
+        .values()
+        .map(|t| {
+            (
+                t.plating.value,
+                t.plating.source,
+                t.plating.detail.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        plating,
+        [
+            (Plating::Plated, inferred, Some("allegro:Holesize+M00")),
+            (Plating::Plated, inferred, Some("allegro:Holesize+M00")),
+            (Plating::NonPlated, inferred, Some("allegro:Holesize+M00"))
+        ]
+    );
+    assert!(doc.tools.values().all(|t| t.diameter_text.is_none()));
+}
+
+#[test]
+fn m00_sections_counts_trusted_without_format() {
+    let (doc, diags) = run(&excellon("allegro-m00-holesize.drl"), &[]);
+    assert_eq!(hit_counts(&doc), [(1, 3), (2, 3), (3, 1)]);
+    assert!(doc.counts_trusted);
+    only(&diags, "excellon_format_undeclared");
+    assert!(doc.hits.is_blocked());
+    only(&diags, "excellon_tools_inferred_from_sections");
+}
+
+#[test]
+fn plating_override_of_inferred_plating_is_not_called_declared() {
+    // 被替换的镀铜只来自 M00 分段推断（非声明来源）时，消息不把它称为声明（RV2-MAINT-003）
+    let hs = |index: u32, plating: &str| {
+        format!(
+            "   Holesize {index}. = 12.000000 Tolerance = +0.000000/-0.000000 {plating} MILS Quantity = 1"
+        )
+    };
+    let file = m00_source(
+        &[&hs(1, "PLATED"), &hs(2, "NON_PLATED")],
+        "",
+        "X1000Y1000\nM00\nX2000Y1000\n",
+    );
+    let (doc, _) = run(&file, &[]);
+    assert_eq!(doc.tools[&1].plating.source, Some(Source::GeometryEvidence));
+    let ovr = file_override("drill_plating", &file.path, "non_plated");
+    let (doc, diags) = run(&file, &[ovr]);
+    assert!(doc
+        .tools
+        .values()
+        .all(|t| t.plating.value == Plating::NonPlated));
+    let applied = only(&diags, "excellon_override_applied");
+    assert_eq!(
+        applied.message,
+        "drill_plating override non_plated replaces the plating inferred from the file"
+    );
+    assert_eq!(applied.spans[0].line, 2);
+}
+
+#[test]
+fn holesize_diameter_not_judged_without_format() {
+    // 格式未定时不解码 Holesize 孔径，也不判断它是否可疑；格式确定后才判断（RV2-TEST-002）
+    let file = source(
+        "hs.drl",
+        b"M48\n;T01 Holesize 1. = 1.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n\
+          %\nT01\nX001000Y001000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    assert_eq!(codes(&diags), ["excellon_format_undeclared"]);
+    assert!(doc.tools[&1].diameter.is_blocked());
+
+    let ovr = file_override("excellon_format", &file.path, "inch,tz,2:4");
+    let (doc, diags) = run(&file, &[ovr]);
+    only(&diags, "excellon_tool_diameter_suspicious");
+    assert_eq!(doc.tools[&1].diameter, ResultValue::Known(Nm(25_400)));
+}
+
+#[test]
+fn m00_quantity_mismatch_keeps_tool_change_missing() {
+    let (doc, diags) = run(&excellon("allegro-m00-quantity-mismatch.drl"), &[]);
+    let c = section_candidate(&diags);
+    assert_eq!(
+        evidence_details(c),
+        [
+            "m00_sections: section 1 has 2 holes but Holesize 1 declares Quantity = 3",
+            "m00_sections: section 2 has 3 holes but Holesize 2 declares Quantity = 2"
+        ]
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+    assert!(!doc.counts_trusted);
+}
+
+/// 一条 INCH,TZ 的 Allegro 风格测试源：Holesize 注释、头中额外的行与程序体。
+fn m00_source(holesizes: &[&str], header: &str, body: &str) -> SourceFile {
+    let mut text = String::from("M48\n");
+    for h in holesizes {
+        text.push_str(&format!(";{h}\n"));
+    }
+    text.push_str("INCH,TZ\n");
+    text.push_str(header);
+    text.push_str("%\n");
+    text.push_str(body);
+    text.push_str("M30\n");
+    source("m00.drl", text.as_bytes())
+}
+
+#[test]
+fn m00_guard_failures_attach_reason() {
+    let hs = |prefix: &str, index: u32, quantity: u32| {
+        format!(
+            "{prefix} Holesize {index}. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = {quantity}"
+        )
+    };
+    let two_sections = "X1000Y1000\nM00\nX2000Y1000\n";
+    let cases: [(Vec<String>, &str, &str, &str); 6] = [
+        (
+            vec![hs("  ", 2, 1), hs("  ", 1, 1)],
+            "",
+            two_sections,
+            "Holesize indexes are not 1..k in file order",
+        ),
+        (
+            vec![hs("T01", 1, 1), hs("  ", 2, 1)],
+            "",
+            two_sections,
+            "Holesize T prefixes are mixed or repeated",
+        ),
+        (
+            vec![hs("T01", 1, 1), hs("T01", 2, 1)],
+            "",
+            two_sections,
+            "Holesize T prefixes are mixed or repeated",
+        ),
+        (
+            vec![hs("  ", 1, 1), hs("  ", 2, 1)],
+            "T01C.012\n",
+            two_sections,
+            "tools are defined (T<n>C…) but the Holesize lines carry no T prefix",
+        ),
+        (
+            vec![hs("  ", 1, 1), hs("  ", 2, 1)],
+            "",
+            "X1000Y1000\nX2000Y1000\n",
+            "1 M00 sections contain holes but 2 Holesize lines are given",
+        ),
+        (
+            vec![hs("  ", 1, 1)],
+            "",
+            "X500Y500\nX1000Y1000G85X2000Y1000\n",
+            "the file has G85 slots or M15 routes",
+        ),
+    ];
+    for (holesizes, header, body, expected) in cases {
+        let refs: Vec<&str> = holesizes.iter().map(String::as_str).collect();
+        let file = m00_source(&refs, header, body);
+        let (_, diags) = run(&file, &[]);
+        let c = section_candidate(&diags);
+        assert!(
+            evidence_details(c).iter().any(|d| d.contains(expected)),
+            "{expected}: {:?}",
+            evidence_details(c)
+        );
+        assert!(
+            !codes(&diags).contains(&"excellon_tools_inferred_from_sections"),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
+fn m00_guard_rejects_untrusted_pre_count() {
+    // 预计数中有孔数不可信的语句（不展开的 R、M97、M25、钻孔模式的 A / I / J 行）时，“每段孔数等于
+    // Quantity”无法成立：不归属，tool_change_missing 附原因（COR-002）
+    let hs = |index: u32, quantity: u32| {
+        format!(
+            "   Holesize {index}. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = {quantity}"
+        )
+    };
+    let untrusted = "excellon_hit_count_untrusted";
+    let cases: [(u32, &str, &str); 5] = [
+        (
+            1,
+            "R3X0100\nX001000Y001000\nM00\nX002000Y002000\n",
+            untrusted,
+        ),
+        (
+            1,
+            "X001000Y001000\nR0X0100\nM00\nX002000Y002000\n",
+            untrusted,
+        ),
+        (
+            1,
+            "X001000Y001000\nM97,ABC\nM00\nX002000Y002000\n",
+            untrusted,
+        ),
+        (1, "X001000Y001000\nM25\nM00\nX002000Y002000\n", untrusted),
+        (
+            2,
+            "X001000Y001000\nX002000Y001000\nX002500Y001000A001000\nM00\nX003000Y001000\n",
+            "excellon_slot_unsupported",
+        ),
+    ];
+    for (first_quantity, body, code) in cases {
+        let holesizes = [hs(1, first_quantity), hs(2, 1)];
+        let refs: Vec<&str> = holesizes.iter().map(String::as_str).collect();
+        let file = m00_source(&refs, "", body);
+        let (doc, diags) = run(&file, &[]);
+        assert!(
+            !codes(&diags).contains(&"excellon_tools_inferred_from_sections"),
+            "{body}"
+        );
+        let c = section_candidate(&diags);
+        let expected = format!("m00_sections: {code} ");
+        assert!(
+            evidence_details(c).iter().any(|d| d.starts_with(&expected)),
+            "{body}: {:?}",
+            evidence_details(c)
+        );
+        assert!(!doc.counts_trusted, "{body}");
+        assert!(doc.hits.is_blocked(), "{body}");
+    }
+}
+
+#[test]
+fn m00_guard_tool_selection_attaches_reason() {
+    let file = source(
+        "m00-select.drl",
+        b"M48\n;T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 2\nINCH,TZ\nT01C.012\n%\nX1000Y1000\nT01\nX2000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let c = section_candidate(&diags);
+    assert_eq!(
+        evidence_details(c),
+        ["m00_sections: the file selects tools (T<n>), so holes are not assigned by M00 sections"]
+    );
+    assert_eq!(
+        c.evidence[0].provenance.span.as_ref().map(|s| s.line),
+        Some(7)
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+    assert_eq!(hit_counts(&doc), [(1, 1)]);
+    assert!(!doc.counts_trusted);
+}
+
+#[test]
+fn m00_guard_inline_tool_definition_counts_as_selection() {
+    // 体中的内联定义 T<n>C… 同时选刀：与 T<n> 一样不按 M00 分段归属（有 T 前缀时 G4 不兜底）
+    let file = source(
+        "m00-inline.drl",
+        b"M48\n;T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\n;T02 Holesize 2. = 20.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 1\nINCH,TZ\n%\nX1000Y1000\nM00\nT02C.020\nX2000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let c = section_candidate(&diags);
+    assert_eq!(
+        evidence_details(c),
+        ["m00_sections: the file selects tools (T<n>), so holes are not assigned by M00 sections"]
+    );
+    assert_eq!(
+        c.evidence[0].provenance.span.as_ref().map(|s| s.line),
+        Some(8)
+    );
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+    assert_eq!(hit_counts(&doc), [(2, 1)]);
+    assert!(!doc.counts_trusted);
+}
+
+#[test]
+fn m00_single_section_without_pause() {
+    let file = source(
+        "m00-single.drl",
+        b"M48\n;   Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 2\nINCH,TZ\n%\nX1000Y1000\nX2000Y1000\nM30\n",
+    );
+    let (doc, diags) = run(&file, &[]);
+    let info = only(&diags, "excellon_tools_inferred_from_sections");
+    assert_eq!(info.severity, Severity::Info);
+    assert_eq!(info.spans.iter().map(|s| s.line).collect::<Vec<_>>(), [2]);
+    assert!(!codes(&diags).contains(&"excellon_tool_change_missing"));
+    assert_eq!(hit_counts(&doc), [(1, 2)]);
+    assert!(doc.counts_trusted);
+}
+
+#[test]
+fn tool_change_missing_without_holesize_has_no_candidate() {
+    let file = source(
+        "m00-plain.drl",
+        b"M48\nMETRIC\n%\nX1.0Y1.0\nM00\nX2.0Y1.0\nM30\n",
+    );
+    let (_, diags) = run(&file, &[]);
+    let diag = only(&diags, "excellon_tool_change_missing");
+    assert!(diag.candidates.is_empty());
+    assert!(!codes(&diags).contains(&"excellon_tools_inferred_from_sections"));
+}
+
+#[test]
+fn allegro_headless_parses_with_sections() {
+    let file = excellon("allegro-headless.drl");
+    let (doc, diags) = run(&file, &[]);
+    assert_eq!(hit_counts(&doc), [(1, 3), (2, 2), (3, 1)]);
+    assert!(doc.counts_trusted);
+    let diag = only(&diags, "excellon_format_undeclared");
+    assert_eq!(
+        diag.candidates.iter().map(reading).collect::<Vec<_>>(),
+        [
+            "inch,tz,2:5",
+            "inch,tz,2:6",
+            "metric,tz,4:4",
+            "metric,lz,4:4",
+            "metric,tz,2:5"
+        ]
+    );
+    assert_eq!(
+        candidate(diag, "inch,tz,2:5").confidence,
+        Confidence::Medium
+    );
+    assert_eq!(
+        candidate(diag, "metric,tz,2:5").confidence,
+        Confidence::Medium
+    );
+    assert!(diag.candidates.iter().all(|c| !c.recommended));
+
+    let ovr = file_override("excellon_format", &file.path, "metric,tz,2:5");
+    let (doc, _) = run(&file, &[ovr]);
+    let diameters: Vec<ResultValue<Nm>> = doc.tools.values().map(|t| t.diameter.clone()).collect();
+    assert_eq!(
+        diameters,
+        [
+            ResultValue::Known(Nm(300_000)),
+            ResultValue::Known(Nm(800_000)),
+            ResultValue::Known(Nm(3_000_000))
+        ]
+    );
+    assert_eq!(
+        points(&doc)[..3],
+        [
+            pt(11_250_000, 22_500_000),
+            pt(11_750_000, 22_500_000),
+            pt(12_250_000, 22_500_000)
+        ]
+    );
+}
+
+#[test]
+fn allegro_comment_values_not_echoed() {
+    for (name, value) in [
+        ("allegro-headless.drl", "metric,tz,2:5"),
+        ("allegro-m00-holesize.drl", "inch,tz,2:4"),
+        ("allegro-repeat-fixed.drl", "inch,tz,2:5"),
+        ("allegro-m00-quantity-mismatch.drl", "inch,tz,2:4"),
+    ] {
+        let file = excellon(name);
+        let ovr = file_override("excellon_format", &file.path, value);
+        for overrides in [&[][..], &[ovr][..]] {
+            let (doc, diags) = run(&file, overrides);
+            let text = format!("{doc:?}{diags:?}");
+            assert!(!text.contains("demo-board"), "{name}");
+            assert!(!text.contains("Tolerance"), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -756,7 +2075,7 @@ fn chosen_never_from_hint_or_geometry() {
         .filter(|name| name.ends_with(".drl"))
         .collect();
     names.sort();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 24);
     let mut files: Vec<SourceFile> = names.iter().map(|name| excellon(name)).collect();
     files.push(fixture(HEADLESS));
     let nc_param = source(

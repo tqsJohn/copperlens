@@ -1,0 +1,21 @@
+M48
+;LEADER: 12
+;HEADER:
+;CODE  : ASCII
+;FILE  : demo-board-1-4.drl
+;DESIGN: demo-board.brd
+;   Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS Quantity = 3
+;   Holesize 2. = 20.000000 Tolerance = +2.000000/-2.000000 PLATED MILS Quantity = 3
+;   Holesize 3. = 125.000000 Tolerance = +3.000000/-3.000000 NON_PLATED MILS Quantity = 1
+INCH,TZ
+%
+G90
+X1000Y1000
+X2000Y1000
+X3000Y1000
+M00
+R02Y-500
+X4000Y4000
+M00
+X5000Y5000
+M30

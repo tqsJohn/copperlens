@@ -51,7 +51,7 @@ pub fn rerank_with_geometry(
             let Some(spec) = spec_from_interpretation(&candidate.interpretation) else {
                 continue;
             };
-            let exec = body::execute(&scan.stmts, Some(spec.format()), path);
+            let exec = body::execute(&scan, Some(spec.format()), path);
             let total = exec.hits.len();
             if total == 0 {
                 continue;
