@@ -19,7 +19,7 @@ crate::diag_codes! {
         RoleUnknown => ("layer_role_unknown", Warning, ["layer_role"]),
         /// `.FileFunction`、gbrjob FileFunction 或 layer_role 覆盖值不合法。
         FileFunctionInvalid => ("layer_file_function_invalid", Warning, ["layer_role"]),
-        /// 铜层叠层顺序无法确定：内层缺序号、铜层位置重复，或铜层只由 Allegro 文件头 / PADS 文件名识别，
+        /// 铜层叠层顺序无法确定：内层缺序号、铜层位置重复，或铜层只由 Allegro 文件头 / PADS、DipTrace 文件名识别，
         /// 而输入中还有可能是铜层的未识别文件。
         StackupOrderUnknown => ("layer_stackup_order_unknown", Warning, ["layer_role"]),
         /// gbrjob 声明的铜层数与识别出的铜层数不一致。

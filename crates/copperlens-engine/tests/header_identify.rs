@@ -1,5 +1,5 @@
-//! 由文件头识别层的端到端测试：X2 层属性末尾的空格，Allegro 识别记录，PADS 文件头加文件名，叠层
-//! 闭合检查，DesignSpark 的 Board Outline 推断，以及文件头原文不进入输出。输入全部为合成文本，写入临时目录；Allegro 底片的文件名与层
+//! 由文件头识别层的端到端测试：X2 层属性末尾的空格，Allegro 识别记录，PADS 文件头加文件名，DipTrace 的
+//! G<n> 内层编号，叠层闭合检查，DesignSpark 的 Board Outline 推断，以及文件头原文不进入输出。输入全部为合成文本，写入临时目录；Allegro 底片的文件名与层
 //! 无关，只能由文件头识别。
 
 use std::fs;
@@ -100,6 +100,23 @@ fn pads(x: u32) -> String {
 /// PADS 两层板的两个铜层。
 fn pads_board() -> Files {
     files([("01_top.pho", pads(1)), ("bottom.pho", pads(2))])
+}
+
+const DIPTRACE: &str = "G04 DipTrace 2.4.0.2*\n";
+
+/// DipTrace 的文件，生成器注释之后为 attributes，焊盘在 (x, 5) mm。
+fn diptrace(attributes: &str, x: u32) -> String {
+    gerber(&format!("{DIPTRACE}{attributes}"), &pad(x, 5))
+}
+
+/// DipTrace 板：b.gtl 为顶层，b.gbl 为底层，内层依次为 in0.g<n>、in1.g<n>……，n 取自 numbers。焊盘位置各不
+/// 相同，否则内容相同的文件在读入时去重。
+fn diptrace_stack(numbers: &[u32]) -> Files {
+    let mut all = files([("b.gtl", diptrace("", 1)), ("b.gbl", diptrace("", 2))]);
+    for (i, n) in (0..).zip(numbers) {
+        all.push((format!("in{i}.g{n}"), diptrace("", i + 3)));
+    }
+    all
 }
 
 const DESIGNSPARK: &str =
@@ -1120,6 +1137,345 @@ fn pads_unclear_names() {
     assert_eq!(diag["id"], "layer_role_unknown@pkg/top.pho:0");
 }
 
+/// DipTrace 内层的 [`identity`]。
+fn diptrace_inner(index: Option<u32>) -> Value {
+    json!(["copper_inner", index, "naming_rule", "diptrace:G<n>", "low"])
+}
+
+/// 内层从 2 起编号的四层板：n 就是叠层序号，不是 Altium 的 n + 1。
+#[test]
+fn diptrace_four_layer_board() {
+    let files = diptrace_stack(&[2, 3]);
+    let out = inspect(&files);
+    assert_eq!(identity(&out, "in0.g2"), diptrace_inner(Some(2)));
+    assert_eq!(identity(&out, "in1.g3"), diptrace_inner(Some(3)));
+    assert_eq!(copper_count(&out), 4);
+    let stackup = out["data"]["board"]["stackup"].as_array().expect("stackup");
+    let paths: Vec<&Value> = stackup.iter().map(|l| &l["path"]).collect();
+    assert_eq!(
+        paths,
+        ["pkg/b.gtl", "pkg/in0.g2", "pkg/in1.g3", "pkg/b.gbl"]
+    );
+    assert_eq!(claim_text(&files, "in0.g2"), "G04 DipTrace 2.4.0.2*");
+    for code in [
+        "layer_role_conflict",
+        "layer_role_ambiguous",
+        "layer_role_unknown",
+        "layer_stackup_order_unknown",
+    ] {
+        assert_eq!(diags(&out, code).len(), 0, "{code}");
+    }
+}
+
+/// 从 1 起是第几个内层，从 2 起是叠层序号。
+#[test]
+fn diptrace_inner_numbers() {
+    let rows: [(&[u32], &[u32]); 5] = [
+        (&[1], &[2]),
+        (&[1, 2], &[2, 3]),
+        (&[1, 2, 3, 4], &[2, 3, 4, 5]),
+        (&[3, 2], &[3, 2]),
+        (&[2, 3, 4, 5], &[2, 3, 4, 5]),
+    ];
+    for (numbers, expected) in rows {
+        let out = inspect(&diptrace_stack(numbers));
+        for (i, (n, index)) in numbers.iter().zip(expected).enumerate() {
+            let inner = layer(&out, &format!("in{i}.g{n}"));
+            assert_eq!(inner["copper_index"], *index, "{numbers:?} {i}");
+            assert_eq!(inner["role_detail"], "diptrace:G<n>", "{numbers:?} {i}");
+        }
+        assert_eq!(copper_count(&out), numbers.len() + 2, "{numbers:?}");
+    }
+}
+
+/// 整包的编号不能唯一确定序号：DipTrace 内层都没有序号，叠层与铜层数为 null。
+#[test]
+fn diptrace_undecided_numbers() {
+    let board = || diptrace_stack(&[2, 3]);
+    let without = |name: &str| {
+        let mut files = board();
+        files.retain(|(n, _)| n != name);
+        files
+    };
+    let two_boards = files([
+        ("p1/b.gtl", diptrace("", 1)),
+        ("p1/b.gbl", diptrace("", 2)),
+        ("p1/in0.g2", diptrace("", 3)),
+        ("p1/in1.g3", diptrace("", 4)),
+        ("p2/b.gtl", diptrace("", 5)),
+        ("p2/b.gbl", diptrace("", 6)),
+        ("p2/in0.g2", diptrace("", 7)),
+        ("p2/in1.g3", diptrace("", 8)),
+    ]);
+    let pair: &[&str] = &["in0.g2", "in1.g3"];
+    let rows = [
+        ("one layer", diptrace_stack(&[2]), &["in0.g2"][..]),
+        (
+            "odd layer count",
+            diptrace_stack(&[2, 3, 4]),
+            &["in0.g2", "in1.g3", "in2.g4"],
+        ),
+        ("from 3", diptrace_stack(&[3, 4]), &["in0.g3", "in1.g4"]),
+        (
+            "gap after 2",
+            diptrace_stack(&[2, 4]),
+            &["in0.g2", "in1.g4"],
+        ),
+        (
+            "gap after 1",
+            diptrace_stack(&[1, 3]),
+            &["in0.g1", "in1.g3"],
+        ),
+        (
+            "same number",
+            diptrace_stack(&[2, 2]),
+            &["in0.g2", "in1.g2"],
+        ),
+        ("no top layer", without("b.gtl"), pair),
+        ("no bottom layer", without("b.gbl"), pair),
+        (
+            "two top layers",
+            with(board(), [("c.gtl", diptrace("", 9))]),
+            pair,
+        ),
+        (
+            "plane layer",
+            with(board(), [("p.gp1", diptrace("", 9))]),
+            pair,
+        ),
+        (
+            "inner layer of another generator",
+            with(board(), [("in2.g4", gerber("", &pad(9, 5)))]),
+            pair,
+        ),
+        (
+            "two boards",
+            two_boards,
+            &["p1/in0.g2", "p1/in1.g3", "p2/in0.g2", "p2/in1.g3"],
+        ),
+        (
+            "single file",
+            files([("in0.g2", diptrace("", 3))]),
+            &["in0.g2"],
+        ),
+    ];
+    for (row, files, inner) in rows {
+        let out = inspect(&files);
+        for name in inner {
+            assert_eq!(identity(&out, name), diptrace_inner(None), "{row} {name}");
+        }
+        assert_eq!(copper_count(&out), &Value::Null, "{row}");
+        assert_eq!(out["data"]["board"]["stackup"], Value::Null, "{row}");
+        let open = diags(&out, "layer_stackup_order_unknown");
+        assert_eq!(open.len(), 1, "{row}");
+        assert_eq!(
+            open[0]["affected_outputs"],
+            json!(["board:board/stackup", "board:board/copper_layer_count"]),
+            "{row}"
+        );
+    }
+}
+
+/// X2 与 gbrjob 仍优先于文件名：与编号一致时没有冲突，矛盾时取声明的序号并报冲突，层数为 null。
+#[test]
+fn diptrace_declared_layers() {
+    let x2 = |function: &str| {
+        let attribute = format!("%TF.FileFunction,{function}*%\n");
+        edited(diptrace_stack(&[2, 3]), "in0.g2", |_| {
+            diptrace(&attribute, 3)
+        })
+    };
+    let job = |function: &str| {
+        let job = json!({
+            "Header": {"GenerationSoftware": {"Vendor": "Test"}},
+            "GeneralSpecs": {},
+            "FilesAttributes": [{"Path": "in0.g2", "FileFunction": function}],
+        });
+        with(diptrace_stack(&[2, 3]), [("x.gbrjob", job.to_string())])
+    };
+    let declared = |source: &str, function: &str| match source {
+        "gbrjob" => job(function),
+        _ => x2(function),
+    };
+    for source in ["x2_attribute", "gbrjob"] {
+        let agreed = inspect(&declared(source, "Copper,L2,Inr"));
+        assert_eq!(
+            identity(&agreed, "in0.g2"),
+            json!(["copper_inner", 2, source, "Copper,L2,Inr", "high"])
+        );
+        assert_eq!(identity(&agreed, "in1.g3"), diptrace_inner(Some(3)));
+        assert_eq!(copper_count(&agreed), 4, "{source}");
+        let conflict = diags(&agreed, "layer_role_conflict");
+        assert_eq!(conflict.len(), 0, "{source}");
+
+        let contrary = inspect(&declared(source, "Copper,L3,Inr"));
+        assert_eq!(
+            identity(&contrary, "in0.g2"),
+            json!(["copper_inner", 3, source, "Copper,L3,Inr", "high"])
+        );
+        for code in ["layer_role_conflict", "layer_role_duplicate"] {
+            assert_eq!(diags(&contrary, code).len(), 1, "{source} {code}");
+        }
+        assert_eq!(copper_count(&contrary), &Value::Null, "{source}");
+    }
+}
+
+/// 不能确定的序号用 layer_role 逐层给出，全部给出后叠层可知。
+#[test]
+fn diptrace_layer_role_overrides() {
+    let files = diptrace_stack(&[3, 4]);
+    let first = layer_role("in0.g3", "Copper:L2:Inr");
+    let second = layer_role("in1.g4", "Copper:L3:Inr");
+
+    let out = inspect_with(&files, std::slice::from_ref(&first));
+    assert_eq!(
+        identity(&out, "in0.g3"),
+        json!(["copper_inner", 2, "user_override", "Copper:L2:Inr", "high"])
+    );
+    assert_eq!(identity(&out, "in1.g4"), diptrace_inner(None));
+    assert_eq!(copper_count(&out), &Value::Null);
+
+    let out = inspect_with(&files, &[first, second]);
+    assert_eq!(copper_count(&out), 4);
+    for code in ["layer_role_conflict", "layer_stackup_order_unknown"] {
+        assert_eq!(diags(&out, code).len(), 0, "{code}");
+    }
+}
+
+/// 序号由文件名推断：还有没见到的层时，已编号的内层保留序号，叠层与铜层数为 null。
+#[test]
+fn diptrace_stack_open_for_unseen_layers() {
+    for (name, text) in [("zz.gbr", diptrace("", 9)), ("x.g4", String::new())] {
+        let out = inspect(&with(diptrace_stack(&[2, 3]), [(name, text)]));
+        assert_stack_open(&out, &[name], name);
+        assert_eq!(identity(&out, "in0.g2"), diptrace_inner(Some(2)), "{name}");
+        assert_eq!(identity(&out, "in1.g3"), diptrace_inner(Some(3)), "{name}");
+    }
+}
+
+/// 没有 DipTrace 文件头时仍是 Altium 的 G<n>，序号为 n + 1。
+#[test]
+fn diptrace_rule_needs_diptrace_header() {
+    let other = |numbers: &[u32]| -> Files {
+        let files = diptrace_stack(numbers).into_iter();
+        files
+            .map(|(name, text)| (name, text.replace(DIPTRACE, "G04 other*\n")))
+            .collect()
+    };
+    let altium = |role: &str, index: Option<u32>, rule: &str| {
+        json!([
+            role,
+            index,
+            "naming_rule",
+            format!("altium:{rule}"),
+            "medium"
+        ])
+    };
+    let easyeda = files([
+        ("Gerber_TopLayer.GTL", gerber("", &pad(1, 5))),
+        ("Gerber_BottomLayer.GBL", gerber("", &pad(2, 5))),
+        ("Gerber_InnerLayer1.G1", gerber("", &pad(3, 5))),
+        ("Gerber_InnerLayer2.G2", gerber("", &pad(4, 5))),
+    ]);
+    for (files, inner) in [
+        (other(&[1, 2]), [("in0.g1", 2), ("in1.g2", 3)]),
+        (other(&[2, 3]), [("in0.g2", 3), ("in1.g3", 4)]),
+        (
+            easyeda,
+            [("Gerber_InnerLayer1.G1", 2), ("Gerber_InnerLayer2.G2", 3)],
+        ),
+    ] {
+        let out = inspect(&files);
+        for (name, index) in inner {
+            let expected = altium("copper_inner", Some(index), "G<n>");
+            assert_eq!(identity(&out, name), expected, "{name}");
+        }
+        assert_eq!(copper_count(&out), 4, "{inner:?}");
+    }
+
+    // PADS 的声明同样来自文件名，但只有顶、底层：不影响按扩展名识别
+    let out = inspect(&files([
+        ("top.gtl", pads(1)),
+        ("bottom.gbl", pads(2)),
+        ("top.g1", pads(3)),
+    ]));
+    for (name, role, index, rule) in [
+        ("top.gtl", "copper_top", Some(1), "GTL"),
+        ("bottom.gbl", "copper_bottom", None, "GBL"),
+        ("top.g1", "copper_inner", Some(2), "G<n>"),
+    ] {
+        assert_eq!(identity(&out, name), altium(role, index, rule), "{name}");
+    }
+}
+
+/// 两侧各为 old 与 new 的 diff 输出。
+fn diff_sides(old: &Files, new: &Files) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = diff::run(&DiffRequest {
+        old: vec![write_pkg(&dir.path().join("old"), old)],
+        new: vec![write_pkg(&dir.path().join("new"), new)],
+        old_overrides: Vec::new(),
+        new_overrides: Vec::new(),
+        pairs: Vec::new(),
+        align: None,
+        limit: 1000,
+        cursor: None,
+    })
+    .expect("diff succeeds");
+    serde_json::from_str(&success_json("diff", out).expect("serializes")).expect("JSON")
+}
+
+/// 两种编号的内层按叠层序号配对；序号不能确定时不配对。
+#[test]
+fn diptrace_diff_pairs_by_index() {
+    let inner = |out: &Value| -> Vec<Value> {
+        let pairs = out["data"]["layer_pairs"].as_array().expect("layer_pairs");
+        let inner = pairs.iter().filter(|p| p["key"]["role"] == "copper_inner");
+        inner
+            .map(|p| {
+                let index = &p["key"]["copper_index"];
+                json!([
+                    p["status"],
+                    p["old"],
+                    p["new"],
+                    index,
+                    p["basis"],
+                    p["confidence"]
+                ])
+            })
+            .collect()
+    };
+
+    let out = diff_sides(&diptrace_stack(&[2, 3]), &diptrace_stack(&[1, 2]));
+    assert_eq!(
+        inner(&out),
+        [
+            json!([
+                "paired",
+                "old:pkg/in0.g2",
+                "new:pkg/in0.g1",
+                2,
+                "identity",
+                "low"
+            ]),
+            json!([
+                "paired",
+                "old:pkg/in1.g3",
+                "new:pkg/in1.g2",
+                3,
+                "identity",
+                "low"
+            ]),
+        ]
+    );
+
+    let undecided = diptrace_stack(&[3, 4]);
+    let out = diff_sides(&undecided, &undecided);
+    let statuses: Vec<Value> = inner(&out).iter().map(|p| p[0].clone()).collect();
+    assert_eq!(statuses, ["blocked"; 4]);
+    assert_eq!(diags(&out, "diff_layer_pairing_ambiguous").len(), 1);
+}
+
 /// 用 layer_role 声明未识别的层之后，叠层重新可知。
 #[test]
 fn overrides_reopen_the_stack() {
@@ -1431,7 +1787,7 @@ fn all_outputs(files: &Files) -> Vec<(&'static str, String)> {
 }
 
 /// 布局文件路径、底片名、自定义的 SUBCLASS 与不合法的 Layer 行都不进入任何输出，已识别与未识别的
-/// 底片都是。
+/// 底片都是；DipTrace 文件头的其他注释也是。
 #[test]
 fn header_text_never_leaks() {
     let bad = gerber(
@@ -1443,7 +1799,16 @@ fn header_text_never_leaks() {
         &allegro_head(&["BOARD GEOMETRY/OUTLINE", "BOARD GEOMETRY/LEAK_D"]),
         &rect(0, 0, 40, 30),
     );
+    let diptrace_leak = |numbers: &[u32]| -> Files {
+        let marked = format!("{DIPTRACE}G04 leak-marker*\n");
+        let files = diptrace_stack(numbers).into_iter();
+        files
+            .map(|(name, text)| (name, text.replace(DIPTRACE, &marked)))
+            .collect()
+    };
     let packages = [
+        diptrace_leak(&[2, 3]),
+        diptrace_leak(&[3, 4]),
         with(allegro_stack(&["L2_LEAK", "L3_LEAK"]), [("o.art", outline)]),
         with(
             allegro_stack(&["LEAK_X", "LEAK_Y"]),

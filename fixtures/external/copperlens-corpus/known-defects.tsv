@@ -101,11 +101,7 @@ designspark-that-base	fact:total_slots	ISS-20261224-014	total_slots 计入路由
 designspark-that-base	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared gerber_arc_center_unresolved gerber_arc_tiny_chord layer_outline_missing]
 diptrace-sandbox-fxcore	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
 diptrace-sandbox-fxcore	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
-diptrace-tsunami	fact:copper_area_inner1	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	guard expected exactly one inspect layer with role copper_inner and copper_index 2, found 0
-diptrace-tsunami	fact:copper_area_inner2	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	value=3543437830
 diptrace-tsunami	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
-diptrace-tsunami	fact:min_spacing_inner1	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	guard expected exactly one inspect layer with role copper_inner and copper_index 2, found 0
-diptrace-tsunami	fact:min_spacing_inner2	ISS-20261224-015	DipTrace .g<n> 内层序号错位（copper_index = n + 1）	value=160069
 diptrace-tsunami	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
 easyeda-dagor-brushless-controller	fact:copper_area_bottom	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null	blocked (null) measure layer "board.zip!/Gerber_BottomLayer.GBL" /copper_area [geom_region_invalid]
 easyeda-dagor-brushless-controller	fact:copper_area_inner1	ISS-20261222-014	铜层 region 轮廓未闭合，copper_area 为 null	blocked (null) measure layer "board.zip!/Gerber_InnerLayer1.G1" /copper_area [geom_region_invalid]

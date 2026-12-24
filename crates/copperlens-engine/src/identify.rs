@@ -12,12 +12,12 @@
 //! | 1 | x2_attribute / x2_comment / xnc_attribute | high |
 //! | 2 | gbrjob | high |
 //! | 3 | g04_metadata（Allegro 文件头）、naming_rule（Exact） | medium |
-//! | 4 | naming_rule（Weak，含 PADS 文件名） | low |
+//! | 4 | naming_rule（Weak，含 PADS 与 DipTrace 的文件名） | low |
 //!
-//! Allegro 与 PADS 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明一起
-//! 传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。这类
-//! 来源的铜层没有工具声明的总数可核对，另由 [`open_stack_diag`] 检查全部输入是否都已识别，以及 gbrjob
-//! 声明的铜层是否都在。
+//! Allegro、PADS 与 DipTrace 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明
+//! 一起传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。有
+//! DipTrace 的声明时不用 altium:G<n>（[`naming_claims`]）。这类来源的铜层没有工具声明的总数可核对，另由
+//! [`open_stack_diag`] 检查全部输入是否都已识别，以及 gbrjob 声明的铜层是否都在。
 //!
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
@@ -53,7 +53,9 @@ use copperlens_model::layer::{
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
 use copperlens_naming::allegro::MIXED_OUTLINE_RULE;
-use copperlens_naming::{classify, mechanical_layer, outline_fallback, NamingMatch, Strength};
+use copperlens_naming::{
+    classify, mechanical_layer, outline_fallback, NamingMatch, Strength, Vendor,
+};
 
 /// 消歧参数名。
 const LAYER_ROLE: &str = "layer_role";
@@ -300,7 +302,7 @@ fn identify_one(
     let path = input.path.as_str();
     let mut claims = override_claims(path, overrides, diags);
     claims.extend(input.claims.iter().cloned());
-    claims.extend(naming_claims(path, input.format));
+    claims.extend(naming_claims(input));
     claims.sort_by_key(tier);
 
     let Some(first) = claims.first() else {
@@ -494,10 +496,17 @@ fn override_claims(
 }
 
 /// 文件名规则：Drill 规则只用于 Excellon，其余规则只用于 Gerber。
-fn naming_claims(path: &str, format: FormatKind) -> Vec<RoleClaim> {
-    classify(path)
+/// 文件头已说明内层文件名的读法（DipTrace 的 G<n>）时，不用 Altium 的 G<n> 编号：传入的声明中只有 DipTrace 的
+/// 内层来自 naming_rule，PADS 只给顶、底层。
+fn naming_claims(input: &IdentifyInput) -> Vec<RoleClaim> {
+    let read_by_header = input
+        .claims
+        .iter()
+        .any(|c| c.source == Source::NamingRule && c.role == LayerRole::CopperInner);
+    classify(&input.path)
         .into_iter()
-        .filter(|found| match format {
+        .filter(|found| !(read_by_header && found.vendor == Vendor::Altium))
+        .filter(|found| match input.format {
             FormatKind::Excellon => found.role == LayerRole::Drill,
             FormatKind::Gerber => found.role != LayerRole::Drill,
             FormatKind::GbrJob => false,
@@ -991,7 +1000,8 @@ fn stackup_diag(missing_index: &[&str], duplicated: &[&str]) -> Diagnostic {
 /// 成为层、可能是铜的文件 unseen，或声明的铜层与识别出的对不上的 gbrjob jobs 时，识别出的铜层可能不全：
 /// 返回阻断叠层与铜层数的 layer_stackup_order_unknown。铜层都由 X2、gbrjob 等声明时不检查。
 ///
-/// 弱规则中只有 PADS 会走到这里：GP<n> 没有序号，叠层已由 [`stack_order`] 阻断。
+/// 弱规则中只有 PADS 与已编号的 DipTrace 内层会走到这里：GP<n> 与没有编号的 DipTrace 内层没有序号，叠层已由
+/// [`stack_order`] 阻断。
 pub(crate) fn open_stack_diag(
     layers: &[BoardLayer],
     unseen: &[&str],
@@ -1038,7 +1048,7 @@ pub(crate) fn open_stack_diag(
     }
     let message = format!(
         "copper stack order is unknown: the copper layers are identified only by Allegro file \
-         headers or PADS file names, and {}",
+         headers or PADS or DipTrace file names, and {}",
         reasons.join("; ")
     );
     Some(

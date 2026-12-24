@@ -54,7 +54,18 @@ pub(crate) fn mechanical_layer(name: &str) -> Option<u32> {
     numbered(ext, "GM", "").filter(|&n| n >= 1)
 }
 
-/// G<n>（n = 1..=30，X2 序号 n + 1）、GP<n>（平面层，无序号，Weak）与 [`NUMBERED_OTHER`]。
+/// 内层扩展名 G<n>（n = 1..=30，ASCII 大小写不敏感）的编号。
+pub(crate) fn inner_layer(name: &str) -> Option<u32> {
+    let (_, ext) = name.rsplit_once('.')?;
+    inner_number(ext)
+}
+
+fn inner_number(ext: &str) -> Option<u32> {
+    numbered(ext, "G", "").filter(|n| (1..=30).contains(n))
+}
+
+/// G<n>（n = 1..=30，X2 序号 n + 1）、GP<n>（平面层，无序号，Weak）与 [`NUMBERED_OTHER`]。文件头为 DipTrace 时
+/// G<n> 不按此编号，见 [`crate::diptrace`]。
 fn numbered_extension(ext: &str) -> Option<NamingMatch> {
     let matched = |rule, role, copper_index, strength| NamingMatch {
         vendor: Vendor::Altium,
@@ -64,7 +75,7 @@ fn numbered_extension(ext: &str) -> Option<NamingMatch> {
         plating: None,
         strength,
     };
-    if let Some(n) = numbered(ext, "G", "").filter(|n| (1..=30).contains(n)) {
+    if let Some(n) = inner_number(ext) {
         return Some(matched(
             "G<n>",
             LayerRole::CopperInner,

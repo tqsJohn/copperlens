@@ -13,7 +13,7 @@
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
-//! 5. X2 / XNC 属性 + job 声明 + 文件头声明（Allegro、PADS，见 `crate::header_claims`）+ 文件名规则
+//! 5. X2 / XNC 属性 + job 声明 + 文件头声明（Allegro、PADS、DipTrace，见 `crate::header_claims`）+ 文件名规则
 //!    交给 `identify_layers_with_job`（附 gbrjob 是否声明了 Size，决定是否允许板框回退）；
 //! 6. 钻孔镀铜合并：仍为 Unknown 的 tool 采用层识别给出的 plating，此后仍为 Unknown 的 tool
 //!    每个文件出一条 excellon_plating_unknown；
