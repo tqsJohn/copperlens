@@ -1,7 +1,7 @@
 # Architecture Research
 
 > 视角：`arch`。项目：copperlens（greenfield，尚无源码）。
-> 输入：`.workflow/project.md`、`docs/idea.md`；只读参考 `~/code/cad/maiyulao-cad`（下文简写为 `MYL/`，即 `/home/chaos/code/cad/maiyulao-cad/`）。
+> 输入：`.workflow/project.md`、`docs/idea.md`；只读参考 `~/code/cad/maiyulao-cad`（下文简写为 `MYL/`）。
 > 本文只提供选项与权衡，最终取舍归 roadmap / planning。
 
 ## Summary
