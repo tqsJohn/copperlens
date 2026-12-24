@@ -529,27 +529,40 @@ fn mixed_outline_film_is_explained() {
     assert_eq!(out["data"]["board"]["outline"], Value::Null);
 }
 
-/// 混合底片还有未列出的内容、角色不能确定时，同样不建议声明为板框。
+/// 板框与尺寸线画在一起的底片内容。
+const MIXED_OUTLINE: [&str; 2] = ["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE"];
+
+/// 混合底片还有未列出的内容、记录不完整或不是正片，因而角色不能确定时，同样不建议声明为板框。
 #[test]
 fn undecided_mixed_outline_film_is_explained() {
-    for extra in ["ROUTE KEEPOUT/ALL", "COMPONENT VALUE/SILKSCREEN", "PIN/TOP"] {
-        let head = allegro_head(&["BOARD GEOMETRY/DIMENSION", "BOARD GEOMETRY/OUTLINE", extra]);
+    let head = allegro_head(&MIXED_OUTLINE);
+    let filler = "G04 filler*\n".repeat(257);
+    let [dimension, outline] = MIXED_OUTLINE;
+    let rows = ["ROUTE KEEPOUT/ALL", "COMPONENT VALUE/SILKSCREEN", "PIN/TOP"]
+        .map(|extra| (extra, allegro_head(&[dimension, outline, extra])))
+        .into_iter()
+        .chain([
+            ("negative", head.replace("Positive", "Negative")),
+            ("no mode", head.replace(MODE, "")),
+            (
+                "too many comments",
+                head.replace(MODE, &format!("{filler}{MODE}")),
+            ),
+        ]);
+    for (row, head) in rows {
         let film = gerber(&head, &(rect(0, 0, 40, 30) + &rect(1, 1, 55, 55)));
         let out = inspect(&with(allegro_board(), [("c.art", film)]));
-        assert_undecided(&out, "c.art", extra);
+        assert_undecided(&out, "c.art", row);
         let roles = resolve_values(diags(&out, "layer_role_unknown")[0]);
-        assert!(
-            !roles.contains(&"pkg/c.art=Profile:NP"),
-            "{extra}: {roles:?}"
-        );
-        assert!(roles.contains(&"pkg/c.art=Other"), "{extra}: {roles:?}");
-        assert_eq!(out["data"]["board"]["outline"], Value::Null, "{extra}");
+        assert!(!roles.contains(&"pkg/c.art=Profile:NP"), "{row}: {roles:?}");
+        assert!(roles.contains(&"pkg/c.art=Other"), "{row}: {roles:?}");
+        assert_eq!(out["data"]["board"]["outline"], Value::Null, "{row}");
         let missing = diags(&out, "layer_outline_missing");
-        assert_eq!(missing.len(), 1, "{extra}");
-        assert_eq!(resolve_values(missing[0]), [""; 0], "{extra}");
+        assert_eq!(missing.len(), 1, "{row}");
+        assert_eq!(resolve_values(missing[0]), [""; 0], "{row}");
         let message = missing[0]["message"].as_str().expect("message");
         let note = message.strip_prefix(NO_OUTLINE).expect("same start");
-        assert!(note.contains("pkg/c.art"), "{extra}: {note}");
+        assert!(note.contains("pkg/c.art"), "{row}: {note}");
     }
 }
 
@@ -892,6 +905,183 @@ fn designspark_outline_with_settled_duplicates() {
     assert_eq!(diags(&out, "ingest_duplicate_content").len(), 3);
     assert_eq!(layer(&out, EDGE)["inferred"], true);
     assert_eq!(copper_count(&out), 2);
+}
+
+/// 文件头与文件名矛盾：name 的角色未知，layer_role_unknown 的消息含 reason 并指向文件头注释。
+fn assert_name_rejected(out: &Value, name: &str, reason: &str, row: &str) {
+    assert_eq!(out["status"], "blocked", "{row}");
+    assert_eq!(layer(out, name)["role"], "unknown", "{row}");
+    let diag = unknown_diag(out, name);
+    let message = diag["message"].as_str().expect("message");
+    assert!(message.contains(reason), "{row}: {message}");
+    assert_ne!(diag["spans"][0]["byte_end"], 0, "{row}");
+}
+
+/// 底片写明的内容与铜层文件名矛盾：不采用文件名，这张底片可能是任何铜层，叠层与层数为 null。
+#[test]
+fn allegro_film_contradicting_its_file_name() {
+    let both_sides = allegro_head(&["ETCH/TOP", "ETCH/BOTTOM"]);
+    let with_mask = allegro_head(&["ETCH/TOP", "PIN/SOLDERMASK_TOP"]);
+    let negative_top = allegro_head(&["ETCH/TOP"]).replace("Positive", "Negative");
+    for (row, name, head, reason) in [
+        (
+            "both sides",
+            "b.GTL",
+            &both_sides,
+            "combines a copper layer",
+        ),
+        ("with mask", "b.GTL", &with_mask, "combines a copper layer"),
+        ("other side", "b.GBL", &negative_top, "Mode line"),
+    ] {
+        let film = gerber(head, &pad(3, 5));
+        let out = inspect(&outlined(edited(protel_board(), name, |_| film.clone())));
+        assert_name_rejected(&out, name, reason, row);
+        assert_stack_open(&out, &[name], row);
+    }
+
+    // 没有别的铜层：层数未知，与没有铜层的包相同
+    let film = gerber(&both_sides, &pad(3, 5));
+    let out = inspect(&outlined(files([("b.GTL", film)])));
+    assert_name_rejected(&out, "b.GTL", "combines a copper layer", "no other copper");
+    assert_eq!(copper_count(&out), &Value::Null);
+    assert_eq!(diags(&out, "layer_copper_missing").len(), 1);
+}
+
+/// X2 声明的铜层已经齐全，而文件名为铜层的底片与文件头矛盾：不能当作无关的文件，叠层仍为 null。
+#[test]
+fn closed_stack_stays_open_for_contradicting_copper_film() {
+    let head = allegro_head(&["ETCH/TOP", "ETCH/BOTTOM"]);
+    let out = inspect(&outlined(files([
+        ("a.GTL", x2("Copper,L1,Top", 1)),
+        ("x.gbr", x2("Copper,L2,Bot", 2)),
+        ("a.GBL", gerber(&head, &pad(3, 5))),
+    ])));
+    assert_name_rejected(&out, "a.GBL", "combines a copper layer", "a.GBL");
+    assert_stack_open(&out, &["a.GBL"], "a.GBL");
+}
+
+/// 混合底片的角色不能确定时，也不按 .GKO / .GM<n> 当作板框。
+#[test]
+fn mixed_outline_film_is_not_the_outline() {
+    let [dimension, outline] = MIXED_OUTLINE;
+    let undecided = allegro_head(&[dimension, outline, "ROUTE KEEPOUT/ALL"]);
+    let negative = allegro_head(&MIXED_OUTLINE).replace("Positive", "Negative");
+    for (name, head, reason) in [
+        ("b.GKO", &undecided, "does not determine"),
+        ("b.GM1", &undecided, "does not determine"),
+        ("b.GM2", &undecided, "does not determine"),
+        ("b.GKO", &negative, "Mode line"),
+    ] {
+        let film = gerber(head, &(rect(0, 0, 40, 30) + &rect(1, 1, 55, 55)));
+        let out = inspect(&with(protel_board(), [(name, film)]));
+        assert_name_rejected(&out, name, reason, name);
+        assert_eq!(out["data"]["board"]["outline"], Value::Null, "{name}");
+        assert_eq!(diags(&out, "layer_outline_missing").len(), 1, "{name}");
+        let text = out["diagnostics"].to_string();
+        assert!(!text.contains("Profile:NP"), "{name}: {text}");
+    }
+}
+
+/// 文件头不能确定角色而与文件名不矛盾：采用文件名，另报一条不阻断的 layer_role_conflict 说明原因。
+#[test]
+fn undecided_film_keeps_a_compatible_file_name() {
+    let negative = |layers: &[&str]| allegro_head(layers).replace("Positive", "Negative");
+    let mask_and_paste = [
+        "PIN/SOLDERMASK_TOP",
+        "PIN/PASTEMASK_TOP",
+        "BOARD GEOMETRY/OUTLINE",
+    ];
+    let film = |head: &str| gerber(head, &pad(3, 5));
+    let outline = gerber(&negative(&["BOARD GEOMETRY/OUTLINE"]), &rect(0, 0, 40, 30));
+    for (name, text, role, index) in [
+        (
+            "b.G1",
+            film(&negative(&["PIN/L2", "ETCH/L2"])),
+            "copper_inner",
+            Some(2),
+        ),
+        (
+            "b.GTS",
+            film(&allegro_head(&mask_and_paste[..2])),
+            "soldermask_top",
+            None,
+        ),
+        (
+            "b.GTS",
+            film(&allegro_head(&mask_and_paste)),
+            "soldermask_top",
+            None,
+        ),
+        (
+            "b.GTS",
+            film(&negative(&["PIN/SOLDERMASK_TOP"])),
+            "soldermask_top",
+            None,
+        ),
+        ("b.GKO", outline, "profile", None),
+    ] {
+        let board = with(protel_board(), [(name, text)]);
+        let board = if name == "b.GKO" {
+            board
+        } else {
+            outlined(board)
+        };
+        let out = inspect(&board);
+        assert_eq!(out["status"], "ok", "{name}");
+        assert_eq!(layer(&out, name)["role"], role, "{name}");
+        assert_eq!(layer(&out, name)["copper_index"], json!(index), "{name}");
+        assert_eq!(copper_count(&out), if index.is_some() { 3 } else { 2 });
+        let size = &out["data"]["board"]["outline"];
+        assert_eq!(size["width_nm"], 40_000_000, "{name}");
+        assert_eq!(size["height_nm"], 30_000_000, "{name}");
+        let found = diags(&out, "layer_role_conflict");
+        assert_eq!(found.len(), 1, "{name}");
+        assert_eq!(found[0]["affected_outputs"], json!([]), "{name}");
+        assert_eq!(found[0]["chosen"], Value::Null, "{name}");
+        // 先是文件，后是文件头注释
+        let spans = found[0]["spans"].as_array().expect("spans");
+        let path = format!("pkg/{name}");
+        assert!(spans.iter().all(|s| s["path"] == path), "{name}");
+        let ends: Vec<bool> = spans.iter().map(|s| s["byte_end"] == 0).collect();
+        assert_eq!(ends, [true, false], "{name}");
+    }
+
+    // 反例：文件头能确定角色，有 X2 声明，或文件头不写明内容（PADS）
+    let decided = with(
+        protel_board(),
+        [
+            ("b.GTS", film(&allegro_head(&["PIN/SOLDERMASK_TOP"]))),
+            (
+                "b.GKO",
+                gerber(
+                    &allegro_head(&["BOARD GEOMETRY/OUTLINE"]),
+                    &rect(0, 0, 40, 30),
+                ),
+            ),
+        ],
+    );
+    let both_sides = allegro_head(&["ETCH/TOP", "ETCH/BOTTOM"]);
+    let declared = files([
+        (
+            "b.GTL",
+            film(&(both_sides + &file_function("Copper,L1,Top"))),
+        ),
+        ("b.GBL", x2("Copper,L2,Bot", 2)),
+    ]);
+    let without_content = files([("b.GTL", pads(1)), ("b.GBL", pads(2))]);
+    for (row, files) in [
+        ("decided", decided),
+        ("X2", outlined(declared)),
+        ("PADS", outlined(without_content)),
+    ] {
+        let out = inspect(&files);
+        assert_eq!(out["status"], "ok", "{row}");
+        assert_eq!(layer(&out, "b.GTL")["role"], "copper_top", "{row}");
+        assert_eq!(copper_count(&out), 2, "{row}");
+        for code in ["layer_role_conflict", "layer_role_unknown"] {
+            assert_eq!(diags(&out, code).len(), 0, "{row}: {code}");
+        }
+    }
 }
 
 /// 每行为一块好的两层板加一张不能确定角色的底片。

@@ -1,5 +1,5 @@
 //! 文件头声明：对每个 Gerber 文件调用 `copperlens_naming::classify_header`，再做需要整包的两步判断，
-//! 得到层识别的 [`RoleClaim`]，或生成器已确认但角色不能确定的 [`HeaderIssue`]。
+//! 得到层识别的 [`RoleClaim`]，或生成器已确认但角色不能确定的 [`HeaderIssue`]（附文件名给出的角色能否采用）。
 //!
 //! - Allegro 内层序号：没有不能确定的文件，恰有一个顶层铜与一个底层铜，且
 //!   `copperlens_naming::allegro::inner_indices` 只有一种顺序时，全部内层得到序号；否则全部没有序号，
@@ -14,9 +14,9 @@ use copperlens_model::graphics::GerberHeader;
 use copperlens_model::layer::{LayerRole, RoleClaim};
 use copperlens_model::source::Source;
 use copperlens_naming::allegro::{
-    inner_indices, inner_layer_name, mixed_outline, NUMBERED_INNER_RULE,
+    allows_name, inner_indices, inner_layer_name, mixed_outline, NUMBERED_INNER_RULE,
 };
-use copperlens_naming::{classify_header, HeaderMatch, Vendor};
+use copperlens_naming::{classify, classify_header, HeaderMatch, Vendor};
 
 use crate::identify::{naming_claim, HeaderIssue};
 
@@ -58,6 +58,10 @@ fn conclusion(
         HeaderMatch::Undecided { reason, pos } => Err(HeaderIssue {
             reason,
             span: pos.to_span(path),
+            allows_name: classify(path)
+                .iter()
+                .filter_map(|named| allows_name(header?, named.role))
+                .reduce(|a, b| a && b),
             mixed_outline: header.is_some_and(mixed_outline),
         }),
     }

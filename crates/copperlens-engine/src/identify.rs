@@ -15,7 +15,8 @@
 //! | 4 | naming_rule（Weak，含 PADS 与 DipTrace 的文件名） | low |
 //!
 //! Allegro、PADS 与 DipTrace 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明
-//! 一起传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。有
+//! 一起传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。只有
+//! 文件名给出角色时，Allegro 文件头写明的内容与它矛盾则不采用，不矛盾则采用并报 layer_role_conflict。有
 //! DipTrace 的声明时不用文件名规则给出的内层铜（[`naming_claims`]），它的内层在全部层识别之后才编号
 //! （[`number_diptrace_layers`]）；文件名表明其他用途时仍按下述优先级处理。Eagle 的 ly<n> 也要看整包，由
 //! [`number_eagle_layers`] 换算成叠层序号。
@@ -90,6 +91,8 @@ pub struct HeaderIssue {
     pub reason: &'static str,
     /// 相关的文件头注释。
     pub span: Span,
+    /// 文件名给出的角色能否采用（见 `copperlens_naming::allegro::allows_name`）；None 为文件头不写明内容。
+    pub allows_name: Option<bool>,
     /// 底片混有板框与其他内容，不得建议声明为 Profile（见 `copperlens_naming::allegro::mixed_outline`）。
     pub mixed_outline: bool,
 }
@@ -100,7 +103,7 @@ pub struct IdentifyInput {
     pub path: String,
     pub format: FormatKind,
     pub claims: Vec<RoleClaim>,
-    /// 没有任何声明时，用它说明角色未知的原因。
+    /// 没有任何声明，或只有文件名声明时，用它说明角色未知或只取自文件名的原因。
     pub header_issue: Option<HeaderIssue>,
 }
 
@@ -374,7 +377,13 @@ fn identify_one(
     claims.extend(naming_claims(input));
     claims.sort_by_key(tier);
 
-    let Some(first) = claims.first() else {
+    // 只有文件名给出角色时，还要看文件头写明的内容是否允许
+    let issue = input.header_issue.as_ref();
+    let by_name = claims
+        .first()
+        .is_some_and(|c| c.source == Source::NamingRule);
+    let allowed = issue.and_then(|i| i.allows_name).filter(|_| by_name);
+    let Some(first) = claims.first().filter(|_| allowed != Some(false)) else {
         diags.push(unknown_diag(
             path,
             input.format,
@@ -428,6 +437,9 @@ fn identify_one(
     }
     if conflicted {
         diags.push(conflict_diag(path, &claims, adopted));
+    }
+    if let (Some(true), Some(issue)) = (allowed, issue) {
+        diags.push(name_only_diag(path, &claims, adopted, issue));
     }
     LayerIdentity {
         role: ResultValue::Known(adopted.role),
@@ -841,6 +853,32 @@ fn conflict_diag(path: &str, claims: &[RoleClaim], adopted: RoleValue) -> Diagno
     }
 }
 
+/// Allegro 文件头不能确定角色、又不与文件名矛盾：采用文件名，说明原因（不阻断）。
+fn name_only_diag(
+    path: &str,
+    claims: &[RoleClaim],
+    adopted: RoleValue,
+    issue: &HeaderIssue,
+) -> Diagnostic {
+    let supporting: Vec<&RoleClaim> = claims.iter().collect();
+    with_resolves(
+        Diagnostic::new(
+            LayerCode::RoleConflict,
+            format!(
+                "the layer role {} ({}) is taken from the file name only: {}",
+                adopted.role.as_str(),
+                supporting[0].detail,
+                issue.reason
+            ),
+        )
+        .with_span(file_span(path))
+        .with_span(issue.span.clone()),
+        path,
+        claims,
+        vec![candidate(adopted, &supporting, true)],
+    )
+}
+
 /// 写入候选，并为每个能写成 layer_role 值的候选追加一条 resolve_with（值去重）。
 ///
 /// claims 中有混合板框底片时，它的范围不是板框尺寸：不建议声明为 Profile，另建议确认为 Other。
@@ -1106,7 +1144,8 @@ fn incomplete_diag(
 /// 对不上的 gbrjob jobs 时，识别出的铜层可能不全：返回阻断叠层与铜层数的 layer_stackup_order_unknown。
 ///
 /// 铜层都由 X2、gbrjob 或确定的文件名规则等给出时：底层声明的序号等于铜层数且各层齐全的不检查，文件名表明不是
-/// 铜层的文件不算。有铜层取自 Allegro 文件头或弱文件名规则时没有这两条例外。
+/// 铜层的文件不算。有铜层取自 Allegro 文件头或弱文件名规则时没有这两条例外。文件名是铜层而文件头与之矛盾的
+/// 底片，任何情况下都算。
 ///
 /// DipTrace 的内层只在这里返回 None 时才编号（[`number_diptrace_layers`]）。
 pub(crate) fn open_stack_diag(
@@ -1136,12 +1175,12 @@ pub(crate) fn open_stack_diag(
         });
     // 齐全时 gbrjob 与它不一致只报 layer_job_layer_count_mismatch
     let jobs = if complete { &[] } else { jobs };
-    // 没有遗漏，或从文件名看是说明性的层
+    // 没有遗漏，或从文件名看是说明性的层；文件名是铜层而文件头与之矛盾的底片总是可能的铜层
     let settled = |path: &str| complete || !unconfirmed && names_non_copper(path);
     let unknown = layers.iter().filter(|l| {
         matches!(l.content, LayerContent::Gerber(_))
             && l.identity.role == ResultValue::Known(LayerRole::Unknown)
-            && !settled(&l.path)
+            && (!settled(&l.path) || l.identity.claims.iter().any(|c| c.role.is_copper()))
     });
     let paths: BTreeSet<&str> = unknown
         .map(|l| l.path.as_str())

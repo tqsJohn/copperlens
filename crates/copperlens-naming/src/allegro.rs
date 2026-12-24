@@ -3,7 +3,8 @@
 //!
 //! 内层的 SUBCLASS 由用户自定，无关内容（图框、制造说明等）也无法穷举，所以只对 ETCH 与标准的阻焊、
 //! 钢网、丝印 SUBCLASS 下结论；板框只在底片没有其他内容时认定。记录不完整、不是正片，或内容互相
-//! 矛盾时为 [`HeaderMatch::Undecided`]。CLASS / SUBCLASS 按 ASCII 大小写不敏感比较，重复的行按一行计。
+//! 矛盾时为 [`HeaderMatch::Undecided`]，此时由 [`allows_name`] 判断文件名给出的角色能否采用。CLASS /
+//! SUBCLASS 按 ASCII 大小写不敏感比较，重复的行按一行计。
 
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
@@ -106,15 +107,43 @@ pub(crate) fn classify(header: &GerberHeader) -> Option<HeaderMatch> {
     })
 }
 
-/// 底片含板框，还有尺寸线等其他内容，且没有判定为铜、阻焊、钢网或丝印：它的范围不是板框尺寸。
-/// 角色不能确定的底片也算。
-pub fn mixed_outline(header: &GerberHeader) -> bool {
-    let Some(Ok(contents)) = contents(header) else {
-        return false;
+/// 文件头是 Allegro 的，但 [`crate::classify_header`] 不能确定角色时，文件名给出的角色 role 能否采用：
+/// None 为不是 Allegro；Some(false) 为读出的内容与 role 矛盾，或铜与其他内容混在一起。
+///
+/// 只看能读出的 `Layer` 行，记录不完整或不是正片时同样判断。
+pub fn allows_name(header: &GerberHeader, role: LayerRole) -> Option<bool> {
+    let contents = readable(header)?;
+    if contents.is_empty() {
+        return Some(true);
+    }
+    let agrees = match decide(&contents) {
+        HeaderMatch::Found { found, .. } => {
+            found.role == role || (found.role, role) == (LayerRole::Profile, LayerRole::Other)
+        }
+        HeaderMatch::Undecided { .. } => etch(&contents).is_none(),
     };
-    let fabrication = matches!(decide(&contents), HeaderMatch::Found { found, .. }
-        if found.role != LayerRole::Other);
-    matches!(outline_and_other(&contents), (Some(_), Some(_))) && !fabrication
+    let drawing = matches!(role, LayerRole::Profile | LayerRole::Other);
+    Some(agrees && !(drawing && mixed_outline(header)))
+}
+
+/// 底片含板框，还有尺寸线等其他内容，且没有判定为铜、阻焊、钢网或丝印：它的范围不是板框尺寸。
+/// 角色不能确定的底片也算；只看能读出的 `Layer` 行，记录不完整或不是正片时同样判断。
+pub fn mixed_outline(header: &GerberHeader) -> bool {
+    readable(header).is_some_and(|contents| {
+        matches!(outline_and_other(&contents), (Some(_), Some(_)))
+            && !matches!(decide(&contents), HeaderMatch::Found { found, .. }
+                if found.role != LayerRole::Other)
+    })
+}
+
+/// 能读出的全部 `Layer` 行，不要求记录完整；没有 Allegro 的 `File Origin` 时为 None。
+fn readable(header: &GerberHeader) -> Option<Vec<Content<'_>>> {
+    origin(header)?;
+    let lines = header.comments.iter().filter_map(|c| {
+        let (_, value) = field(c).filter(|(key, _)| *key == "Layer")?;
+        content(value, c.pos)
+    });
+    Some(lines.collect())
 }
 
 /// 底片是内层铜时的 SUBCLASS（自定的层名），只供 [`inner_indices`] 使用，不得输出。
@@ -215,12 +244,31 @@ fn field(comment: &HeaderComment) -> Option<(&str, &str)> {
 
 /// 识别记录中的全部内容（至少一条）；记录不可用时为 Err。没有 Allegro 的 `File Origin` 时为 None。
 fn contents(header: &GerberHeader) -> Option<Result<Vec<Content<'_>>, HeaderMatch>> {
-    let origin = header.comments.iter().find(|c| {
+    Some(record_contents(header, origin(header)?))
+}
+
+/// Allegro 的 `File Origin` 的位置。
+fn origin(header: &GerberHeader) -> Option<SrcPos> {
+    let found = header.comments.iter().find(|c| {
         field(c).is_some_and(|(key, value)| {
             key == "File Origin" && value.starts_with("Cadence Allegro")
         })
     })?;
-    Some(record_contents(header, origin.pos))
+    Some(found.pos)
+}
+
+/// `Layer` 行的值；不是 CLASS/SUBCLASS 时为 None。有损解码后含 U+FFFD 的名字无法比较：不同的原文可能
+/// 解码成相同的文本。
+fn content(value: &str, pos: SrcPos) -> Option<Content<'_>> {
+    let (class, subclass) = value.split_once('/')?;
+    let (class, subclass) = (class.trim(), subclass.trim());
+    let readable =
+        !class.is_empty() && !subclass.is_empty() && !value.contains(char::REPLACEMENT_CHARACTER);
+    readable.then_some(Content {
+        class,
+        subclass,
+        pos,
+    })
 }
 
 fn record_contents(header: &GerberHeader, origin: SrcPos) -> Result<Vec<Content<'_>>, HeaderMatch> {
@@ -257,20 +305,10 @@ fn record_contents(header: &GerberHeader, origin: SrcPos) -> Result<Vec<Content<
     }
     let mut contents = Vec::new();
     for (value, pos) in values("Layer") {
-        // 有损解码后含 U+FFFD 的名字无法比较：不同的原文可能解码成相同的文本
-        let parts = value
-            .split_once('/')
-            .map(|(class, subclass)| (class.trim(), subclass.trim()))
-            .filter(|(class, subclass)| !class.is_empty() && !subclass.is_empty())
-            .filter(|_| !value.contains(char::REPLACEMENT_CHARACTER));
-        let Some((class, subclass)) = parts else {
+        let Some(content) = content(value, pos) else {
             return undecided(NO_CONTENT, pos);
         };
-        contents.push(Content {
-            class,
-            subclass,
-            pos,
-        });
+        contents.push(content);
     }
     if contents.is_empty() {
         return undecided(NO_CONTENT, record[0].pos);

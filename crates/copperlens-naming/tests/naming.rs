@@ -4,7 +4,7 @@
 use copperlens_model::drill::Plating;
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
-use copperlens_naming::allegro::{inner_indices, inner_layer_name, mixed_outline};
+use copperlens_naming::allegro::{allows_name, inner_indices, inner_layer_name, mixed_outline};
 use copperlens_naming::{
     board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_non_copper,
     outline_fallback, HeaderMatch, NamingMatch, Strength, Vendor,
@@ -1068,6 +1068,56 @@ fn diptrace_inner_indices() {
     }
 }
 
+/// Mode 行为 mode（None 时没有）的 Allegro 识别记录；truncated 为文件头过长。
+fn allegro_film(layers: &[&str], mode: Option<&str>, truncated: bool) -> GerberHeader {
+    let mut header = allegro_record(layers);
+    let at = header.comments.len() - 2;
+    match mode {
+        Some(mode) => header.comments[at].text = format!("Mode:             {mode}"),
+        None => drop(header.comments.remove(at)),
+    }
+    header.truncated = truncated;
+    header
+}
+
+/// 文件头不能确定角色时，能读出的内容与文件名给出的角色是否矛盾；记录不完整或不是正片时同样判断。
+#[test]
+fn allegro_name_compatibility() {
+    use LayerRole::{
+        CopperBottom, CopperInner, CopperTop, Other, Profile, SoldermaskBottom, SoldermaskTop,
+    };
+    const OUTLINE: &str = "BOARD GEOMETRY/OUTLINE";
+    const DIMENSION: &str = "BOARD GEOMETRY/DIMENSION";
+    const MASK: &str = "PIN/SOLDERMASK_TOP";
+    const PASTE: &str = "PIN/PASTEMASK_TOP";
+    const KEEPOUT: &str = "ROUTE KEEPOUT/ALL";
+    let rows: [(&[&str], &str, LayerRole, bool); 16] = [
+        (&["ETCH/TOP", "ETCH/BOTTOM"], "Positive", CopperTop, false),
+        (&["ETCH/TOP"], "Negative", CopperTop, true),
+        (&["ETCH/TOP"], "Negative", CopperBottom, false),
+        (&["ETCH/L2"], "Negative", CopperInner, true),
+        (&[], "Positive", CopperTop, true),
+        (&["PIN/TOP"], "Positive", CopperTop, true),
+        (&[MASK, PASTE], "Positive", SoldermaskTop, true),
+        (&[OUTLINE, MASK, PASTE], "Positive", SoldermaskTop, true),
+        (&[MASK], "Negative", SoldermaskBottom, false),
+        (&[OUTLINE], "Negative", Profile, true),
+        (&[OUTLINE], "Negative", Other, true),
+        (&[OUTLINE], "Negative", CopperTop, false),
+        (&[OUTLINE, DIMENSION, KEEPOUT], "Positive", Profile, false),
+        (&[OUTLINE, DIMENSION, KEEPOUT], "Positive", Other, false),
+        (&[OUTLINE, DIMENSION], "Negative", Other, false),
+        (&[DIMENSION], "Negative", Other, true),
+    ];
+    for (layers, mode, role, allowed) in rows {
+        let film = allegro_film(layers, Some(mode), false);
+        let found = allows_name(&film, role);
+        assert_eq!(found, Some(allowed), "{layers:?} {mode} {role:?}");
+    }
+    // 不是 Allegro 的文件头：不适用
+    assert_eq!(allows_name(&GerberHeader::default(), CopperTop), None);
+}
+
 /// Eagle 的层号从两端向中间使用：只有对称的集合能换算，与文件次序无关。
 #[test]
 fn eagle_inner_indices() {
@@ -1173,6 +1223,20 @@ fn allegro_mixed_outline() {
         assert!(!mixed_outline(&allegro_record(layers)), "{layers:?}");
     }
     assert!(!mixed_outline(&GerberHeader::default()));
+
+    // 记录不完整或不是正片时，按能读出的内容判断
+    for (mode, truncated) in [
+        (Some("Negative"), false),
+        (None, false),
+        (Some("Positive"), true),
+    ] {
+        let film = |layers: &[&str]| allegro_film(layers, mode, truncated);
+        assert!(mixed_outline(&film(mixed[0])), "{mode:?} {truncated}");
+        for layers in others {
+            assert!(!mixed_outline(&film(layers)), "{mode:?} {layers:?}");
+        }
+        assert!(!mixed_outline(&film(&[])), "{mode:?} {truncated}");
+    }
 }
 
 #[test]

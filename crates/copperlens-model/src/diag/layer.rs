@@ -11,11 +11,14 @@ crate::diag_codes! {
         /// resolve_with 同时给出确认（Profile:NP）与拒绝（Other）。由几何推断的 GM<n>（见
         /// `copperlens_engine::outline_infer`）相同，只是采用的声明来自 geometry_evidence；由几何证明的
         /// DesignSpark Board Outline 文件也相同，message 另写明没有检查的铜层。
+        ///
+        /// Allegro 文件头不能确定角色，而能读出的内容与文件名不矛盾时采用文件名：chosen 同样为 null，message
+        /// 说明文件头不能确定角色的原因。
         RoleConflict => ("layer_role_conflict", Warning, ["layer_role"]),
         /// 同一优先级的来源不一致：层角色被阻断，铜层数因此也未知。
         RoleAmbiguous => ("layer_role_ambiguous", Ambiguous, ["layer_role"]),
         /// 没有任何来源能识别层角色。文件头表明是 Allegro 或 PADS 而不能确定角色时，message 说明原因，
-        /// span 指向相关注释。
+        /// span 指向相关注释；Allegro 文件头写明的内容与文件名矛盾时不采用文件名，同样如此。
         RoleUnknown => ("layer_role_unknown", Warning, ["layer_role"]),
         /// `.FileFunction`、gbrjob FileFunction 或 layer_role 覆盖值不合法。
         FileFunctionInvalid => ("layer_file_function_invalid", Warning, ["layer_role"]),
