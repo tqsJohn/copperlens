@@ -6,7 +6,7 @@
 //! `"<vendor>:<rule>"`。另提供 [`outline_fallback`] 与 [`mechanical_layer`]，给出仅在全板缺少
 //! 板框时才采用的线索。
 //!
-//! Allegro 与 PADS 的文件名没有约定，由 [`classify_header`] 先凭文件头注释确认生成器，再按各自的规则
+//! Allegro、PADS 与 DipTrace 的文件名没有约定，由 [`classify_header`] 先凭文件头注释确认生成器，再按各自的规则
 //! 判断。每条规则只看一个文件，需要整包才能下的结论（内层序号、同侧唯一）由层识别给出。DesignSpark
 //! 的板框文件（[`board_outline`]）与 [`outline_fallback`] 一样只是候选。
 
@@ -17,6 +17,7 @@ use copperlens_model::layer::LayerRole;
 pub mod allegro;
 mod altium;
 mod designspark;
+pub mod diptrace;
 mod eagle;
 mod kicad;
 mod pads;
@@ -30,6 +31,7 @@ pub enum Vendor {
     Allegro,
     Pads,
     DesignSpark,
+    DipTrace,
 }
 
 impl Vendor {
@@ -42,6 +44,7 @@ impl Vendor {
             Vendor::Allegro => "allegro",
             Vendor::Pads => "pads",
             Vendor::DesignSpark => "designspark",
+            Vendor::DipTrace => "diptrace",
         }
     }
 }
@@ -79,9 +82,12 @@ pub enum HeaderMatch {
     Undecided { reason: &'static str, pos: SrcPos },
 }
 
-/// 按文件头注释（PADS 另看文件名）推断层角色；没有命中任何生成器时为 None。
+/// 按文件头注释（PADS 与 DipTrace 另看文件名）推断层角色；没有命中任何生成器时为 None。
 pub fn classify_header(path: &str, header: &GerberHeader) -> Option<HeaderMatch> {
-    allegro::classify(header).or_else(|| pads::classify(basename(path), header))
+    let name = basename(path);
+    allegro::classify(header)
+        .or_else(|| pads::classify(name, header))
+        .or_else(|| diptrace::classify(name, header))
 }
 
 /// DesignSpark 的板框文件与其生成器注释的位置：文件没有声明层角色时可能是板框，由层识别用几何证明。

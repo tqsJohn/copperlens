@@ -13,7 +13,7 @@
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
-//! 5. X2 / XNC 属性 + job 声明 + 文件头声明（Allegro、PADS，见 `crate::header_claims`）+ 文件名规则
+//! 5. X2 / XNC 属性 + job 声明 + 文件头声明（Allegro、PADS、DipTrace，见 `crate::header_claims`）+ 文件名规则
 //!    交给 `identify_layers_with_job`（附 gbrjob 是否声明了 Size，决定是否允许板框回退）；
 //! 6. 钻孔镀铜合并：仍为 Unknown 的 tool 采用层识别给出的 plating，此后仍为 Unknown 的 tool
 //!    每个文件出一条 excellon_plating_unknown；
@@ -24,7 +24,8 @@
 //!    的声明表明可能有没检查到的铜或板框时不推断）；DesignSpark 的 Board Outline 文件同样推断，此时
 //!    去掉它已有的 layer_role_unknown。然后求叠层顺序；铜层取自文件头或弱文件名规则时，还要求没有角色
 //!    未知的 Gerber 层，没有成为层的文件与 job 的声明也没有表明可能有没检查到的铜
-//!    （`identify::open_stack_diag`）；
+//!    （`identify::open_stack_diag`）。这一条成立时才给 DipTrace 的内层编号
+//!    （`identify::number_diptrace_layers`），在求叠层顺序之前；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -268,14 +269,22 @@ pub fn load_board(
         diagnostics.retain(|d| d.code != LayerCode::RoleUnknown.into() || !same_file(d));
         diagnostics.push(diag);
     }
+    let open_stack = identify::open_stack_diag(&layers, &unseen_copper, &unmatched_jobs);
+    if open_stack.is_none() {
+        identify::number_diptrace_layers(&mut layers);
+    }
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (mut stack_order, mut stack_diags) =
         identify::stack_order(&identities, &layer_paths, job_layer_number);
-    if !stack_order.is_blocked() {
-        if let Some(diag) = identify::open_stack_diag(&layers, &unseen_copper, &unmatched_jobs) {
-            stack_order = ResultValue::Blocked(push_blocking(&mut stack_diags, diag));
+    // 叠层已阻断时不再报；DipTrace 的内层例外：没有编号正是因为可能有遗漏的铜层，要指出是哪些文件
+    let reported = stack_order.is_blocked() && !identify::has_diptrace_inner(&layers);
+    if let Some(diag) = open_stack.filter(|_| !reported) {
+        let mut ids = push_blocking(&mut stack_diags, diag);
+        if let ResultValue::Blocked(missing) = stack_order {
+            ids.extend(missing);
         }
+        stack_order = ResultValue::Blocked(ids);
     }
     diagnostics.extend(stack_diags);
 

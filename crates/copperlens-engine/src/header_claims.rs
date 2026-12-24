@@ -6,6 +6,8 @@
 //!   叠层因此阻断。不给部分层序号；
 //! - PADS 同侧唯一：文件名为同一侧铜层的文件有两个及以上时都不采用。
 //!
+//! DipTrace 的内层在这里没有序号：编号取决于各层的最终角色，由 [`crate::identify::number_diptrace_layers`] 给出。
+//!
 //! 文件头原文不进入结果：detail 与原因都是 naming 给出的固定文本。
 
 use copperlens_model::graphics::GerberHeader;
@@ -47,7 +49,7 @@ fn conclusion(
         HeaderMatch::Found { found, pos } => Ok(RoleClaim {
             source: match found.vendor {
                 Vendor::Allegro => Source::G04Metadata,
-                // PADS 的文件头只确认生成器，角色取自文件名
+                // PADS 与 DipTrace 的文件头只确认生成器，角色取自文件名
                 _ => Source::NamingRule,
             },
             span: Some(pos.to_span(path)),

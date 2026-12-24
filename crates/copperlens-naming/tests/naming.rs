@@ -1,13 +1,13 @@
 //! 厂商文件名规则：TASK-007 三个样例包的文件名（直接写在测试里，不读 fixtures）、ASCII 大小写、
-//! 内层序号与无关名称；Allegro、PADS 与 DesignSpark 的文件头规则（文件头为合成的注释）。
+//! 内层序号与无关名称；Allegro、PADS、DipTrace 与 DesignSpark 的文件头规则（文件头为合成的注释）。
 
 use copperlens_model::drill::Plating;
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
 use copperlens_naming::allegro::{inner_indices, inner_layer_name, mixed_outline};
 use copperlens_naming::{
-    board_outline, classify, classify_header, mechanical_layer, outline_fallback, HeaderMatch,
-    NamingMatch, Strength, Vendor,
+    board_outline, classify, classify_header, diptrace, mechanical_layer, outline_fallback,
+    HeaderMatch, NamingMatch, Strength, Vendor,
 };
 
 fn found(
@@ -1012,6 +1012,59 @@ fn pads_names() {
         &[],
     ] {
         assert_eq!(classify_header("top.pho", &header(comments)), None);
+    }
+}
+
+/// 文件头为 DipTrace 且扩展名为 G<n> 时是内层铜，单个文件不给序号。
+#[test]
+fn diptrace_header_rules() {
+    let generator = "DipTrace 2.4.0.2";
+    let hit = |path: &str, comments: &[&str]| {
+        let header = header(comments);
+        conclude(path, &header, Vendor::DipTrace, Strength::Weak)
+    };
+    let inner = |line: u32| Some(Ok(("G<n>", LayerRole::CopperInner, None, line)));
+    for name in ["dir/b.g1", "b.G2", "b.g30"] {
+        assert_eq!(hit(name, &[generator]), inner(1), "{name}");
+    }
+    assert_eq!(hit("b.g2", &["other", generator]), inner(2));
+
+    for name in ["b.g0", "b.g31", "b.gp1", "b.gtl", "b.gbr"] {
+        assert_eq!(hit(name, &[generator]), None, "{name}");
+    }
+    for comments in [
+        &[][..],
+        &["other"],
+        &["DipTraceX 2.4"],
+        &["Made with DipTrace 2.4"],
+    ] {
+        assert_eq!(hit("b.g2", comments), None, "{comments:?}");
+    }
+}
+
+#[test]
+fn diptrace_inner_indices() {
+    let cases: [(&[&str], Option<&[u32]>); 12] = [
+        (&["dir/a.g1"], Some(&[2])),
+        (&["dir/a.g1", "b.G2"], Some(&[2, 3])),
+        (&["a.g1", "b.g2", "c.g3", "d.g4"], Some(&[2, 3, 4, 5])),
+        (&["a.g2", "b.g3"], Some(&[2, 3])),
+        (&["a.g3", "b.g2"], Some(&[3, 2])),
+        (&["a.g2", "b.g3", "c.g4", "d.g5"], Some(&[2, 3, 4, 5])),
+        // 铜层数会是奇数：更可能是缺了 G1
+        (&["a.g2"], None),
+        (&["a.g2", "b.g3", "c.g4"], None),
+        (&["a.g3", "b.g4"], None),
+        (&["a.g2", "b.g4"], None),
+        (&["a.g1", "b.g3"], None),
+        (&["a.g2", "b.g2"], None),
+    ];
+    for (paths, expected) in cases {
+        assert_eq!(
+            diptrace::inner_indices(paths).as_deref(),
+            expected,
+            "{paths:?}"
+        );
     }
 }
 
