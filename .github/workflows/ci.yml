@@ -1,11 +1,13 @@
 name: ci
 
 on:
-  push:
-    # 只对 main 触发：PR 分支由 pull_request 跑一遍，避免同一 commit 跑两遍（macOS runner 容量紧张）；
-    # spike 分支只触发各自的 spike workflow
-    branches: [main]
+  # PR 只在 ubuntu-latest 上跑；其余触发方式都跑三平台
   pull_request:
+  schedule:
+    # 每晚 02:17（UTC+8）跑 main
+    - cron: '17 18 * * *'
+  push:
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -18,10 +20,35 @@ defaults:
   run:
     shell: bash
 
-# 每个作业的 name 与作业 id 相同；矩阵作业显示为 `<id> (<os>)`
+# 每个作业的 name 与作业 id 相同；矩阵作业显示为 `<id> (<矩阵值>)`。
+# 分支规则只要求 ci-ok：新增作业须加进它的 needs，否则失败不会阻断合并
 jobs:
+  # 只改文档的 PR 跳过其余作业。docs/spikes/ 由测试读取，算代码；判断不出时（输出为空）照常运行
+  changes:
+    name: changes
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - id: diff
+        if: github.event_name == 'pull_request'
+        run: |
+          # HEAD 是 PR 的合并提交，HEAD^1 是目标分支
+          files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+          printf '%s\n' "$files"
+          if [ -n "$files" ] && ! grep -qvE '^(\.workflow/|docs/[^/]+$)' <<<"$files"; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   fmt-clippy:
     name: fmt-clippy
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -34,67 +61,35 @@ jobs:
       # corpus_validation 测试目标只在该 feature 下编译；不需要语料，所以不放在 corpus 作业
       - run: cargo clippy -p copperlens --all-targets --features corpus-validation --locked -- -D warnings
 
+  # AC2：measure / inspect golden 每例 3 次运行逐字节一致并与已提交的 expected 相同；
+  # render 在 ubuntu-latest 严格比较 expected，macOS / Windows 只断言 3 次运行一致并输出 GOLDEN-XPLAT 行
   test:
     name: test
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    env:
-      COPPERLENS_GOLDEN_FILTER: '!render-'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
       - run: cargo test --workspace --locked
-      # macOS runner 容量紧张，render 用例不单设 macOS 作业：在此复用已编译的测试，断言与 golden-render 的 Windows 作业相同
-      - name: golden render cases (macOS)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        env:
+          COPPERLENS_GOLDEN_FILTER: '!render-'
+      - name: golden render cases
+        if: ${{ !cancelled() }}
         env:
           COPPERLENS_GOLDEN_FILTER: 'render-'
-          COPPERLENS_GOLDEN_SELF_ONLY: 'render-'
-        run: cargo test -p copperlens --test golden --locked -- --nocapture
-
-  # AC2：三平台 measure / inspect golden，每例 3 次运行逐字节一致并与已提交的 expected 相同；
-  # macOS 由 test (macos-latest) 以同一过滤条件运行，不重复设作业
-  golden-core:
-    name: golden-core
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    env:
-      COPPERLENS_GOLDEN_FILTER: '!render-'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - run: cargo test -p copperlens --test golden --locked
-
-  # render：ubuntu-latest 严格比较 expected；macOS / Windows 只断言 3 次运行一致并输出 GOLDEN-XPLAT 行；
-  # macOS 在 test (macos-latest) 中运行
-  golden-render:
-    name: golden-render
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    env:
-      COPPERLENS_GOLDEN_FILTER: 'render-'
-      COPPERLENS_GOLDEN_SELF_ONLY: ${{ matrix.os != 'ubuntu-latest' && 'render-' || '' }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - name: golden render cases
-        if: hashFiles('crates/copperlens/tests/golden/cases/render-*.args') != ''
+          COPPERLENS_GOLDEN_SELF_ONLY: ${{ matrix.os != 'ubuntu-latest' && 'render-' || '' }}
         run: cargo test -p copperlens --test golden --locked -- --nocapture
 
   msrv:
     name: msrv
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -105,6 +100,8 @@ jobs:
 
   gates:
     name: gates
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -146,6 +143,8 @@ jobs:
 
   clippy-ban-probe:
     name: clippy-ban-probe
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -171,6 +170,8 @@ jobs:
 
   mcp-smoke:
     name: mcp-smoke
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -184,6 +185,8 @@ jobs:
   # GAP-1（决策 2）：证书端到端延迟观测，参考机 ubuntu-latest，不做降级与并行；超预算只告警（ISS-20261218-002）
   perf-c4:
     name: perf-c4
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 40
     runs-on: ubuntu-latest
     steps:
@@ -204,12 +207,34 @@ jobs:
   # 板文件只拉到 gitignored 缓存；不缓存语料、不上传 CI 产物（share-alike 再分发风险）；wall time 只作度量
   corpus:
     name: corpus
-    # 40 块板与 3 组版本对，本机全量 1199.7 s，CI 估 19–21 分钟；45 分钟可容纳一块板 4 条命令各挂满
-    # 300 s（约 20 分钟）后仍输出 CORPUS-SUMMARY（ISS-20261222-001）
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
+    # 40 块板与 3 组版本对，CI 全量 20–26 分钟，分 4 份后最慢一份约 8 分钟（另加编译约 2.5 分钟）；45 分钟
+    # 可容纳一块板 4 条命令各挂满 300 s（约 20 分钟）后仍输出 CORPUS-SUMMARY（ISS-20261222-001）
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
+    env:
+      COPPERLENS_CORPUS_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
       - run: bash scripts/fixtures/fetch-corpus.sh
       - run: cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture
+
+  # 分支规则唯一的必需检查。作业只会因 changes 判定为纯文档而 skipped，所以 skipped 算通过
+  ci-ok:
+    name: ci-ok
+    needs: [changes, fmt-clippy, test, msrv, gates, clippy-ban-probe, mcp-smoke, perf-c4, corpus]
+    if: always()
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS"

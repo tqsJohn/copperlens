@@ -21,6 +21,7 @@
 //!   `value=<v>`；无值为原因原文，全部事实的 blocked 都附阻断它的诊断 code；L1 为失败消息。指纹逐字相等为
 //!   xfail（不失败），不等即失败；登记项通过为 xpass（失败，须删除该行），登记的板或事实已不在语料中时
 //!   失败。
+//! - COPPERLENS_CORPUS_SHARD=<k>/<n>：只运行 n 份中的第 k 份（CI 并行用），L0 仍检查整个语料；未设置即全部
 //!
 //! 运行：`cargo test --release -p copperlens --features corpus-validation --test corpus_validation --locked -- --nocapture`
 
@@ -45,6 +46,7 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_millis(50);
 const CACHE_DIR: &str = "fixtures/external/.cache/_copperlens-corpus";
 const REGISTRY_DIR: &str = "fixtures/external/copperlens-corpus";
+const SHARD_ENV: &str = "COPPERLENS_CORPUS_SHARD";
 const FETCH_HINT: &str = "run bash scripts/fixtures/fetch-corpus.sh first";
 
 const PIN_HEADER: &str = "url\tcommit";
@@ -634,6 +636,26 @@ struct Corpus {
     defects: Vec<Defect>,
 }
 
+impl Corpus {
+    /// 只留 n 份中的第 k 份：板与版本对按语料顺序连续编号后轮流分配，n 份合起来恰为全部
+    fn keep_shard(&mut self, (k, n): (usize, usize)) {
+        let mut index = 0;
+        let mut keep = || {
+            index += 1;
+            (index - 1) % n == k - 1
+        };
+        self.boards.retain(|_| keep());
+        self.pairs.retain(|_| keep());
+    }
+}
+
+/// `<k>/<n>`，1 ≤ k ≤ n
+fn parse_shard(text: &str) -> Option<(usize, usize)> {
+    let (k, n) = text.split_once('/')?;
+    let (k, n) = (k.parse().ok()?, n.parse().ok()?);
+    (1..=n).contains(&k).then_some((k, n))
+}
+
 /// 一块板：board.zip 的绝对路径与校验后的 truth 事实
 struct Board {
     id: String,
@@ -681,9 +703,17 @@ struct Tally {
 
 #[test]
 fn corpus_validation() {
-    let corpus = load_corpus(&repo_root()).unwrap_or_else(|problems| {
+    let mut corpus = load_corpus(&repo_root()).unwrap_or_else(|problems| {
         panic!("{} L0 problem(s):\n{}", problems.len(), problems.join("\n"))
     });
+    if let Some(value) = std::env::var_os(SHARD_ENV) {
+        let shard = value.to_str().and_then(parse_shard);
+        corpus.keep_shard(shard.unwrap_or_else(|| panic!("{SHARD_ENV}={value:?} is not <k>/<n>")));
+        assert!(
+            !corpus.boards.is_empty() || !corpus.pairs.is_empty(),
+            "{SHARD_ENV}={value:?} selects no board or pair"
+        );
+    }
     let facts_total: usize = corpus
         .boards
         .iter()
@@ -747,6 +777,56 @@ fn corpus_validation() {
         total.xpass,
         blocking.join("\n")
     );
+}
+
+#[test]
+fn shard_parser_accepts_k_of_n_and_rejects_the_rest() {
+    assert_eq!(parse_shard("1/1"), Some((1, 1)));
+    assert_eq!(parse_shard("4/4"), Some((4, 4)));
+    for bad in [
+        "", "1", "/", "0/4", "5/4", "1/0", "0/0", "1/", "/4", "a/4", "-1/4", "1/4/4", " 1/4",
+    ] {
+        assert_eq!(parse_shard(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn shards_cover_every_board_and_pair_exactly_once() {
+    let ids = |prefix: &str, count: usize| -> Vec<String> {
+        (0..count).map(|i| format!("{prefix}{i}")).collect()
+    };
+    let corpus = || Corpus {
+        commit: String::new(),
+        boards: ids("b", 6)
+            .into_iter()
+            .map(|id| Board {
+                id,
+                zip: PathBuf::new(),
+                facts: Vec::new(),
+            })
+            .collect(),
+        pairs: ids("p", 3)
+            .into_iter()
+            .map(|id| Pair {
+                id,
+                old: PathBuf::new(),
+                new: PathBuf::new(),
+                facts: Vec::new(),
+            })
+            .collect(),
+        defects: Vec::new(),
+    };
+    for n in 1..=10 {
+        let mut seen = Vec::new();
+        for k in 1..=n {
+            let mut shard = corpus();
+            shard.keep_shard((k, n));
+            seen.extend(shard.boards.into_iter().map(|board| board.id));
+            seen.extend(shard.pairs.into_iter().map(|pair| pair.id));
+        }
+        seen.sort();
+        assert_eq!(seen, [ids("b", 6), ids("p", 3)].concat(), "n = {n}");
+    }
 }
 
 #[test]

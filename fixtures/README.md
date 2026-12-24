@@ -216,4 +216,4 @@ bash scripts/fixtures/freeze-kicad-export.sh --self-test
    - 某条命令出现不可豁免的 L1 失败时，该命令的可登记检查不再判定，其输出也不供 L2 使用：依赖它的事实（不论是否登记）记为 `CORPUS-FAIL <board> fact:<name> <cmd>_unavailable`；该板已登记、却因此未判定的行记为 `CORPUS-FAIL <board> <check> unevaluated: known-defects.tsv:<行号> could not be checked`。两者都阻断、不算 xfail，登记 known-defects 不能让这类失败不阻断。
    - `external/` 不在 `fixture_policy` 的 PII 扫描范围内，`reason` 列只写检查与现象，不写个人信息；`observed` 列同样会打印到 CI 日志，登记前须确认其中的文件名与原因不含个人信息。
 
-CI 的 `corpus` 作业（ubuntu-latest，上限 45 分钟）依次运行拉取和上面的测试；不缓存、不上传语料或 render 产物。带 `corpus-validation` feature 的 clippy 在 `fmt-clippy` 作业运行，不需要语料。
+CI 的 `corpus` 作业（ubuntu-latest，每份上限 45 分钟）依次运行拉取和上面的测试，用 `COPPERLENS_CORPUS_SHARD=<k>/<n>` 分成 n 份并行：板与版本对按语料顺序轮流分配，每份都对整个语料做 L0，`CORPUS-PIN` 与 `CORPUS-SUMMARY` 的板数、版本对数、事实数只计本份；未设置该变量即运行全部。不缓存、不上传语料或 render 产物。带 `corpus-validation` feature 的 clippy 在 `fmt-clippy` 作业运行，不需要语料。
