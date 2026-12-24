@@ -1202,6 +1202,23 @@ fn diptrace_inner_numbers() {
     }
 }
 
+/// 主干写成 KiCad 的 In<n>_Cu 时也只按整包编号，不采用主干中的序号。
+#[test]
+fn diptrace_inner_named_as_kicad() {
+    for [first, second] in [
+        ["p-In3_Cu.g2", "p-In4_Cu.g3"],
+        ["p-In2_Cu.g2", "p-In3_Cu.g3"],
+    ] {
+        let out = inspect(&with(
+            diptrace_stack(&[]),
+            [(first, diptrace("", 3)), (second, diptrace("", 4))],
+        ));
+        assert_eq!(identity(&out, first), diptrace_inner(Some(2)));
+        assert_eq!(identity(&out, second), diptrace_inner(Some(3)));
+        assert_eq!(copper_count(&out), 4, "{first}");
+    }
+}
+
 /// 角色不能确定的钻孔文件不会是铜层，不影响编号。
 #[test]
 fn diptrace_numbers_with_undecided_drill() {
@@ -1246,6 +1263,17 @@ fn diptrace_undecided_numbers() {
         ),
         ("from 3", diptrace_stack(&[3, 4]), &["in0.g3", "in1.g4"]),
         (
+            "from 3, named as KiCad",
+            with(
+                diptrace_stack(&[]),
+                [
+                    ("p-In2_Cu.g3", diptrace("", 3)),
+                    ("p-In3_Cu.g4", diptrace("", 4)),
+                ],
+            ),
+            &["p-In2_Cu.g3", "p-In3_Cu.g4"],
+        ),
+        (
             "gap after 2",
             diptrace_stack(&[2, 4]),
             &["in0.g2", "in1.g4"],
@@ -1281,6 +1309,12 @@ fn diptrace_undecided_numbers() {
             "inner layer of another generator",
             with(board(), [("in2.g4", gerber("", &pad(9, 5)))]),
             pair,
+        ),
+        // 没有文件头的 .g2 按 Altium 为 3，与从 1 起的编号相符，但它的读法没有依据
+        (
+            "one of two inner layers without the header",
+            with(diptrace_stack(&[1]), [("x.g2", gerber("", &pad(9, 5)))]),
+            &["in0.g1"],
         ),
         (
             "inner layer named otherwise",
