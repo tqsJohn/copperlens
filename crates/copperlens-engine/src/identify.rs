@@ -16,8 +16,9 @@
 //!
 //! Allegro、PADS 与 DipTrace 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明
 //! 一起传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。有
-//! DipTrace 的声明时不用 altium:G<n>（[`naming_claims`]）。这类来源的铜层没有工具声明的总数可核对，另由
-//! [`open_stack_diag`] 检查全部输入是否都已识别，以及 gbrjob 声明的铜层是否都在。
+//! DipTrace 的声明时不用 altium:G<n>（[`naming_claims`]），它的内层在全部层识别之后才编号
+//! （[`number_diptrace_layers`]）。这类来源的铜层没有工具声明的总数可核对，另由 [`open_stack_diag`] 检查
+//! 全部输入是否都已识别，以及 gbrjob 声明的铜层是否都在。
 //!
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
@@ -54,7 +55,7 @@ use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
 use copperlens_naming::allegro::MIXED_OUTLINE_RULE;
 use copperlens_naming::{
-    classify, mechanical_layer, outline_fallback, NamingMatch, Strength, Vendor,
+    classify, diptrace, mechanical_layer, outline_fallback, NamingMatch, Strength, Vendor,
 };
 
 /// 消歧参数名。
@@ -496,16 +497,12 @@ fn override_claims(
 }
 
 /// 文件名规则：Drill 规则只用于 Excellon，其余规则只用于 Gerber。
-/// 文件头已说明内层文件名的读法（DipTrace 的 G<n>）时，不用 Altium 的 G<n> 编号：传入的声明中只有 DipTrace 的
-/// 内层来自 naming_rule，PADS 只给顶、底层。
+/// 文件头已说明是 DipTrace 的 G<n> 时，不用 Altium 的 G<n> 编号。
 fn naming_claims(input: &IdentifyInput) -> Vec<RoleClaim> {
-    let read_by_header = input
-        .claims
-        .iter()
-        .any(|c| c.source == Source::NamingRule && c.role == LayerRole::CopperInner);
+    let by_diptrace = input.claims.iter().any(is_diptrace_inner);
     classify(&input.path)
         .into_iter()
-        .filter(|found| !(read_by_header && found.vendor == Vendor::Altium))
+        .filter(|found| !(by_diptrace && found.vendor == Vendor::Altium))
         .filter(|found| match input.format {
             FormatKind::Excellon => found.role == LayerRole::Drill,
             FormatKind::Gerber => found.role != LayerRole::Drill,
@@ -1000,8 +997,7 @@ fn stackup_diag(missing_index: &[&str], duplicated: &[&str]) -> Diagnostic {
 /// 成为层、可能是铜的文件 unseen，或声明的铜层与识别出的对不上的 gbrjob jobs 时，识别出的铜层可能不全：
 /// 返回阻断叠层与铜层数的 layer_stackup_order_unknown。铜层都由 X2、gbrjob 等声明时不检查。
 ///
-/// 弱规则中只有 PADS 与已编号的 DipTrace 内层会走到这里：GP<n> 与没有编号的 DipTrace 内层没有序号，叠层已由
-/// [`stack_order`] 阻断。
+/// DipTrace 的内层只在这里返回 None 时才编号（[`number_diptrace_layers`]）。
 pub(crate) fn open_stack_diag(
     layers: &[BoardLayer],
     unseen: &[&str],
@@ -1061,6 +1057,62 @@ pub(crate) fn open_stack_diag(
             )
             .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT]),
     )
+}
+
+/// DipTrace 的 G<n> 声明（DipTrace 只有这一条规则）：识别单个文件时没有序号。
+fn is_diptrace_inner(claim: &RoleClaim) -> bool {
+    claim.source == Source::NamingRule && claim.detail.starts_with(Vendor::DipTrace.as_str())
+}
+
+/// 有 DipTrace 的 G<n> 声明的层。
+pub(crate) fn has_diptrace_inner(layers: &[BoardLayer]) -> bool {
+    let mut claims = layers.iter().flat_map(|l| &l.identity.claims);
+    claims.any(is_diptrace_inner)
+}
+
+/// 按最终角色给 DipTrace 的内层编号，序号同时写入各层的 diptrace:G<n> 声明。调用方须先确认没有遗漏的铜层
+/// （[`open_stack_diag`] 为 None）。以下任一条不成立时都不编号，不给部分序号，叠层由 [`stack_order`] 阻断：
+///
+/// - 恰有一个顶层铜与一个底层铜，没有角色被阻断的 Gerber 层（它可能是铜）；
+/// - 内层都有 diptrace:G<n> 声明，且 `copperlens_naming::diptrace::inner_indices` 能确定；
+/// - 其他来源已给出的内层序号与推出的一致。
+pub(crate) fn number_diptrace_layers(layers: &mut [BoardLayer]) {
+    let has_role = |l: &BoardLayer, role| l.identity.role == ResultValue::Known(role);
+    let count = |role| layers.iter().filter(|l| has_role(l, role)).count();
+    let undecided = |l: &BoardLayer| {
+        matches!(l.content, LayerContent::Gerber(_)) && l.identity.role.is_blocked()
+    };
+    if count(LayerRole::CopperTop) != 1
+        || count(LayerRole::CopperBottom) != 1
+        || layers.iter().any(undecided)
+    {
+        return;
+    }
+    let mut inner: Vec<&mut BoardLayer> = layers
+        .iter_mut()
+        .filter(|l| has_role(l, LayerRole::CopperInner))
+        .collect();
+    if !inner
+        .iter()
+        .all(|l| l.identity.claims.iter().any(is_diptrace_inner))
+    {
+        return;
+    }
+    let paths: Vec<&str> = inner.iter().map(|l| l.path.as_str()).collect();
+    let Some(indices) = diptrace::inner_indices(&paths) else {
+        return;
+    };
+    let mut numbered = inner.iter().zip(&indices);
+    if !numbered.all(|(l, &index)| agrees(l.identity.copper_index, Some(index))) {
+        return;
+    }
+    for (layer, index) in inner.iter_mut().zip(indices) {
+        let identity = &mut layer.identity;
+        identity.copper_index = Some(index);
+        for claim in identity.claims.iter_mut().filter(|c| is_diptrace_inner(c)) {
+            claim.copper_index = Some(index);
+        }
+    }
 }
 
 /// 前 [`DIAG_OUTPUTS_LISTED_MAX`] 个 path 以 ", " 连接，超出时追加 " and N more"。

@@ -1,12 +1,12 @@
-//! 文件头声明：对每个 Gerber 文件调用 `copperlens_naming::classify_header`，再做需要整包的三步判断，
+//! 文件头声明：对每个 Gerber 文件调用 `copperlens_naming::classify_header`，再做需要整包的两步判断，
 //! 得到层识别的 [`RoleClaim`]，或生成器已确认但角色不能确定的 [`HeaderIssue`]。
 //!
 //! - Allegro 内层序号：没有不能确定的文件，恰有一个顶层铜与一个底层铜，且
 //!   `copperlens_naming::allegro::inner_indices` 只有一种顺序时，全部内层得到序号；否则全部没有序号，
 //!   叠层因此阻断。不给部分层序号；
-//! - DipTrace 内层序号：按文件名恰有一个顶层铜与一个底层铜，内层全部是 DipTrace 的 G<n>，且
-//!   `copperlens_naming::diptrace::inner_indices` 能确定时才编号；否则全部没有序号，叠层因此阻断；
 //! - PADS 同侧唯一：文件名为同一侧铜层的文件有两个及以上时都不采用。
+//!
+//! DipTrace 的内层在这里没有序号：编号取决于各层的最终角色，由 [`crate::identify::number_diptrace_layers`] 给出。
 //!
 //! 文件头原文不进入结果：detail 与原因都是 naming 给出的固定文本。
 
@@ -16,7 +16,7 @@ use copperlens_model::source::Source;
 use copperlens_naming::allegro::{
     inner_indices, inner_layer_name, mixed_outline, NUMBERED_INNER_RULE,
 };
-use copperlens_naming::{classify, classify_header, diptrace, HeaderMatch, Vendor};
+use copperlens_naming::{classify_header, HeaderMatch, Vendor};
 
 use crate::identify::{naming_claim, HeaderIssue};
 
@@ -32,7 +32,6 @@ pub(crate) fn from_headers(
         .map(|&(path, header)| classify_header(path, header?))
         .collect();
     number_inner_layers(files, &mut matches);
-    number_diptrace_layers(files, &mut matches);
     reject_shared_sides(&mut matches);
     files
         .iter()
@@ -102,33 +101,6 @@ fn number_inner_layers(
         if let Some(HeaderMatch::Found { found, .. }) = &mut matches[i] {
             found.copper_index = Some(index);
             found.rule = NUMBERED_INNER_RULE;
-        }
-    }
-}
-
-/// 按文件名，全部输入中恰有一个顶层铜与一个底层铜，且内层都是 DipTrace 的 G<n> 时才编号。
-fn number_diptrace_layers(
-    files: &[(&str, Option<&GerberHeader>)],
-    matches: &mut [Option<HeaderMatch>],
-) {
-    let named = |role| -> Vec<usize> {
-        let is_role = |path| classify(path).iter().any(|m| m.role == role);
-        (0..files.len()).filter(|&i| is_role(files[i].0)).collect()
-    };
-    let inner = named(LayerRole::CopperInner);
-    if named(LayerRole::CopperTop).len() != 1
-        || named(LayerRole::CopperBottom).len() != 1
-        || inner != with_role(matches, Vendor::DipTrace, LayerRole::CopperInner)
-    {
-        return;
-    }
-    let paths: Vec<&str> = inner.iter().map(|&i| files[i].0).collect();
-    let Some(indices) = diptrace::inner_indices(&paths) else {
-        return;
-    };
-    for (&i, index) in inner.iter().zip(indices) {
-        if let Some(HeaderMatch::Found { found, .. }) = &mut matches[i] {
-            found.copper_index = Some(index);
         }
     }
 }
