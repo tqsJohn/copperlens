@@ -2438,9 +2438,9 @@ fn stack_open_for_numbered_layers_with_copper() {
     assert_stack_open(&out, &["b.2"], "declared negative");
 }
 
-/// 旧版 KiCad 的说明层、板框与钻孔图没有识别规则，但不是铜层；层名中的 "." 与 "_" 相同。
+/// 旧版 KiCad 的说明层、板框与钻孔图，KiCad 6 起改名的说明层没有识别规则，但不是铜层；层名中的 "." 与 "_" 相同。
 #[test]
-fn kicad_stack_known_beside_legacy_documentation() {
+fn kicad_stack_known_beside_documentation() {
     for name in [
         "p-Drawings.gbr",
         "p-Comments.gbr",
@@ -2450,6 +2450,14 @@ fn kicad_stack_known_beside_legacy_documentation() {
         "p-drl_map.pho",
         "p-NPTH-drl_map.pho",
         "p-drl.pho",
+        "p-F_Adhesive.gbr",
+        "p-B_Adhesive.gbr",
+        "p-F_Courtyard.gbr",
+        "p-B_Courtyard.gbr",
+        "p-User_Drawings.gbr",
+        "p-User_Comments.gbr",
+        "p-User_Eco1.gbr",
+        "p-User_Eco2.gbr",
         "p-Dwgs.User.gbr",
         "p-Edge.Cuts.gbr",
     ] {

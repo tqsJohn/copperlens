@@ -34,8 +34,8 @@ const LAYERS: &[Rule] = &[
     Rule::exact("Margin", LayerRole::Other),
 ];
 
-/// 旧版 KiCad 的说明层、板框与钻孔图：没有识别规则，但不是铜层。
-const LEGACY_NON_COPPER: [&str; 7] = [
+/// 没有识别规则，但不是铜层：旧版 KiCad 的说明层、板框与钻孔图，KiCad 6 起改名的说明层。
+const NON_COPPER: [&str; 15] = [
     "Drawings",
     "Comments",
     "Eco1",
@@ -43,9 +43,17 @@ const LEGACY_NON_COPPER: [&str; 7] = [
     "PCB_Edges",
     "drl_map",
     "drl",
+    "F_Adhesive",
+    "B_Adhesive",
+    "F_Courtyard",
+    "B_Courtyard",
+    "User_Drawings",
+    "User_Comments",
+    "User_Eco1",
+    "User_Eco2",
 ];
 
-/// 层名在 [`LEGACY_NON_COPPER`] 中，或是 [`LAYERS`] 中铜以外的层。旧版也把层名写成 `Dwgs.User`，比较前把 "."
+/// 层名在 [`NON_COPPER`] 中，或是 [`LAYERS`] 中铜以外的层。旧版也把层名写成 `Dwgs.User`，比较前把 "."
 /// 换成 "_"。
 pub(crate) fn is_non_copper(name: &str) -> bool {
     let layer = name
@@ -53,7 +61,7 @@ pub(crate) fn is_non_copper(name: &str) -> bool {
         .and_then(|(stem, _)| stem.rsplit_once('-'));
     layer.is_some_and(|(_, layer)| {
         let layer = layer.replace('.', "_");
-        LEGACY_NON_COPPER
+        NON_COPPER
             .iter()
             .any(|known| known.eq_ignore_ascii_case(&layer))
             || lookup(LAYERS, Vendor::Kicad, &layer).is_some_and(|found| !found.role.is_copper())
