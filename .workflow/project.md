@@ -14,22 +14,22 @@ copperlens 是面向 AI Agent 的确定性 PCB 制造文件分析工具：单一
 
 <!-- Shipped and confirmed valuable. -->
 
-(None yet — ship to validate)
+- [x] 解析 MVP 输入格式：Gerber RS-274X / X2、Excellon 钻孔、Gerber Job（.gbrjob）、zip 打包 — PR #1
+- [x] 公共接口与 maiyulao-cad 对齐：7 个正交原语 inspect / query / measure / render / audit / diff / annotate，外加 doctor / schema / mcp — PR #1、#3、#5
+- [x] inspect：层数与叠层、板框尺寸、孔数与孔径分布、aperture 统计 — PR #1
+- [x] measure：各层铜面积、最小线宽/线距、环宽 — PR #1
+- [x] render：叠层渲染输出 PNG/PDF — PR #1
+- [x] audit：DFM 检查（线距、孔到铜距离、酸角、丝印压焊盘、阻焊桥） — PR #3
+- [x] query：按 X2 属性查 net、元件、焊盘、孔 — PR #1、#5
+- [x] diff：新旧版本对比（ECO） — PR #5
+- [x] annotate：在图上标出 DFM 问题位置 — PR #3
+- [x] 层识别：优先依据 X2 属性和 .gbrjob；文件名规则（Altium / KiCad / Eagle）只作后备，并在结果中标注识别来源 — PR #1
 
 ### Active
 
 <!-- Current scope being built toward. These are hypotheses until shipped. -->
 
-- [ ] 解析 MVP 输入格式：Gerber RS-274X / X2、Excellon 钻孔、Gerber Job（.gbrjob）、zip 打包
-- [ ] 公共接口与 maiyulao-cad 对齐：7 个正交原语 inspect / query / measure / render / audit / diff / annotate，外加 doctor / schema / mcp
-- [ ] inspect：层数与叠层、板框尺寸、孔数与孔径分布、aperture 统计
-- [ ] measure：各层铜面积、最小线宽/线距、环宽
-- [ ] render：叠层渲染输出 PNG/PDF
-- [ ] audit：DFM 检查（线距、孔到铜距离、酸角、丝印压焊盘、阻焊桥）
-- [ ] query：按 X2 属性查 net、元件、焊盘、孔
-- [ ] diff：新旧版本对比（ECO）
-- [ ] annotate：在图上标出 DFM 问题位置
-- [ ] 层识别：优先依据 X2 属性和 .gbrjob；文件名规则（Altium / KiCad / Eagle）只作后备，并在结果中标注识别来源
+（无：MVP 需求已全部交付，下一阶段需求待定）
 
 ### Out of Scope
 
@@ -40,7 +40,7 @@ copperlens 是面向 AI Agent 的确定性 PCB 制造文件分析工具：单一
 
 ## Context
 
-- 同家族项目 maiyulao-cad（本机 `~/code/cad/maiyulao-cad`）：公共接口原语、MCP stdio 实现、schema 反射一致性都以它为参考。
+- 同家族项目 maiyulao-cad：公共接口原语、MCP stdio 实现、schema 反射一致性都以它为参考。
 - 场景优先级：来料审查与报价排第一（inspect / measure / audit，能稳定识别各家 EDA 输出）；设计评审（diff / audit / X2 net 与元件语义）排第二。
 - MVP 顺序：1）解析 + inspect / render / measure；2）audit；3）diff。
 - 初始化调研：`.workflow/research/`（STACK / FEATURES / ARCHITECTURE / PITFALLS），汇总见 `.workflow/research/SUMMARY.md`；其中待决事项 D1–D13（基本长度单位、舍入、i32/i64、「明确声明」边界等）留给 roadmap / planning。
@@ -82,4 +82,4 @@ copperlens 是面向 AI Agent 的确定性 PCB 制造文件分析工具：单一
 - 硬件设计评审人员（第二场景）
 
 ---
-*Last updated: 2026-12-16 after initialization*
+*Last updated: 2026-12-24 after MVP delivery (S1–S3)*

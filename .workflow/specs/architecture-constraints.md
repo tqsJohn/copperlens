@@ -32,7 +32,7 @@ i_overlay 布尔的绝对延迟预算：单层 1e6 输入边、单线程 release
 
 </spec-entry>
 
-<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-16" sid="S-20261216-1a3e656a4cf54f7f" title="D4：上传包只有 Excellon、没有 Gerber 可作几何印证时，沿用有 Gerber 时的规则。没有标准声明（M48 头 / X2 / XNC 属性）也没有白名单生成器注释时，chosen=null，单位 / 零省略 / 位数相关字" sourceRef="session:20261216-core-parse-measure:KDC-1a3e656a4cf54f7f">
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-16" sid="S-20261216-1a3e656a4cf54f7f" title="D4：上传包只有 Excellon、没有 Gerber 可作几何印证时，沿用有 Gerber 时的规则。没有标准声明（M48 头 / X2 / XNC 属性）也没有白名单生成器注释时，chosen=null，单位 / 零省略 / 位数相关字" sourceRef="session:20261216-core-parse-measure:KDC-1a3e656a4cf54f7f" status="deprecated" superseded-by="S-20261224-w3t4">
 
 ### D4：上传包只有 Excellon、没有 Gerber 可作几何印证时，沿用有 Gerber 时的规则。没有标准声明（M48 头 / X2 / XNC 属性）也没有白名单生成器注释时，chosen=null，单位 / 零省略 / 位数相关字
 
@@ -691,7 +691,7 @@ FindingSink::count_beyond_uncertain 必须先经 judge_beyond 取集合原因再
 
 </spec-entry>
 
-<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261220-9655531f1e0660cb" title="copper_to_edge 对板框外铜采用方案 B：不接触 Profile 中心线、且有顶点在中心线包围盒外的铜岛判 uncertain(copper_outside_outline)；包围盒内的板外铜仍按距离判，作为已知限制关联 ISS" sourceRef="session:20261220-ralph-s2-correctness:KDC-9655531f1e0660cb">
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-20" sid="S-20261220-9655531f1e0660cb" title="copper_to_edge 对板框外铜采用方案 B：不接触 Profile 中心线、且有顶点在中心线包围盒外的铜岛判 uncertain(copper_outside_outline)；包围盒内的板外铜仍按距离判，作为已知限制关联 ISS" sourceRef="session:20261220-ralph-s2-correctness:KDC-9655531f1e0660cb" status="deprecated" superseded-by="S-20261220-f0425dcbc6ab064a">
 
 ### copper_to_edge 对板框外铜采用方案 B：不接触 Profile 中心线、且有顶点在中心线包围盒外的铜岛判 uncertain(copper_outside_outline)；包围盒内的板外铜仍按距离判，作为已知限制关联 ISS
 
@@ -994,5 +994,883 @@ GAP-1 的延迟观测以 CI 作业 perf-c4 为准：在 ubuntu-latest 上用 scr
 ### acid_trap 测试独立求 S-B 弦真值时不得对两侧弦端点同时做 N 倍放大后求夹角；先取每轴 floor / ceil 的整数盒，再对角点求并集，避免 u128 溢出
 
 acid_trap 测试独立求 S-B 弦真值时不得对两侧弦端点同时做 N 倍放大后求夹角；先取每轴 floor / ceil 的整数盒，再对角点求并集，避免 u128 溢出
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-095272eaa3b13840" title="measure、audit、render 的 status 和 audit 的判定只作度量，不作 L1 判据；inspect 的 status 必须是 ok" sourceRef="session:20261221-ralph-corpus-validation:KDC-095272eaa3b13840">
+
+### measure、audit、render 的 status 和 audit 的判定只作度量，不作 L1 判据；inspect 的 status 必须是 ok
+
+measure、audit、render 的 status 和 audit 的判定只作度量，不作 L1 判据；inspect 的 status 必须是 ok
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-2642d2c792adb6a4" title="truth.toml 必须用 serde deny_unknown_fields 解析，并校验 schema_version == 2 且 board == 目录 id" sourceRef="session:20261221-ralph-corpus-validation:KDC-2642d2c792adb6a4">
+
+### truth.toml 必须用 serde deny_unknown_fields 解析，并校验 schema_version == 2 且 board == 目录 id
+
+truth.toml 必须用 serde deny_unknown_fields 解析，并校验 schema_version == 2 且 board == 目录 id
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-59c24f1ba03567ef" title="语料 pin 只在 fixtures/external/copperlens-corpus/pin.tsv 登记一处（url&lt;TAB&gt;40 位小写 commit），拉取脚本与测试都从这里读；测试必须校验缓存的 .git/HEAD 等于 pi" sourceRef="session:20261221-ralph-corpus-validation:KDC-59c24f1ba03567ef">
+
+### 语料 pin 只在 fixtures/external/copperlens-corpus/pin.tsv 登记一处（url<TAB>40 位小写 commit），拉取脚本与测试都从这里读；测试必须校验缓存的 .git/HEAD 等于 pi
+
+语料 pin 只在 fixtures/external/copperlens-corpus/pin.tsv 登记一处（url<TAB>40 位小写 commit），拉取脚本与测试都从这里读；测试必须校验缓存的 .git/HEAD 等于 pin
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-7c60bfde274f21fc" title="已登记的 known-defects 检查一旦通过（xpass）就判失败，必须删掉该行；登记的 board 或 fact 在语料中已不存在时同样判失败" sourceRef="session:20261221-ralph-corpus-validation:KDC-7c60bfde274f21fc">
+
+### 已登记的 known-defects 检查一旦通过（xpass）就判失败，必须删掉该行；登记的 board 或 fact 在语料中已不存在时同样判失败
+
+已登记的 known-defects 检查一旦通过（xpass）就判失败，必须删掉该行；登记的 board 或 fact 在语料中已不存在时同样判失败
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-90057cfbe6d9a825" title="corpus manifest [facts] 中的每个事实名都必须在测试的 FACTS 映射表里有对应项，映射表也不能多出 manifest 没有的名字，两边 unit 必须一致；不满足就硬失败，不能用 known-defects 豁免" sourceRef="session:20261221-ralph-corpus-validation:KDC-90057cfbe6d9a825">
+
+### corpus manifest [facts] 中的每个事实名都必须在测试的 FACTS 映射表里有对应项，映射表也不能多出 manifest 没有的名字，两边 unit 必须一致；不满足就硬失败，不能用 known-defects 豁免
+
+corpus manifest [facts] 中的每个事实名都必须在测试的 FACTS 映射表里有对应项，映射表也不能多出 manifest 没有的名字，两边 unit 必须一致；不满足就硬失败，不能用 known-defects 豁免
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-d691c57fedabebeb" title="只能用 known-defects 豁免 fact:&lt;name&gt; 和 l1:inspect:{blocked,unrecognized_file,no_copper,no_files}、l1:render:image_sha_mismatc" sourceRef="session:20261221-ralph-corpus-validation:KDC-d691c57fedabebeb">
+
+### 只能用 known-defects 豁免 fact:<name> 和 l1:inspect:{blocked,unrecognized_file,no_copper,no_files}、l1:render:image_sha_mismatc
+
+只能用 known-defects 豁免 fact:<name> 和 l1:inspect:{blocked,unrecognized_file,no_copper,no_files}、l1:render:image_sha_mismatch；timeout、panic、exit 非 0、JSON 非法、ok!=true、多次运行输出不一致都不能豁免
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-e5e34155b798f5dd" title="语料只能经 scripts/fixtures/fetch-corpus.sh 拉到 fixtures/external/.cache/_copperlens-corpus/&lt;commit&gt;/；板文件、render 产物都不入库，也不作为 C" sourceRef="session:20261221-ralph-corpus-validation:KDC-e5e34155b798f5dd">
+
+### 语料只能经 scripts/fixtures/fetch-corpus.sh 拉到 fixtures/external/.cache/_copperlens-corpus/<commit>/；板文件、render 产物都不入库，也不作为 C
+
+语料只能经 scripts/fixtures/fetch-corpus.sh 拉到 fixtures/external/.cache/_copperlens-corpus/<commit>/；板文件、render 产物都不入库，也不作为 CI artifact 上传
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261221-f2318bab4d824948" title="拉取方式：git init + fetch --depth 1 --no-tags &lt;https url&gt; &lt;40 位 SHA&gt; + checkout --detach FETCH_HEAD，按 commit id 做内容寻址；不用 Git" sourceRef="session:20261221-ralph-corpus-validation:KDC-f2318bab4d824948">
+
+### 拉取方式：git init + fetch --depth 1 --no-tags <https url> <40 位 SHA> + checkout --detach FETCH_HEAD，按 commit id 做内容寻址；不用 Git
+
+拉取方式：git init + fetch --depth 1 --no-tags <https url> <40 位 SHA> + checkout --detach FETCH_HEAD，按 commit id 做内容寻址；不用 GitHub archive tarball，因为它的字节不保证稳定，还得额外 pin 一个 sha256
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261221-f40e9066535da4f7" title="新建独立的 cargo feature corpus-validation，测试目标为 corpus_validation，不复用 external-corpus（sources.tsv 为空时其测试会失败）；测试以 cargo test " sourceRef="session:20261221-ralph-corpus-validation:KDC-f40e9066535da4f7">
+
+### 新建独立的 cargo feature corpus-validation，测试目标为 corpus_validation，不复用 external-corpus（sources.tsv 为空时其测试会失败）；测试以 cargo test 
+
+新建独立的 cargo feature corpus-validation，测试目标为 corpus_validation，不复用 external-corpus（sources.tsv 为空时其测试会失败）；测试以 cargo test --release 运行，被测的是 CARGO_BIN_EXE 指向的 release 二进制
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261221-f96215eabbc0625d" title="fact→命令/JSON 路径的映射是 corpus_validation.rs 里的 Rust 常量表（Pointer 或 Len 两种 JSON Pointer 提取），不用 fixtures/ 下的数据文件，也不移植 resolve_" sourceRef="session:20261221-ralph-corpus-validation:KDC-f96215eabbc0625d" status="deprecated" superseded-by="S-20261222-bc444860c668b96b">
+
+### fact→命令/JSON 路径的映射是 corpus_validation.rs 里的 Rust 常量表（Pointer 或 Len 两种 JSON Pointer 提取），不用 fixtures/ 下的数据文件，也不移植 resolve_
+
+fact→命令/JSON 路径的映射是 corpus_validation.rs 里的 Rust 常量表（Pointer 或 Len 两种 JSON Pointer 提取），不用 fixtures/ 下的数据文件，也不移植 resolve_path 那套路径语法
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261221-0f86f5dff462decf" title="测试数量判据用“0 failed、passed 不少于计划数、计划列出的每个测试名都出现在 cargo test -- --list 中”，不要求精确测试总数" sourceRef="session:20261221-ralph-corpus-validation:KDC-0f86f5dff462decf">
+
+### 测试数量判据用“0 failed、passed 不少于计划数、计划列出的每个测试名都出现在 cargo test -- --list 中”，不要求精确测试总数
+
+测试数量判据用“0 failed、passed 不少于计划数、计划列出的每个测试名都出现在 cargo test -- --list 中”，不要求精确测试总数
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-1823a9baba30826a" title="用 | tee 存证的门禁命令必须先 set -o pipefail，证据末行写 EXIT &lt;code&gt;；判断门禁看 test result 行与退出码，不只看管道 rc" sourceRef="session:20261221-ralph-corpus-validation:KDC-1823a9baba30826a">
+
+### 用 | tee 存证的门禁命令必须先 set -o pipefail，证据末行写 EXIT <code>；判断门禁看 test result 行与退出码，不只看管道 rc
+
+用 | tee 存证的门禁命令必须先 set -o pipefail，证据末行写 EXIT <code>；判断门禁看 test result 行与退出码，不只看管道 rc
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-a11ac29814f5fe30" title="提交只 git add 本任务 files[] 中的显式路径，严禁 git add -A / git add .（仓内有大量未跟踪的 .workflow/、.claude/、docs/idea.md）" sourceRef="session:20261221-ralph-corpus-validation:KDC-a11ac29814f5fe30">
+
+### 提交只 git add 本任务 files[] 中的显式路径，严禁 git add -A / git add .（仓内有大量未跟踪的 .workflow/、.claude/、docs/idea.md）
+
+提交只 git add 本任务 files[] 中的显式路径，严禁 git add -A / git add .（仓内有大量未跟踪的 .workflow/、.claude/、docs/idea.md）
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-d23f372f0bd68210" title="corpus 验证测试在 warnings=deny 且禁止 #[allow] 的工作区内实现：定义的每个结构体字段、枚举变体、常量和函数都必须有真实读取方（derive 的 PartialEq 不算读取），否则删除；不得用 #[allow" sourceRef="session:20261221-ralph-corpus-validation:KDC-d23f372f0bd68210">
+
+### corpus 验证测试在 warnings=deny 且禁止 #[allow] 的工作区内实现：定义的每个结构体字段、枚举变体、常量和函数都必须有真实读取方（derive 的 PartialEq 不算读取），否则删除；不得用 #[allow
+
+corpus 验证测试在 warnings=deny 且禁止 #[allow] 的工作区内实现：定义的每个结构体字段、枚举变体、常量和函数都必须有真实读取方（derive 的 PartialEq 不算读取），否则删除；不得用 #[allow(dead_code)] 或下划线改名规避
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-2435dc3c7e067c63" title="corpus_validation 中某命令出现任何不可豁免的 L1 失败时，该命令的可登记检查不再判 pass/xpass、输出不供 L2 使用；该板 known-defects 登记却因此未被判定的行一律按 CORPUS-FAIL（un" sourceRef="session:20261221-ralph-corpus-validation:KDC-2435dc3c7e067c63">
+
+### corpus_validation 中某命令出现任何不可豁免的 L1 失败时，该命令的可登记检查不再判 pass/xpass、输出不供 L2 使用；该板 known-defects 登记却因此未被判定的行一律按 CORPUS-FAIL（un
+
+corpus_validation 中某命令出现任何不可豁免的 L1 失败时，该命令的可登记检查不再判 pass/xpass、输出不供 L2 使用；该板 known-defects 登记却因此未被判定的行一律按 CORPUS-FAIL（unevaluated）阻断，不能算 xfail
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-e2ff06c2a7071cc7" title="toml 开发依赖保持 default-features = false, features = [&quot;serde&quot;, &quot;parse&quot;]；不得加 std 或 display（会让 Cargo.lock 多出 toml_writer），错误消息" sourceRef="session:20261221-ralph-corpus-validation:KDC-e2ff06c2a7071cc7">
+
+### toml 开发依赖保持 default-features = false, features = ["serde", "parse"]；不得加 std 或 display（会让 Cargo.lock 多出 toml_writer），错误消息
+
+toml 开发依赖保持 default-features = false, features = ["serde", "parse"]；不得加 std 或 display（会让 Cargo.lock 多出 toml_writer），错误消息中的 toml::Value 用 {:?} 打印
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261221-832c9ea5f0a31911" title="加入工作树干净检查后，不再用修改缓存工作树的方式触发 L2 或 zip sha 失败负例（会先在 L0 报 worktree not clean），L2 判定路径由单元测试覆盖" sourceRef="session:20261221-ralph-corpus-validation:KDC-832c9ea5f0a31911">
+
+### 加入工作树干净检查后，不再用修改缓存工作树的方式触发 L2 或 zip sha 失败负例（会先在 L0 报 worktree not clean），L2 判定路径由单元测试覆盖
+
+加入工作树干净检查后，不再用修改缓存工作树的方式触发 L2 或 zip sha 失败负例（会先在 L0 报 worktree not clean），L2 判定路径由单元测试覆盖
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-f0aef2e70c1eea37" title="corpus L0 消息只含相对路径：调用 git 时 stderr 不得拼进 L0 消息，只报退出状态" sourceRef="session:20261221-ralph-corpus-validation:KDC-f0aef2e70c1eea37">
+
+### corpus L0 消息只含相对路径：调用 git 时 stderr 不得拼进 L0 消息，只报退出状态
+
+corpus L0 消息只含相对路径：调用 git 时 stderr 不得拼进 L0 消息，只报退出状态
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-727d2a19591fee62" title="corpus 端到端负例只能改 gitignored 缓存，结束前必须恢复到 HEAD=pin 且工作树干净；恢复前先 git ls-remote 探测网络（fetch-corpus.sh 遇脏缓存先删再取），离线时用 git checko" sourceRef="session:20261221-ralph-corpus-validation:KDC-727d2a19591fee62">
+
+### corpus 端到端负例只能改 gitignored 缓存，结束前必须恢复到 HEAD=pin 且工作树干净；恢复前先 git ls-remote 探测网络（fetch-corpus.sh 遇脏缓存先删再取），离线时用 git checko
+
+corpus 端到端负例只能改 gitignored 缓存，结束前必须恢复到 HEAD=pin 且工作树干净；恢复前先 git ls-remote 探测网络（fetch-corpus.sh 遇脏缓存先删再取），离线时用 git checkout 恢复，不能用其他本地 corpus 副本当来源
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261222-937e58a3dd8400d4" title="ruleset main-protection 允许仓库 admin 以 pull_request 模式绕过，只用于 runner 容量等基础设施导致的必需检查无法完成；代码失败不得绕过" sourceRef="session:20261221-ralph-corpus-validation:KDC-937e58a3dd8400d4">
+
+### ruleset main-protection 允许仓库 admin 以 pull_request 模式绕过，只用于 runner 容量等基础设施导致的必需检查无法完成；代码失败不得绕过
+
+ruleset main-protection 允许仓库 admin 以 pull_request 模式绕过，只用于 runner 容量等基础设施导致的必需检查无法完成；代码失败不得绕过
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261222-d2388a04cac743b4" title="本仓 CI 的 push 只对 main 触发，PR 分支只由 pull_request 跑一遍；新增 workflow 时保持同样触发方式，避免同一 commit 重复占用 macOS runner" sourceRef="session:20261221-ralph-corpus-validation:KDC-d2388a04cac743b4">
+
+### 本仓 CI 的 push 只对 main 触发，PR 分支只由 pull_request 跑一遍；新增 workflow 时保持同样触发方式，避免同一 commit 重复占用 macOS runner
+
+本仓 CI 的 push 只对 main 触发，PR 分支只由 pull_request 跑一遍；新增 workflow 时保持同样触发方式，避免同一 commit 重复占用 macOS runner
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261221-f8bdc4e5c9228c7e" title="对嵌在另一个仓库 gitignored 路径下的 git 工作树做 git status 等校验时，必须用 --git-dir=&lt;dir&gt;/.git --work-tree=&lt;dir&gt;，或先确认 rev-parse --show-tople" sourceRef="session:20261221-ralph-corpus-validation:KDC-f8bdc4e5c9228c7e">
+
+### 对嵌在另一个仓库 gitignored 路径下的 git 工作树做 git status 等校验时，必须用 --git-dir=<dir>/.git --work-tree=<dir>，或先确认 rev-parse --show-tople
+
+对嵌在另一个仓库 gitignored 路径下的 git 工作树做 git status 等校验时，必须用 --git-dir=<dir>/.git --work-tree=<dir>，或先确认 rev-parse --show-toplevel 等于该目录；.git/HEAD 文件存在不能保证 git -C 不向上发现外层仓库，外层仓库忽略该目录时 status 为空会误判干净
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261220-aa624360a0e77959" title="measure annular_ring 对带孔焊盘维持 base 保守行为（no_measured_holes + measure_hole_without_pad），pad_hole 出数路径待 ISS-20261220-014 先裁定" sourceRef="session:20261220-ralph-s2-correctness:KDC-aa624360a0e77959">
+
+### measure annular_ring 对带孔焊盘维持 base 保守行为（no_measured_holes + measure_hole_without_pad），pad_hole 出数路径待 ISS-20261220-014 先裁定
+
+measure annular_ring 对带孔焊盘维持 base 保守行为（no_measured_holes + measure_hole_without_pad），pad_hole 出数路径待 ISS-20261220-014 先裁定图元子集口径（UD-2）并闭合 E-CORNER-CLASS 后再重新设计
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,manual" date="2026-12-22" sid="S-20261220-f0425dcbc6ab064a" title="copper_to_edge 板框外铜（D-012 方案 B）：中心线包围盒外且不接触中心线的铜岛判 uncertain(copper_outside_outline)，盒内板外铜按距离判" sourceRef="session:20261220-ralph-s2-correctness:KDC-f0425dcbc6ab064a" supersedes="S-20261220-9655531f1e0660cb">
+
+### copper_to_edge 板框外铜（D-012 方案 B）：中心线包围盒外且不接触中心线的铜岛判 uncertain(copper_outside_outline)，盒内板外铜按距离判
+
+copper_to_edge 不串链、不判板框闭合。铜岛不接触中心线（没有候选，或距离区间下界 > 0），且外轮廓有顶点落在全部中心线核心包围盒外扩 (dev_max + slack) 之外时，必在全部闭合板框环之外：距离判定为 fail 的保持 fail；否则判 uncertain，原因 copper_outside_outline——半径外的岛经 FindingSink::count_beyond_uncertain 计入 counts 并记 scope reasons（先取 judge_beyond 的集合原因），半径内的岛列 finding。包围盒内的板外铜（异形板凹口、cutout）仍只按距离判，是已知限制，归 ISS-20261219-007。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261218-4349b9011a8c243a" title="G1 单层预检采用 V1（局部平均行长 + 非凸边包围盒接触）；zig 计数级 ≥ 0.5、R5 证书段保真度 ≥ 0.55 是用户裁定的临时放宽，由 ISS-20261218-009 跟踪收紧。" sourceRef="session:20261216-core-parse-measure:KDC-4349b9011a8c243a">
+
+### G1 单层预检采用 V1（局部平均行长 + 非凸边包围盒接触）；zig 计数级 ≥ 0.5、R5 证书段保真度 ≥ 0.55 是用户裁定的临时放宽，由 ISS-20261218-009 跟踪收紧。
+
+G1 单层预检采用 V1（局部平均行长 + 非凸边包围盒接触）；zig 计数级 ≥ 0.5、R5 证书段保真度 ≥ 0.55 是用户裁定的临时放宽，由 ISS-20261218-009 跟踪收紧。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261221-3bfd6729d843ce0a" title="钻孔池 Blocked 的影响按跨池阻断传播处理：unknown 池 Blocked 时，对侧可能与其配对的剩余对象标 Blocked 并引用同一诊断，传播双向并迭代到不动点" sourceRef="session:20261216-diff-x2-query:KDC-3bfd6729d843ce0a">
+
+### 钻孔池 Blocked 的影响按跨池阻断传播处理：unknown 池 Blocked 时，对侧可能与其配对的剩余对象标 Blocked 并引用同一诊断，传播双向并迭代到不动点
+
+钻孔池 Blocked 的影响按跨池阻断传播处理：unknown 池 Blocked 时，对侧可能与其配对的剩余对象标 Blocked 并引用同一诊断，传播双向并迭代到不动点
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261222-229e612f0c3280c8" title="升级 corpus pin 时，pin.tsv、FACTS / PAIR_FACTS 与对应的 known-defects 登记行必须在同一提交，否则 L0 双向一致或 stale 检查会使中间提交失败" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-229e612f0c3280c8">
+
+### 升级 corpus pin 时，pin.tsv、FACTS / PAIR_FACTS 与对应的 known-defects 登记行必须在同一提交，否则 L0 双向一致或 stale 检查会使中间提交失败
+
+升级 corpus pin 时，pin.tsv、FACTS / PAIR_FACTS 与对应的 known-defects 登记行必须在同一提交，否则 L0 双向一致或 stale 检查会使中间提交失败
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261222-3b4a7ff419e0f877" title="corpus 的内层铜事实 inner&lt;N&gt; 必须按 inspect data.layers 中 copper_index == N+1 的唯一铜层取 path，再按 path 关联 measure 输出；不得依赖 measure data" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-3b4a7ff419e0f877">
+
+### corpus 的内层铜事实 inner<N> 必须按 inspect data.layers 中 copper_index == N+1 的唯一铜层取 path，再按 path 关联 measure 输出；不得依赖 measure data
+
+corpus 的内层铜事实 inner<N> 必须按 inspect data.layers 中 copper_index == N+1 的唯一铜层取 path，再按 path 关联 measure 输出；不得依赖 measure data.layers 的顺序（按文件名排序）
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261222-be7c0dfd92e40e90" title="known-defects 登记 fact:&lt;name&gt; 只豁免无值（FactError）；取到值但与真值不符时，登记与否都判失败；登记且相符仍为 xpass 失败；文件格式与 check 词表不变" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-be7c0dfd92e40e90" status="deprecated" superseded-by="S-20261224-0dec85e4dbe17239">
+
+### known-defects 登记 fact:<name> 只豁免无值（FactError）；取到值但与真值不符时，登记与否都判失败；登记且相符仍为 xpass 失败；文件格式与 check 词表不变
+
+known-defects 登记 fact:<name> 只豁免无值（FactError）；取到值但与真值不符时，登记与否都判失败；登记且相符仍为 xpass 失败；文件格式与 check 词表不变
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261222-a58e9609ecba4ff2" title="用 git diff 证明产品代码未改时，pathspec 必须写成 ':(glob)crates/*/src/**'；加引号的 'crates/*/src' 不匹配任何文件，判据恒通过" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-a58e9609ecba4ff2">
+
+### 用 git diff 证明产品代码未改时，pathspec 必须写成 ':(glob)crates/*/src/**'；加引号的 'crates/*/src' 不匹配任何文件，判据恒通过
+
+用 git diff 证明产品代码未改时，pathspec 必须写成 ':(glob)crates/*/src/**'；加引号的 'crates/*/src' 不匹配任何文件，判据恒通过
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-22" sid="S-20261222-6e8e1cc1e1d6b369" title="corpus 行数与逐条比对判据只能读单独运行端到端测试（--exact corpus_validation --nocapture）的证据；单测用 --exact --skip corpus_validation 另行存证，避免单测打印的" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-6e8e1cc1e1d6b369">
+
+### corpus 行数与逐条比对判据只能读单独运行端到端测试（--exact corpus_validation --nocapture）的证据；单测用 --exact --skip corpus_validation 另行存证，避免单测打印的
+
+corpus 行数与逐条比对判据只能读单独运行端到端测试（--exact corpus_validation --nocapture）的证据；单测用 --exact --skip corpus_validation 另行存证，避免单测打印的 CORPUS 行混入
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-22" sid="S-20261222-f04f893aa9ac5f02" title="需要改 known-defects.tsv 或 pin.tsv 的 corpus 端到端负例在一次性克隆里运行，不改主工作树的已跟踪文件与缓存；需要触发 L2 失败时，把改动提交为克隆缓存里的新 commit 并让克隆的 pin 指向它" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-f04f893aa9ac5f02">
+
+### 需要改 known-defects.tsv 或 pin.tsv 的 corpus 端到端负例在一次性克隆里运行，不改主工作树的已跟踪文件与缓存；需要触发 L2 失败时，把改动提交为克隆缓存里的新 commit 并让克隆的 pin 指向它
+
+需要改 known-defects.tsv 或 pin.tsv 的 corpus 端到端负例在一次性克隆里运行，不改主工作树的已跟踪文件与缓存；需要触发 L2 失败时，把改动提交为克隆缓存里的新 commit 并让克隆的 pin 指向它
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-0fe7431a2f4a60e9" title="判断铜在板框内必须按连通分量做奇偶判断并排除与中心线接触，不得用包围盒或整层总奇偶" sourceRef="session:20261222-ralph-inferred-outline:KDC-0fe7431a2f4a60e9">
+
+### 判断铜在板框内必须按连通分量做奇偶判断并排除与中心线接触，不得用包围盒或整层总奇偶
+
+判断铜在板框内必须按连通分量做奇偶判断并排除与中心线接触，不得用包围盒或整层总奇偶
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-15693442f81d86bf" title="几何推断的板框不得用于钻孔格式候选的几何印证；GM1 文件名回退的现有行为除外" sourceRef="session:20261222-ralph-inferred-outline:KDC-15693442f81d86bf">
+
+### 几何推断的板框不得用于钻孔格式候选的几何印证；GM1 文件名回退的现有行为除外
+
+几何推断的板框不得用于钻孔格式候选的几何印证；GM1 文件名回退的现有行为除外
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261222-4fad8c2ec4d7347b" title="GM&lt;n&gt; 候选唯一按文件名计：仅由文件名声明为 Other 的 GM&lt;n&gt; 恰好一个且 n≥2，几何不参与挑选" sourceRef="session:20261222-ralph-inferred-outline:KDC-4fad8c2ec4d7347b">
+
+### GM<n> 候选唯一按文件名计：仅由文件名声明为 Other 的 GM<n> 恰好一个且 n≥2，几何不参与挑选
+
+GM<n> 候选唯一按文件名计：仅由文件名声明为 Other 的 GM<n> 恰好一个且 n≥2，几何不参与挑选
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-5f3fbf5c8555bd8b" title="推断板框必须以显式布尔 inferred 标记，不得由 confidence 或 role_detail 推导，也不得改变 outline.source 的取值" sourceRef="session:20261222-ralph-inferred-outline:KDC-5f3fbf5c8555bd8b">
+
+### 推断板框必须以显式布尔 inferred 标记，不得由 confidence 或 role_detail 推导，也不得改变 outline.source 的取值
+
+推断板框必须以显式布尔 inferred 标记，不得由 confidence 或 role_detail 推导，也不得改变 outline.source 的取值
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-689580ab40e0926a" title="copper_to_edge 对推断板框必须把 coverage_loss 传入每个 judge / count_beyond 调用，不能只记 scope 级原因" sourceRef="session:20261222-ralph-inferred-outline:KDC-689580ab40e0926a">
+
+### copper_to_edge 对推断板框必须把 coverage_loss 传入每个 judge / count_beyond 调用，不能只记 scope 级原因
+
+copper_to_edge 对推断板框必须把 coverage_loss 传入每个 judge / count_beyond 调用，不能只记 scope 级原因
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261222-5eeaf6dbc26ba54b" title="判断 gbrjob 未声明 Size 时，要求其导入没有任何诊断：Size 写了非法值时解析结果为 None，不等于未声明；GM1 回退沿用原条件" sourceRef="session:20261222-ralph-inferred-outline:KDC-5eeaf6dbc26ba54b">
+
+### 判断 gbrjob 未声明 Size 时，要求其导入没有任何诊断：Size 写了非法值时解析结果为 None，不等于未声明；GM1 回退沿用原条件
+
+判断 gbrjob 未声明 Size 时，要求其导入没有任何诊断：Size 写了非法值时解析结果为 None，不等于未声明；GM1 回退沿用原条件
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-e91faa21f0fb29f0" title="推断结论依赖“全部某类层”时，前置条件必须覆盖未成为层的输入文件（无法识别、因内容重复被丢弃、gbrjob 声明但缺失），不能只检查已建立的层" sourceRef="session:20261222-ralph-inferred-outline:KDC-e91faa21f0fb29f0">
+
+### 推断结论依赖“全部某类层”时，前置条件必须覆盖未成为层的输入文件（无法识别、因内容重复被丢弃、gbrjob 声明但缺失），不能只检查已建立的层
+
+推断结论依赖“全部某类层”时，前置条件必须覆盖未成为层的输入文件（无法识别、因内容重复被丢弃、gbrjob 声明但缺失），不能只检查已建立的层
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-23cc7156d4a06808" title="版本对两侧 inspect 的同名 L1 检查合并后只判定一次：任一侧失败即失败，两侧都通过才算通过，消息注明 old 或 new" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-23cc7156d4a06808">
+
+### 版本对两侧 inspect 的同名 L1 检查合并后只判定一次：任一侧失败即失败，两侧都通过才算通过，消息注明 old 或 new
+
+版本对两侧 inspect 的同名 L1 检查合并后只判定一次：任一侧失败即失败，两侧都通过才算通过，消息注明 old 或 new
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261222-44448019b7ba84ef" title="corpus 比较只用输出的 value 与真值容差，uncertain=true 不判失败，只在事实行中标出；mm² 按 1 µm² 量子换算为整数后比较" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-44448019b7ba84ef">
+
+### corpus 比较只用输出的 value 与真值容差，uncertain=true 不判失败，只在事实行中标出；mm² 按 1 µm² 量子换算为整数后比较
+
+corpus 比较只用输出的 value 与真值容差，uncertain=true 不判失败，只在事实行中标出；mm² 按 1 µm² 量子换算为整数后比较
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261222-5aac70dd515370fc" title="known-defects.tsv 格式不变，board 列可写 board id 或 pair id；l1:inspect 的可豁免检查名同样适用于版本对，不新增 diff 类豁免" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-5aac70dd515370fc" status="deprecated" superseded-by="S-20261224-0dec85e4dbe17239">
+
+### known-defects.tsv 格式不变，board 列可写 board id 或 pair id；l1:inspect 的可豁免检查名同样适用于版本对，不新增 diff 类豁免
+
+known-defects.tsv 格式不变，board 列可写 board id 或 pair id；l1:inspect 的可豁免检查名同样适用于版本对，不新增 diff 类豁免
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-7276b6b17dda719c" title="corpus L2 取值为 null、not_applicable 或前置条件不满足时，一律记为该 fact 失败，不得当作 0 或跳过；命令因不可豁免的 L1 失败而无输出时仍为 unavailable，不可登记" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-7276b6b17dda719c">
+
+### corpus L2 取值为 null、not_applicable 或前置条件不满足时，一律记为该 fact 失败，不得当作 0 或跳过；命令因不可豁免的 L1 失败而无输出时仍为 unavailable，不可登记
+
+corpus L2 取值为 null、not_applicable 或前置条件不满足时，一律记为该 fact 失败，不得当作 0 或跳过；命令因不可豁免的 L1 失败而无输出时仍为 unavailable，不可登记
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-9f2404a4aabb2daf" title="corpus 的 min_annular_ring 取 annular_ring.plated 与 unknown_plating 的较小值；任一类为 null 时视为无值，not_applicable 的一类忽略，两类都 not_appl" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-9f2404a4aabb2daf">
+
+### corpus 的 min_annular_ring 取 annular_ring.plated 与 unknown_plating 的较小值；任一类为 null 时视为无值，not_applicable 的一类忽略，两类都 not_appl
+
+corpus 的 min_annular_ring 取 annular_ring.plated 与 unknown_plating 的较小值；任一类为 null 时视为无值，not_applicable 的一类忽略，两类都 not_applicable 时视为无值
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261222-bc444860c668b96b" title="corpus 事实映射仍用 Rust 常量表，并在 Pointer / Len 之外增加按层、环宽、钻孔、XOR、板框差值取值的变体；不引入路径语法或数据文件" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-bc444860c668b96b" supersedes="S-20261221-f96215eabbc0625d">
+
+### corpus 事实映射仍用 Rust 常量表，并在 Pointer / Len 之外增加按层、环宽、钻孔、XOR、板框差值取值的变体；不引入路径语法或数据文件
+
+corpus 事实映射仍用 Rust 常量表，并在 Pointer / Len 之外增加按层、环宽、钻孔、XOR、板框差值取值的变体；不引入路径语法或数据文件
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261222-f35953515665fe1f" title="manifest 的 [pair_facts] 与 [[pairs]] 必填且非空，pair_facts 与测试的 PAIR_FACTS 双向一致且 unit 相同；board id 与 pair id 不得相同；不满足即 L0 失败" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-f35953515665fe1f">
+
+### manifest 的 [pair_facts] 与 [[pairs]] 必填且非空，pair_facts 与测试的 PAIR_FACTS 双向一致且 unit 相同；board id 与 pair id 不得相同；不满足即 L0 失败
+
+manifest 的 [pair_facts] 与 [[pairs]] 必填且非空，pair_facts 与测试的 PAIR_FACTS 双向一致且 unit 相同；board id 与 pair id 不得相同；不满足即 L0 失败
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-1b00a3f190779c44" title="Allegro 内层名中只有两种数字可作层号：分段的字母串恰为 L、LY、LYR、LAY、LAYER、ART 时紧邻其后的数字，或分段恰为字母串加两位补零数字；其余数字可能是电压或编号，一律忽略" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-1b00a3f190779c44">
+
+### Allegro 内层名中只有两种数字可作层号：分段的字母串恰为 L、LY、LYR、LAY、LAYER、ART 时紧邻其后的数字，或分段恰为字母串加两位补零数字；其余数字可能是电压或编号，一律忽略
+
+Allegro 内层名中只有两种数字可作层号：分段的字母串恰为 L、LY、LYR、LAY、LAYER、ART 时紧邻其后的数字，或分段恰为字母串加两位补零数字；其余数字可能是电压或编号，一律忽略
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-26bde545017b4183" title="叠层闭合检查与 DesignSpark 板框推断必须共用同一个“可能有没检查到的铜”的判断" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-26bde545017b4183">
+
+### 叠层闭合检查与 DesignSpark 板框推断必须共用同一个“可能有没检查到的铜”的判断
+
+叠层闭合检查与 DesignSpark 板框推断必须共用同一个“可能有没检查到的铜”的判断
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-3c4288478ca250f5" title="混有其他内容的 Allegro 板框底片角色为 other，不得作板框，也不得列入 Profile:NP 建议" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-3c4288478ca250f5">
+
+### 混有其他内容的 Allegro 板框底片角色为 other，不得作板框，也不得列入 Profile:NP 建议
+
+混有其他内容的 Allegro 板框底片角色为 other，不得作板框，也不得列入 Profile:NP 建议
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-44720c1f945f6dda" title="X2 属性的尾随空格只在解释 FileFunction 与 FilePolarity 时容忍，属性原文保持不变" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-44720c1f945f6dda">
+
+### X2 属性的尾随空格只在解释 FileFunction 与 FilePolarity 时容忍，属性原文保持不变
+
+X2 属性的尾随空格只在解释 FileFunction 与 FilePolarity 时容忍，属性原文保持不变
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-5d4a89f3385719eb" title="无法识别的文件只按扩展名与文件名规则判断是否可能为铜层，不以主干与铜层相同为判据：PADS 会随层文件输出同名报告" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-5d4a89f3385719eb">
+
+### 无法识别的文件只按扩展名与文件名规则判断是否可能为铜层，不以主干与铜层相同为判据：PADS 会随层文件输出同名报告
+
+无法识别的文件只按扩展名与文件名规则判断是否可能为铜层，不以主干与铜层相同为判据：PADS 会随层文件输出同名报告
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-62425b064eeb2fc6" title="Allegro 内层名的前缀写法与两位写法各自独立求顺序，不混用，顺序全部相同才给出序号；没有前缀写法的顺序且名字中另有数字时为 null" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-62425b064eeb2fc6">
+
+### Allegro 内层名的前缀写法与两位写法各自独立求顺序，不混用，顺序全部相同才给出序号；没有前缀写法的顺序且名字中另有数字时为 null
+
+Allegro 内层名的前缀写法与两位写法各自独立求顺序，不混用，顺序全部相同才给出序号；没有前缀写法的顺序且名字中另有数字时为 null
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-a85aec1b3899c1fa" title="GM&lt;n&gt; 板框推断要求全部铜层可测；DesignSpark Board Outline 可跳过不可测铜层，但至少一层通过，且诊断必须列出未检查的层" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-a85aec1b3899c1fa">
+
+### GM<n> 板框推断要求全部铜层可测；DesignSpark Board Outline 可跳过不可测铜层，但至少一层通过，且诊断必须列出未检查的层
+
+GM<n> 板框推断要求全部铜层可测；DesignSpark Board Outline 可跳过不可测铜层，但至少一层通过，且诊断必须列出未检查的层
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-ba50996be791d7c1" title="文件头认定板框时，文件名 GM&lt;n&gt; 的 Other 与之相容；其他同级矛盾仍阻断" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-ba50996be791d7c1">
+
+### 文件头认定板框时，文件名 GM<n> 的 Other 与之相容；其他同级矛盾仍阻断
+
+文件头认定板框时，文件名 GM<n> 的 Other 与之相容；其他同级矛盾仍阻断
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-c6b3cd963ea640d9" title="叠层本来可知且有铜层由 g04_metadata 或 Weak 文件名决定时，只要存在角色未知的 Gerber 层或未成为层的 .art/.pho 输入，就阻断叠层与 copper_layer_count" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-c6b3cd963ea640d9">
+
+### 叠层本来可知且有铜层由 g04_metadata 或 Weak 文件名决定时，只要存在角色未知的 Gerber 层或未成为层的 .art/.pho 输入，就阻断叠层与 copper_layer_count
+
+叠层本来可知且有铜层由 g04_metadata 或 Weak 文件名决定时，只要存在角色未知的 Gerber 层或未成为层的 .art/.pho 输入，就阻断叠层与 copper_layer_count
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-cb18384dcd876f3c" title="板框推断成功时，必须删除该文件已输出的 layer_role_unknown" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-cb18384dcd876f3c">
+
+### 板框推断成功时，必须删除该文件已输出的 layer_role_unknown
+
+板框推断成功时，必须删除该文件已输出的 layer_role_unknown
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-dd917e786ad173cd" title="PADS 先由文件头确认生成器，再按文件名明确词判定，来源 naming_rule、confidence 为 low；同一侧有多个铜层文件时都不采用" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-dd917e786ad173cd">
+
+### PADS 先由文件头确认生成器，再按文件名明确词判定，来源 naming_rule、confidence 为 low；同一侧有多个铜层文件时都不采用
+
+PADS 先由文件头确认生成器，再按文件名明确词判定，来源 naming_rule、confidence 为 low；同一侧有多个铜层文件时都不采用
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-e1210259b4ac322e" title="G04 文件头原文（Layout Name、Film Name、CLASS/SUBCLASS）不得进入任何输出，只输出静态规则名、静态原因与位置" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-e1210259b4ac322e">
+
+### G04 文件头原文（Layout Name、Film Name、CLASS/SUBCLASS）不得进入任何输出，只输出静态规则名、静态原因与位置
+
+G04 文件头原文（Layout Name、Film Name、CLASS/SUBCLASS）不得进入任何输出，只输出静态规则名、静态原因与位置
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-e1374a52555d77ee" title="叠层闭合检查中，因内容重复被丢弃的 .pho 若按 PADS 规则为非铜层，不算未识别的铜层" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-e1374a52555d77ee">
+
+### 叠层闭合检查中，因内容重复被丢弃的 .pho 若按 PADS 规则为非铜层，不算未识别的铜层
+
+叠层闭合检查中，因内容重复被丢弃的 .pho 若按 PADS 规则为非铜层，不算未识别的铜层
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-e569aae2f9ad08d2" title="Allegro 按识别记录的 CLASS/SUBCLASS 判定，来源 g04_metadata，与 Exact 文件名规则同级；内层序号只在全板只有一种顺序时给出" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-e569aae2f9ad08d2">
+
+### Allegro 按识别记录的 CLASS/SUBCLASS 判定，来源 g04_metadata，与 Exact 文件名规则同级；内层序号只在全板只有一种顺序时给出
+
+Allegro 按识别记录的 CLASS/SUBCLASS 判定，来源 g04_metadata，与 Exact 文件名规则同级；内层序号只在全板只有一种顺序时给出
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-f51e122e981f955d" title="内层 copper_index 只有在内层名数字恰为 2..n-1 的唯一排列时给出，否则全板内层为 null" sourceRef="session:20261223-ralph-layer-id-allegro-pads-dsp:KDC-f51e122e981f955d">
+
+### 内层 copper_index 只有在内层名数字恰为 2..n-1 的唯一排列时给出，否则全板内层为 null
+
+内层 copper_index 只有在内层名数字恰为 2..n-1 的唯一排列时给出，否则全板内层为 null
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-0633795a2aa744ae" title="Excellon 测试夹具一律在 fixtures/handwritten/excellon 手写仿写，不复制语料文件内容；新增夹具须同步 MANIFEST.tsv 与夹具数量断言。Allegro 的 ;FILE / ;DESIGN 注释值" sourceRef="session:20261223-ralph-excellon-completion:KDC-0633795a2aa744ae">
+
+### Excellon 测试夹具一律在 fixtures/handwritten/excellon 手写仿写，不复制语料文件内容；新增夹具须同步 MANIFEST.tsv 与夹具数量断言。Allegro 的 ;FILE / ;DESIGN 注释值
+
+Excellon 测试夹具一律在 fixtures/handwritten/excellon 手写仿写，不复制语料文件内容；新增夹具须同步 MANIFEST.tsv 与夹具数量断言。Allegro 的 ;FILE / ;DESIGN 注释值不提取，也不回显到任何输出。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-06ab476fd956f42f" title="等待 PR CI 时，gh pr checks --watch 遇到 GraphQL 网络错误（unexpected EOF）会以 exit 1 提前退出，这不是 CI 结果；应改用容忍网络错误的轮询，以最后一次完整的 gh pr chec" sourceRef="session:20261223-ralph-excellon-completion:KDC-06ab476fd956f42f">
+
+### 等待 PR CI 时，gh pr checks --watch 遇到 GraphQL 网络错误（unexpected EOF）会以 exit 1 提前退出，这不是 CI 结果；应改用容忍网络错误的轮询，以最后一次完整的 gh pr chec
+
+等待 PR CI 时，gh pr checks --watch 遇到 GraphQL 网络错误（unexpected EOF）会以 exit 1 提前退出，这不是 CI 结果；应改用容忍网络错误的轮询，以最后一次完整的 gh pr checks 输出为准。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-09d8ed8b838b59ea" title="几何印证（rerank 的 inside_outline 证据）与 DesignSpark 刀具字段宽度只能影响 Excellon 候选的置信度与 recommended，不得填 chosen；chosen 只来自格式声明、裁定认可的满位豁" sourceRef="session:20261223-ralph-excellon-completion:KDC-09d8ed8b838b59ea">
+
+### 几何印证（rerank 的 inside_outline 证据）与 DesignSpark 刀具字段宽度只能影响 Excellon 候选的置信度与 recommended，不得填 chosen；chosen 只来自格式声明、裁定认可的满位豁
+
+几何印证（rerank 的 inside_outline 证据）与 DesignSpark 刀具字段宽度只能影响 Excellon 候选的置信度与 recommended，不得填 chosen；chosen 只来自格式声明、裁定认可的满位豁免或用户覆盖。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-0a02263925bda1d8" title="Excellon 满位豁免（D-1）另有两个前提：文件中不得有任何 decimal（小数点格式）声明；任何含 X 或 Y 后跟数字、又无法解析的行（不论行首前缀，如 G81、G05、R02X）都按无法解析的坐标行记为 undecodable" sourceRef="session:20261223-ralph-excellon-completion:KDC-0a02263925bda1d8">
+
+### Excellon 满位豁免（D-1）另有两个前提：文件中不得有任何 decimal（小数点格式）声明；任何含 X 或 Y 后跟数字、又无法解析的行（不论行首前缀，如 G81、G05、R02X）都按无法解析的坐标行记为 undecodable
+
+Excellon 满位豁免（D-1）另有两个前提：文件中不得有任何 decimal（小数点格式）声明；任何含 X 或 Y 后跟数字、又无法解析的行（不论行首前缀，如 G81、G05、R02X）都按无法解析的坐标行记为 undecodable，从而阻止豁免。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-0ec90a42ddf3fd80" title="Excellon 满位豁免（D-1）的零省略 provenance 只有在零省略既没有文件声明、也没有用户覆盖时才写成 “not declared; full width”；用户覆盖了零省略时，来源必须是 UserOverride。" sourceRef="session:20261223-ralph-excellon-completion:KDC-0ec90a42ddf3fd80">
+
+### Excellon 满位豁免（D-1）的零省略 provenance 只有在零省略既没有文件声明、也没有用户覆盖时才写成 “not declared; full width”；用户覆盖了零省略时，来源必须是 UserOverride。
+
+Excellon 满位豁免（D-1）的零省略 provenance 只有在零省略既没有文件声明、也没有用户覆盖时才写成 “not declared; full width”；用户覆盖了零省略时，来源必须是 UserOverride。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-252b09f76735a170" title="drill_plating 覆盖产生的 excellon_override_applied 按被替换线索的来源决定措辞：只要有一条被替换线索的来源是声明（Source::is_format_declaration() 为 true），消息与" sourceRef="session:20261223-ralph-excellon-completion:KDC-252b09f76735a170">
+
+### drill_plating 覆盖产生的 excellon_override_applied 按被替换线索的来源决定措辞：只要有一条被替换线索的来源是声明（Source::is_format_declaration() 为 true），消息与
+
+drill_plating 覆盖产生的 excellon_override_applied 按被替换线索的来源决定措辞：只要有一条被替换线索的来源是声明（Source::is_format_declaration() 为 true），消息与位置逐字保持“replaces the plating declared in the file”；全部是推断来源时写“replaces the plating inferred from the file”。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-299f0bc10a591dad" title="Excellon R&lt;n&gt; 的“不钻孔”判定只针对可能移动当前位置或可能钻孔的行：带 X/Y 的 A/I/J 钻孔行，以及含带数字 X/Y 字的无法解析行；不带 X/Y 的单独 A/I/J 等未知命令不改变位置，其后的 R 照常从上一个孔展" sourceRef="session:20261223-ralph-excellon-completion:KDC-299f0bc10a591dad">
+
+### Excellon R<n> 的“不钻孔”判定只针对可能移动当前位置或可能钻孔的行：带 X/Y 的 A/I/J 钻孔行，以及含带数字 X/Y 字的无法解析行；不带 X/Y 的单独 A/I/J 等未知命令不改变位置，其后的 R 照常从上一个孔展
+
+Excellon R<n> 的“不钻孔”判定只针对可能移动当前位置或可能钻孔的行：带 X/Y 的 A/I/J 钻孔行，以及含带数字 X/Y 字的无法解析行；不带 X/Y 的单独 A/I/J 等未知命令不改变位置，其后的 R 照常从上一个孔展开。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-40e16205679251c5" title="Excellon R&lt;n&gt; 只在上一条落刀语句真正钻出孔（或是已展开的 R）时展开；钻孔模式下带 A/I/J 的行、含带数字 X/Y 字但无法解析的坐标行在语句序列中都记为“不钻孔”，其后的 R&lt;n&gt; 不展开，孔数标 untrusted，孔" sourceRef="session:20261223-ralph-excellon-completion:KDC-40e16205679251c5">
+
+### Excellon R<n> 只在上一条落刀语句真正钻出孔（或是已展开的 R）时展开；钻孔模式下带 A/I/J 的行、含带数字 X/Y 字但无法解析的坐标行在语句序列中都记为“不钻孔”，其后的 R<n> 不展开，孔数标 untrusted，孔
+
+Excellon R<n> 只在上一条落刀语句真正钻出孔（或是已展开的 R）时展开；钻孔模式下带 A/I/J 的行、含带数字 X/Y 字但无法解析的坐标行在语句序列中都记为“不钻孔”，其后的 R<n> 不展开，孔数标 untrusted，孔位不输出。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-4764f80dc3d33678" title="上限、阈值类的边界测试用字面值构造输入和期望（如 1_999_999 / 2_000_000），不引用被测常量，否则修改常量的变异体会存活。" sourceRef="session:20261223-ralph-excellon-completion:KDC-4764f80dc3d33678">
+
+### 上限、阈值类的边界测试用字面值构造输入和期望（如 1_999_999 / 2_000_000），不引用被测常量，否则修改常量的变异体会存活。
+
+上限、阈值类的边界测试用字面值构造输入和期望（如 1_999_999 / 2_000_000），不引用被测常量，否则修改常量的变异体会存活。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-5d5fb6e88ee19c19" title="Allegro Holesize 注释按严格文法识别（T 前缀可选），列入格式声明白名单，来源为 GeneratorComment（allegro:Holesize）。它只声明对应刀具的孔径（MILS 按 0.001 inch，MM 按 m" sourceRef="session:20261223-ralph-excellon-completion:KDC-5d5fb6e88ee19c19">
+
+### Allegro Holesize 注释按严格文法识别（T 前缀可选），列入格式声明白名单，来源为 GeneratorComment（allegro:Holesize）。它只声明对应刀具的孔径（MILS 按 0.001 inch，MM 按 m
+
+Allegro Holesize 注释按严格文法识别（T 前缀可选），列入格式声明白名单，来源为 GeneratorComment（allegro:Holesize）。它只声明对应刀具的孔径（MILS 按 0.001 inch，MM 按 mm）与镀铜属性，不作为坐标单位，也不提供零省略或位数。与 M48 的 C 孔径换算为 nm 后不一致，或同一刀具的两条 Holesize 互相不一致时，报 excellon_tool_diameter_conflict（Error）并阻断该刀具孔径，双方不设优先级；该比较只在格式已确定、可以解码时进行。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-5f8a1e63b16d759e" title="测试累积型布尔标志（flag |= cond，或循环内按“任一条满足”累积）时，必须有满足条件的元素排在不满足条件的元素之前的用例，否则把 |= 改成 = 的变异体会存活。" sourceRef="session:20261223-ralph-excellon-completion:KDC-5f8a1e63b16d759e">
+
+### 测试累积型布尔标志（flag |= cond，或循环内按“任一条满足”累积）时，必须有满足条件的元素排在不满足条件的元素之前的用例，否则把 |= 改成 = 的变异体会存活。
+
+测试累积型布尔标志（flag |= cond，或循环内按“任一条满足”累积）时，必须有满足条件的元素排在不满足条件的元素之前的用例，否则把 |= 改成 = 的变异体会存活。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-64be952908d864b3" title="Excellon R&lt;n&gt; 在以下情况一律不展开并保持 untrusted：位于任何 M48 头段内（包括文件中途重新进入的头段）、n=0、X 与 Y 都缺、文件内尚无钻孔、上一条几何语句是 G85 或路由。" sourceRef="session:20261223-ralph-excellon-completion:KDC-64be952908d864b3">
+
+### Excellon R<n> 在以下情况一律不展开并保持 untrusted：位于任何 M48 头段内（包括文件中途重新进入的头段）、n=0、X 与 Y 都缺、文件内尚无钻孔、上一条几何语句是 G85 或路由。
+
+Excellon R<n> 在以下情况一律不展开并保持 untrusted：位于任何 M48 头段内（包括文件中途重新进入的头段）、n=0、X 与 Y 都缺、文件内尚无钻孔、上一条几何语句是 G85 或路由。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-745a95de77f2839f" title="Excellon 刀具的 Holesize 派生孔径与 M48 C 定义分开存放：definition、unit、diameter_text 只表示 C 定义并保留文件单位原文；Holesize 孔径存在独立字段，诊断消息用 nm 与 Ho" sourceRef="session:20261223-ralph-excellon-completion:KDC-745a95de77f2839f">
+
+### Excellon 刀具的 Holesize 派生孔径与 M48 C 定义分开存放：definition、unit、diameter_text 只表示 C 定义并保留文件单位原文；Holesize 孔径存在独立字段，诊断消息用 nm 与 Ho
+
+Excellon 刀具的 Holesize 派生孔径与 M48 C 定义分开存放：definition、unit、diameter_text 只表示 C 定义并保留文件单位原文；Holesize 孔径存在独立字段，诊断消息用 nm 与 Holesize 序号表述，不得合成或显示虚构的 C 值。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-7b37457fd0a1d9cb" title="Allegro Holesize 注释的严格文法只在 excellon::holesize::parse 一处实现，header（孔径、镀铜声明，M00 分段归属）与 sniff（无 M48 头识别）都调用它，不另写正则或宽松匹配；snif" sourceRef="session:20261223-ralph-excellon-completion:KDC-7b37457fd0a1d9cb">
+
+### Allegro Holesize 注释的严格文法只在 excellon::holesize::parse 一处实现，header（孔径、镀铜声明，M00 分段归属）与 sniff（无 M48 头识别）都调用它，不另写正则或宽松匹配；snif
+
+Allegro Holesize 注释的严格文法只在 excellon::holesize::parse 一处实现，header（孔径、镀铜声明，M00 分段归属）与 sniff（无 M48 头识别）都调用它，不另写正则或宽松匹配；sniff 判为 Excellon 还要求文件中至少有一行完整的坐标对。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-9593ffecf5aa7a98" title="D4 例外（满位豁免）：Excellon 文件的单位与位数各自只有一个已接受的文件声明值，任何格式分量都没有冲突，零省略未声明，所有需要按格式解码的无小数点、非全 0 坐标数字串（孔坐标、R 增量、G00–G03 的 X/Y 与 A/I/J" sourceRef="session:20261223-ralph-excellon-completion:KDC-9593ffecf5aa7a98">
+
+### D4 例外（满位豁免）：Excellon 文件的单位与位数各自只有一个已接受的文件声明值，任何格式分量都没有冲突，零省略未声明，所有需要按格式解码的无小数点、非全 0 坐标数字串（孔坐标、R 增量、G00–G03 的 X/Y 与 A/I/J
+
+D4 例外（满位豁免）：Excellon 文件的单位与位数各自只有一个已接受的文件声明值，任何格式分量都没有冲突，零省略未声明，所有需要按格式解码的无小数点、非全 0 坐标数字串（孔坐标、R 增量、G00–G03 的 X/Y 与 A/I/J、G85 两端）都恰为 整数位 + 小数位 位，并且没有无法解析的坐标数字串或坐标行时，格式视为已确定并按 TZ 解码。provenance 中零省略一项写“未声明；满位，零省略不影响任何取值”，不得写成 LZ/TZ 声明，也不报 excellon_format_undeclared。只有文件声明的单位与位数能触发该豁免，用户覆盖给出的不能；任一条件不满足时格式保持 Blocked 并附候选。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-9dcf7b242510a756" title="无选刀的 Allegro 钻孔文件按 M00 分段推断刀具。同时满足以下条件时，第 n 段归第 n 条 Holesize（有 T 前缀时用其刀号），来源标为推断（allegro:Holesize+M00），并给出 Info 诊断 excel" sourceRef="session:20261223-ralph-excellon-completion:KDC-9dcf7b242510a756">
+
+### 无选刀的 Allegro 钻孔文件按 M00 分段推断刀具。同时满足以下条件时，第 n 段归第 n 条 Holesize（有 T 前缀时用其刀号），来源标为推断（allegro:Holesize+M00），并给出 Info 诊断 excel
+
+无选刀的 Allegro 钻孔文件按 M00 分段推断刀具。同时满足以下条件时，第 n 段归第 n 条 Holesize（有 T 前缀时用其刀号），来源标为推断（allegro:Holesize+M00），并给出 Info 诊断 excellon_tools_inferred_from_sections：文件中没有任何 T 选刀；Holesize 序号连续为 1..k；含孔的 M00 分段恰为 k 段；每段孔数（含 R 展开）都等于对应 Quantity。任一条件不满足，或出现 T 前缀混用或重复、无前缀 Holesize 与 T<n>C 定义并存、存在 G85 槽或 M15 路由时，维持 excellon_tool_change_missing（Ambiguous），并附按顺序归属的低置信度、不推荐候选及失败原因。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-9ea6f81a1162a7f6" title="Excellon M00 分段归属（D-3）的预计数诊断中只要出现 excellon_hit_count_untrusted 或 excellon_slot_unsupported，分段孔数就不能用来核对 Quantity，必须维持 exc" sourceRef="session:20261223-ralph-excellon-completion:KDC-9ea6f81a1162a7f6">
+
+### Excellon M00 分段归属（D-3）的预计数诊断中只要出现 excellon_hit_count_untrusted 或 excellon_slot_unsupported，分段孔数就不能用来核对 Quantity，必须维持 exc
+
+Excellon M00 分段归属（D-3）的预计数诊断中只要出现 excellon_hit_count_untrusted 或 excellon_slot_unsupported，分段孔数就不能用来核对 Quantity，必须维持 excellon_tool_change_missing 并为每条这类诊断给出失败原因。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-a873b17ccbf7e3f7" title="M00 分段推断的镀铜与守卫失败证据以 Source::GeometryEvidence（序列化为 geometry_evidence）为来源，作为非声明来源可接受：该变体在项目中已承载位数分布等非几何的内容分析证据；不新增 Source " sourceRef="session:20261223-ralph-excellon-completion:KDC-a873b17ccbf7e3f7">
+
+### M00 分段推断的镀铜与守卫失败证据以 Source::GeometryEvidence（序列化为 geometry_evidence）为来源，作为非声明来源可接受：该变体在项目中已承载位数分布等非几何的内容分析证据；不新增 Source 
+
+M00 分段推断的镀铜与守卫失败证据以 Source::GeometryEvidence（序列化为 geometry_evidence）为来源，作为非声明来源可接受：该变体在项目中已承载位数分布等非几何的内容分析证据；不新增 Source 变体，若下游需要区分推断机制，再在 inspect tools[] 追加 plating_detail 或新增变体。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-ae21e053160ea250" title="在同一工作树里先 cargo build --release -p copperlens、再跑 cargo test --release -p copperlens --features corpus-validation，后者会把 tar" sourceRef="session:20261223-ralph-excellon-completion:KDC-ae21e053160ea250">
+
+### 在同一工作树里先 cargo build --release -p copperlens、再跑 cargo test --release -p copperlens --features corpus-validation，后者会把 tar
+
+在同一工作树里先 cargo build --release -p copperlens、再跑 cargo test --release -p copperlens --features corpus-validation，后者会把 target/release/copperlens 换成带该 feature 的构建；语料对照用的二进制必须在门禁前复制出来，或在门禁后重新 build 并核对 sha256。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-ae429bf6a9eb15ed" title="Excellon 满位豁免（D-1）只检查实际按格式解码的数字串；M02 图案偏移、非零 G93、钻孔固定循环与 M48 头段内 R 的数字串从不解码、所在文件孔位被阻断，因此不计入 DigitStats；将来实现这些命令时，必须同时把它们" sourceRef="session:20261223-ralph-excellon-completion:KDC-ae429bf6a9eb15ed">
+
+### Excellon 满位豁免（D-1）只检查实际按格式解码的数字串；M02 图案偏移、非零 G93、钻孔固定循环与 M48 头段内 R 的数字串从不解码、所在文件孔位被阻断，因此不计入 DigitStats；将来实现这些命令时，必须同时把它们
+
+Excellon 满位豁免（D-1）只检查实际按格式解码的数字串；M02 图案偏移、非零 G93、钻孔固定循环与 M48 头段内 R 的数字串从不解码、所在文件孔位被阻断，因此不计入 DigitStats；将来实现这些命令时，必须同时把它们的数字串计入 DigitStats。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-bb166fe50082ea13" title="Excellon R&lt;n&gt; 重复码展开必须先用 checked 运算对孔数预算计费再分配内存（对候选读法重跑同样适用）；超限时只阻断 hits 并给出明确诊断，不得靠 catch_unwind 兜底。" sourceRef="session:20261223-ralph-excellon-completion:KDC-bb166fe50082ea13">
+
+### Excellon R<n> 重复码展开必须先用 checked 运算对孔数预算计费再分配内存（对候选读法重跑同样适用）；超限时只阻断 hits 并给出明确诊断，不得靠 catch_unwind 兜底。
+
+Excellon R<n> 重复码展开必须先用 checked 运算对孔数预算计费再分配内存（对候选读法重跑同样适用）；超限时只阻断 hits 并给出明确诊断，不得靠 catch_unwind 兜底。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-c6e6874abfacadf5" title="不带 T 前缀的 Allegro Holesize 只在 M00 分段归属成立时才对应 tool；文件自己选刀时（T&lt;n&gt;，或体中内联的 T&lt;n&gt;C…）不得把 Holesize 序号当刀号来取孔径或镀铜，体中内联定义同样算选刀，会使 M00" sourceRef="session:20261223-ralph-excellon-completion:KDC-c6e6874abfacadf5">
+
+### 不带 T 前缀的 Allegro Holesize 只在 M00 分段归属成立时才对应 tool；文件自己选刀时（T<n>，或体中内联的 T<n>C…）不得把 Holesize 序号当刀号来取孔径或镀铜，体中内联定义同样算选刀，会使 M00
+
+不带 T 前缀的 Allegro Holesize 只在 M00 分段归属成立时才对应 tool；文件自己选刀时（T<n>，或体中内联的 T<n>C…）不得把 Holesize 序号当刀号来取孔径或镀铜，体中内联定义同样算选刀，会使 M00 分段归属不成立。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-23" sid="S-20261223-c8f3dd55b8905a89" title="Excellon R&lt;n&gt; 展开后的孔数与坐标格式无关：格式未定时 counts_trusted 仍可为 true，孔位、孔径等依赖格式的字段继续 Blocked。" sourceRef="session:20261223-ralph-excellon-completion:KDC-c8f3dd55b8905a89">
+
+### Excellon R<n> 展开后的孔数与坐标格式无关：格式未定时 counts_trusted 仍可为 true，孔位、孔径等依赖格式的字段继续 Blocked。
+
+Excellon R<n> 展开后的孔数与坐标格式无关：格式未定时 counts_trusted 仍可为 true，孔位、孔径等依赖格式的字段继续 Blocked。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-ce89492ecb401926" title="gh pr checks 把 conclusion=cancelled 的 job 显示为 fail；记录 CI 结果前须用 gh api repos/&lt;owner&gt;/&lt;repo&gt;/actions/jobs/&lt;id&gt; 查看 runner_n" sourceRef="session:20261223-ralph-excellon-completion:KDC-ce89492ecb401926">
+
+### gh pr checks 把 conclusion=cancelled 的 job 显示为 fail；记录 CI 结果前须用 gh api repos/<owner>/<repo>/actions/jobs/<id> 查看 runner_n
+
+gh pr checks 把 conclusion=cancelled 的 job 显示为 fail；记录 CI 结果前须用 gh api repos/<owner>/<repo>/actions/jobs/<id> 查看 runner_name、steps 与 annotation，区分 runner 未分配等基础设施原因和代码失败。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-cfcd7f49f4f66afe" title="Excellon“形如坐标的无法解析行”判定不区分字母大小写，字母与数值之间允许 ASCII 空白，X / Y / R / G 规则相同；以 R 开头的行只有跳过空白后紧接数字时才算坐标行或重复行，R,T、R,C、R,H 和单独的 R 不算" sourceRef="session:20261223-ralph-excellon-completion:KDC-cfcd7f49f4f66afe">
+
+### Excellon“形如坐标的无法解析行”判定不区分字母大小写，字母与数值之间允许 ASCII 空白，X / Y / R / G 规则相同；以 R 开头的行只有跳过空白后紧接数字时才算坐标行或重复行，R,T、R,C、R,H 和单独的 R 不算
+
+Excellon“形如坐标的无法解析行”判定不区分字母大小写，字母与数值之间允许 ASCII 空白，X / Y / R / G 规则相同；以 R 开头的行只有跳过空白后紧接数字时才算坐标行或重复行，R,T、R,C、R,H 和单独的 R 不算，不阻止满位豁免，也不改变“R before any hole”诊断。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-e470ad9d0aaf2b27" title="Excellon 位数证据：只有当所有需按格式解码的无小数点、非全 0 数字串都满位时，“最长位数 = 整数位 + 小数位”才算支持证据；否则该项为中性，只保留“总位数 ≥ 最长位数”的过滤。TZ 读法只按小数位比较、LZ 读法只按整数位比" sourceRef="session:20261223-ralph-excellon-completion:KDC-e470ad9d0aaf2b27">
+
+### Excellon 位数证据：只有当所有需按格式解码的无小数点、非全 0 数字串都满位时，“最长位数 = 整数位 + 小数位”才算支持证据；否则该项为中性，只保留“总位数 ≥ 最长位数”的过滤。TZ 读法只按小数位比较、LZ 读法只按整数位比
+
+Excellon 位数证据：只有当所有需按格式解码的无小数点、非全 0 数字串都满位时，“最长位数 = 整数位 + 小数位”才算支持证据；否则该项为中性，只保留“总位数 ≥ 最长位数”的过滤。TZ 读法只按小数位比较、LZ 读法只按整数位比较，取值完全相同的候选合并为一个；候选表必须覆盖语料实测读法（含 metric 2:5 的 TZ 与 LZ）。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-23" sid="S-20261223-f5ce6c7df768e05f" title="变异体必须在可以编译的前提下被测试杀死才算数；编译失败（包括 -D warnings 下的 unused_mut）不算杀死，要改用可编译的等价变异。" sourceRef="session:20261223-ralph-excellon-completion:KDC-f5ce6c7df768e05f">
+
+### 变异体必须在可以编译的前提下被测试杀死才算数；编译失败（包括 -D warnings 下的 unused_mut）不算杀死，要改用可编译的等价变异。
+
+变异体必须在可以编译的前提下被测试杀死才算数；编译失败（包括 -D warnings 下的 unused_mut）不算杀死，要改用可编译的等价变异。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-24" sid="S-20261223-1a32386cfc4e0d29" title="由推理得出、而非文件逐字声明的值（如 M00 分段归属的镀铜、分段守卫证据），来源必须是非声明来源（Source::is_format_declaration() 为 false），不得复用 GeneratorComment；文件逐字给出的" sourceRef="session:20261223-ralph-excellon-completion:KDC-1a32386cfc4e0d29">
+
+### 由推理得出、而非文件逐字声明的值（如 M00 分段归属的镀铜、分段守卫证据），来源必须是非声明来源（Source::is_format_declaration() 为 false），不得复用 GeneratorComment；文件逐字给出的
+
+由推理得出、而非文件逐字声明的值（如 M00 分段归属的镀铜、分段守卫证据），来源必须是非声明来源（Source::is_format_declaration() 为 false），不得复用 GeneratorComment；文件逐字给出的 Holesize 声明仍为 GeneratorComment（allegro:Holesize）。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261222-1e813ec32e71e6c8" title="GM&lt;n&gt; 推断要求所有 gbrjob 均可解析且都未声明 SizeX 或 SizeY；GM1 沿用原 job_has_size 条件" sourceRef="session:20261222-ralph-inferred-outline:KDC-1e813ec32e71e6c8">
+
+### GM<n> 推断要求所有 gbrjob 均可解析且都未声明 SizeX 或 SizeY；GM1 沿用原 job_has_size 条件
+
+GM<n> 推断要求所有 gbrjob 均可解析且都未声明 SizeX 或 SizeY；GM1 沿用原 job_has_size 条件
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261222-7e61f759cc72eab3" title="推断板框的 finding 以 basis.edge_source=inferred 标记，仅在推断时写入，不增加 CheckEntry 字段" sourceRef="session:20261222-ralph-inferred-outline:KDC-7e61f759cc72eab3">
+
+### 推断板框的 finding 以 basis.edge_source=inferred 标记，仅在推断时写入，不增加 CheckEntry 字段
+
+推断板框的 finding 以 basis.edge_source=inferred 标记，仅在推断时写入，不增加 CheckEntry 字段
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-24" sid="S-20261221-8088004846102de4" title="corpus_validation 的 L0 在 .git/HEAD 等于 pin 之后、读取 manifest/truth/meta/board.zip 之前，必须确认缓存工作树干净：git -C &lt;cache&gt; status --por" sourceRef="session:20261221-ralph-corpus-validation:KDC-8088004846102de4">
+
+### corpus_validation 的 L0 在 .git/HEAD 等于 pin 之后、读取 manifest/truth/meta/board.zip 之前，必须确认缓存工作树干净：git -C <cache> status --por
+
+corpus_validation 的 L0 在 .git/HEAD 等于 pin 之后、读取 manifest/truth/meta/board.zip 之前，必须确认缓存工作树干净：git -C <cache> status --porcelain --untracked-files=all 无输出（与 fetch-corpus.sh 的 is_clean 同判据）；不干净即不可豁免的 L0 失败，消息须提示先运行 scripts/fixtures/fetch-corpus.sh
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261221-3e4409c3a0610b02" title="子进程超时：stdout/stderr 重定向到每次运行的临时目录文件，try_wait 轮询，单次 300 s，超时就 kill 并回收进程" sourceRef="session:20261221-ralph-corpus-validation:KDC-3e4409c3a0610b02">
+
+### 子进程超时：stdout/stderr 重定向到每次运行的临时目录文件，try_wait 轮询，单次 300 s，超时就 kill 并回收进程
+
+子进程超时：stdout/stderr 重定向到每次运行的临时目录文件，try_wait 轮询，单次 300 s，超时就 kill 并回收进程
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261222-8558ab0de22a7fa9" title="版本对的 L1 为 diff 与新旧两版 inspect 各运行 3 次；diff 的 status 只作度量" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-8558ab0de22a7fa9">
+
+### 版本对的 L1 为 diff 与新旧两版 inspect 各运行 3 次；diff 的 status 只作度量
+
+版本对的 L1 为 diff 与新旧两版 inspect 各运行 3 次；diff 的 status 只作度量
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261222-4ddf2675ee68e089" title="CORPUS-XFAIL 行末打印本次实际原因（| actual: &lt;原因&gt;），L1 与 fact 登记都适用" sourceRef="session:20261222-ralph-corpus-pin-e3333dc:KDC-4ddf2675ee68e089">
+
+### CORPUS-XFAIL 行末打印本次实际原因（| actual: <原因>），L1 与 fact 登记都适用
+
+CORPUS-XFAIL 行末打印本次实际原因（| actual: <原因>），L1 与 fact 登记都适用
+
+</spec-entry>
+
+
+<spec-entry category="arch" keywords="decision,excellon,d4" date="2026-12-24" sid="S-20261224-w3t4" title="D4（PR #16 修订）：只有 Excellon、无 Gerber 印证时沿用有 Gerber 时的规则；格式 chosen 只来自格式声明、D-1 满位豁免或用户覆盖，D-2 Holesize 白名单不声明坐标格式" sourceRef="PR #16" supersedes="S-20261216-1a3e656a4cf54f7f">
+
+### D4（PR #16 修订）：只有 Excellon、无 Gerber 印证时沿用有 Gerber 时的规则；格式 chosen 只来自格式声明、D-1 满位豁免或用户覆盖，D-2 Holesize 白名单不声明坐标格式
+
+D4：上传包只有 Excellon、没有 Gerber 可作几何印证时，沿用有 Gerber 时的规则。没有标准声明（M48 头 / X2 / XNC 属性）也没有白名单生成器注释时，chosen=null，单位 / 零省略 / 位数相关字段为 Blocked，附排序候选与消歧参数；缺少几何印证只降低 confidence，不允许其他证据填 chosen（关闭 ISS-20261216-001）。
+
+PR #16 裁定补充：
+- D-1 满位豁免：文件声明的单位与位数各自唯一、无冲突，零省略未声明，且所有需按格式解码的数字串都恰为满位时，格式视为已确定，按 TZ 解码，零省略来源写 not declared; full width，不报 excellon_format_undeclared。这是本条之外唯一允许不靠格式声明确定格式的途径；用户覆盖给出的单位或位数不触发豁免。条件与排除项见 S-20261223-9593ffecf5aa7a98、S-20261223-0a02263925bda1d8。
+- D-2 Holesize 白名单：Allegro ;Holesize 注释按严格文法列入白名单生成器注释（GeneratorComment，allegro:Holesize），只声明对应刀具的孔径与镀铜，不声明单位、零省略或位数，不能使坐标格式确定；见 S-20261223-5d5fb6e88ee19c19。
+- 格式的 chosen 只来自格式声明、D-1 满位豁免或用户覆盖（S-20261223-09d8ed8b838b59ea）。
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-0dec85e4dbe17239" title="known-defects.tsv 为 5 列 board、check、issue、reason、observed。observed 是登记时的失败指纹，逐字节比较：有值不符写 value=&lt;serde_json 紧凑值&gt;（面积为 um² " sourceRef="session:20261224-ralph-corpus-pin-4058ea2:KDC-0dec85e4dbe17239" supersedes="S-20261222-be7c0dfd92e40e90,S-20261222-5aac70dd515370fc">
+
+### known-defects.tsv 为 5 列 board、check、issue、reason、observed。observed 是登记时的失败指纹，逐字节比较：有值不符写 value=<serde_json 紧凑值>（面积为 um² 
+
+known-defects.tsv 为 5 列 board、check、issue、reason、observed。observed 是登记时的失败指纹，逐字节比较：有值不符写 value=<serde_json 紧凑值>（面积为 um² 整数）；无值写原因原文，blocked 末尾附诊断 code 集合；L1 写失败消息原文；连续空白压成一个空格。登记且指纹相等才是 xfail，指纹不等即失败；登记项通过为 xpass 失败，stale 与 unevaluated 仍失败。有值不符因此可以登记。只有可登记的失败在行末打印 | observed: <指纹>，timeout、panic 等不可豁免的失败不打印。check 词表不变；board 列可写 board id 或 pair id；l1:inspect 的可豁免名同样适用于版本对；不新增 diff 类豁免。本条取代 S-20261222-be7c0dfd92e40e90 与 S-20261222-5aac70dd515370fc
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-f6cb9fe6e7353c52" title="corpus 事实的值为 null（blocked）时，单板与版本对的全部事实都在消息末尾附阻断它的诊断 code：按产品登记 affected_outputs 的输出名匹配（* 恰配一段），并展开消息中 see &lt;id&gt;, &lt;id&gt; 引用" sourceRef="session:20261224-ralph-corpus-pin-4058ea2:KDC-f6cb9fe6e7353c52">
+
+### corpus 事实的值为 null（blocked）时，单板与版本对的全部事实都在消息末尾附阻断它的诊断 code：按产品登记 affected_outputs 的输出名匹配（* 恰配一段），并展开消息中 see <id>, <id> 引用
+
+corpus 事实的值为 null（blocked）时，单板与版本对的全部事实都在消息末尾附阻断它的诊断 code：按产品登记 affected_outputs 的输出名匹配（* 恰配一段），并展开消息中 see <id>, <id> 引用的 code，去重升序，不看 severity。只查板级输出名会漏：有层的 role 未定时铜层数为 null，诊断只登记在 layer:<path>/role；Profile 层几何或图元被阻断时板框为 null，诊断只登记在该层的 geometry、items。guard、missing、not_applicable、type 不附 code
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-2bddfdd3a658725a" title="批量登记 known-defects 时，observed 由空表运行的 CORPUS-FAIL 行机械生成，不手抄；写入前须与独立于测试代码算出的预期表逐字节比对，不同就停止登记并查明原因" sourceRef="session:20261224-ralph-corpus-pin-4058ea2:KDC-2bddfdd3a658725a">
+
+### 批量登记 known-defects 时，observed 由空表运行的 CORPUS-FAIL 行机械生成，不手抄；写入前须与独立于测试代码算出的预期表逐字节比对，不同就停止登记并查明原因
+
+批量登记 known-defects 时，observed 由空表运行的 CORPUS-FAIL 行机械生成，不手抄；写入前须与独立于测试代码算出的预期表逐字节比对，不同就停止登记并查明原因
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-24" sid="S-20261224-76d077f38a9498da" title="corpus FACTS 只能取 copperlens 输出 JSON 中的字段；输出里没有可按 manifest 定义取值的量时（例如只计 G85 的 total_slots），不得在测试里解析板文件重算，应登记口径差异 issue，等产" sourceRef="session:20261224-ralph-corpus-pin-4058ea2:KDC-76d077f38a9498da">
+
+### corpus FACTS 只能取 copperlens 输出 JSON 中的字段；输出里没有可按 manifest 定义取值的量时（例如只计 G85 的 total_slots），不得在测试里解析板文件重算，应登记口径差异 issue，等产
+
+corpus FACTS 只能取 copperlens 输出 JSON 中的字段；输出里没有可按 manifest 定义取值的量时（例如只计 G85 的 total_slots），不得在测试里解析板文件重算，应登记口径差异 issue，等产品输出可区分的字段
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-a6d7fac5e6e94152" title="DipTrace 内层编号集合为 {1..k} 时序号为 n+1；为 {2..k+1} 且 k 为偶数时序号为 n；k 为奇数时可能是从 1 编号而缺 .g1，序号为 null" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-a6d7fac5e6e94152">
+
+### DipTrace 内层编号集合为 {1..k} 时序号为 n+1；为 {2..k+1} 且 k 为偶数时序号为 n；k 为奇数时可能是从 1 编号而缺 .g1，序号为 null
+
+DipTrace 内层编号集合为 {1..k} 时序号为 n+1；为 {2..k+1} 且 k 为偶数时序号为 n；k 为奇数时可能是从 1 编号而缺 .g1，序号为 null
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-24" sid="S-20261224-23c021b899bfef68" title="DipTrace 内层只有在没有未识别或对不上的可能铜层、恰有一个顶层铜与一个底层铜、内层全部带 diptrace:G&lt;n&gt; 声明、编号集合能确定且与其他来源的序号一致时才编号；任一条不成立时，没有其他来源序号的内层都为 null" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-23c021b899bfef68">
+
+### DipTrace 内层只有在没有未识别或对不上的可能铜层、恰有一个顶层铜与一个底层铜、内层全部带 diptrace:G<n> 声明、编号集合能确定且与其他来源的序号一致时才编号；任一条不成立时，没有其他来源序号的内层都为 null
+
+DipTrace 内层只有在没有未识别或对不上的可能铜层、恰有一个顶层铜与一个底层铜、内层全部带 diptrace:G<n> 声明、编号集合能确定且与其他来源的序号一致时才编号；任一条不成立时，没有其他来源序号的内层都为 null
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,constraint" date="2026-12-24" sid="S-20261224-75e9c6ab6d26596a" title="由整包推断的 DipTrace 内层序号必须在层识别与板框推断之后、求叠层顺序之前给出，并以各层的最终角色判断，不得只看文件名" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-75e9c6ab6d26596a">
+
+### 由整包推断的 DipTrace 内层序号必须在层识别与板框推断之后、求叠层顺序之前给出，并以各层的最终角色判断，不得只看文件名
+
+由整包推断的 DipTrace 内层序号必须在层识别与板框推断之后、求叠层顺序之前给出，并以各层的最终角色判断，不得只看文件名
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-1e8ac6b2efca1443" title="DipTrace 的 G&lt;n&gt; 文件不采用文件名规则给出的内层铜声明，其他角色的文件名声明照常参与" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-1e8ac6b2efca1443">
+
+### DipTrace 的 G<n> 文件不采用文件名规则给出的内层铜声明，其他角色的文件名声明照常参与
+
+DipTrace 的 G<n> 文件不采用文件名规则给出的内层铜声明，其他角色的文件名声明照常参与
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261222-8f00b626572af259" title="存在角色为 Unknown 的 Gerber 层或角色被阻断的层时，不推断 GM&lt;n&gt; 板框" sourceRef="session:20261222-ralph-inferred-outline:KDC-8f00b626572af259">
+
+### 存在角色为 Unknown 的 Gerber 层或角色被阻断的层时，不推断 GM<n> 板框
+
+存在角色为 Unknown 的 Gerber 层或角色被阻断的层时，不推断 GM<n> 板框
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-117b2d98009f9ad8" title="有角色被阻断的 Gerber 层时不给 DipTrace 内层编号，因为它可能是内层铜；角色被阻断的钻孔文件不影响编号" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-117b2d98009f9ad8">
+
+### 有角色被阻断的 Gerber 层时不给 DipTrace 内层编号，因为它可能是内层铜；角色被阻断的钻孔文件不影响编号
+
+有角色被阻断的 Gerber 层时不给 DipTrace 内层编号，因为它可能是内层铜；角色被阻断的钻孔文件不影响编号
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-362f1c3022c52e06" title="需要整包判断的内层编号以一次 load_board 的全部输入为范围，不按目录划分" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-362f1c3022c52e06">
+
+### 需要整包判断的内层编号以一次 load_board 的全部输入为范围，不按目录划分
+
+需要整包判断的内层编号以一次 load_board 的全部输入为范围，不按目录划分
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-67451cc8a3c4f634" title="DipTrace 的 G&lt;n&gt; 声明来源为 naming_rule、detail 为 diptrace:G&lt;n&gt;、强度为 Weak，因此受叠层闭合检查约束" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-67451cc8a3c4f634">
+
+### DipTrace 的 G<n> 声明来源为 naming_rule、detail 为 diptrace:G<n>、强度为 Weak，因此受叠层闭合检查约束
+
+DipTrace 的 G<n> 声明来源为 naming_rule、detail 为 diptrace:G<n>、强度为 Weak，因此受叠层闭合检查约束
+
+</spec-entry>
+
+<spec-entry category="arch" keywords="session-knowledge,decision" date="2026-12-24" sid="S-20261224-c62febaa2bf156ff" title="DipTrace 内层因叠层可能不全而没有编号时，除缺序号的诊断外，另报一条 layer_stackup_order_unknown 指出可能是铜层的文件或对不上的 gbrjob；其他厂商在叠层已阻断时不重复报" sourceRef="session:20261224-ralph-diptrace-inner-index:KDC-c62febaa2bf156ff">
+
+### DipTrace 内层因叠层可能不全而没有编号时，除缺序号的诊断外，另报一条 layer_stackup_order_unknown 指出可能是铜层的文件或对不上的 gbrjob；其他厂商在叠层已阻断时不重复报
+
+DipTrace 内层因叠层可能不全而没有编号时，除缺序号的诊断外，另报一条 layer_stackup_order_unknown 指出可能是铜层的文件或对不上的 gbrjob；其他厂商在叠层已阻断时不重复报
 
 </spec-entry>

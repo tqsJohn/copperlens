@@ -2,3 +2,19 @@
 /spikes/target/
 /tools/clippy-ban-probe/target/
 /fixtures/external/.cache/
+
+# Maestro 运行产物（specs/、knowhow/、research/、project.md 等知识文件照常跟踪）
+/.workflow/issues/
+/.workflow/kg/
+/.workflow/sessions/
+/.workflow/tmp/
+/.workflow/specs/.backups/
+/.workflow/specs/.hit-log.jsonl
+/.workflow/search-cache.json
+/.workflow/search-daemon.json
+/.workflow/spec-analytics.jsonl
+/.workflow/wiki-index.json
+/.workflow/wiki-index-publisher.lock
+
+# Claude Code 本地配置与 worktree
+/.claude/
