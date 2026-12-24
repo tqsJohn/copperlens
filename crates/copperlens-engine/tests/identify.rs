@@ -438,7 +438,7 @@ fn same_tier_disagreement_blocks_role() {
     let diag = &diags[0];
     assert_eq!(diag.id, id("layer_role_ambiguous@top.gbr:0"));
     assert_eq!(diag.severity, Severity::Ambiguous);
-    assert_eq!(diag.affected_outputs, ["layer:top.gbr/role"]);
+    assert_eq!(diag.affected_outputs, ["layer:top.gbr/role", COPPER_COUNT]);
     assert_eq!(diag.chosen, None);
     assert_eq!(diag.candidates.len(), 2);
     assert!(diag.candidates.iter().all(|c| !c.recommended));
@@ -645,12 +645,45 @@ fn stack_order_inner_without_index_blocked() {
     );
 }
 
+/// 两个及以上铜层的序号必须依次为 1..=n；底层没有序号时不核对，只有一个铜层时没有可核对的。
+#[test]
+fn stack_order_numbers_must_match_positions() {
+    let top = || layer(LayerRole::CopperTop, Some(1));
+    let inner = |index| layer(LayerRole::CopperInner, Some(index));
+    let bottom = |index| layer(LayerRole::CopperBottom, index);
+
+    let paths = ["t.gbr", "i.gbr", "b.gbr"];
+    let (order, diags) = stack_order(&[top(), inner(3), bottom(None)], &paths, None);
+    assert_eq!(codes(&diags), ["layer_stackup_order_unknown"]);
+    let diag = &diags[0];
+    assert_eq!(order, ResultValue::Blocked(vec![diag.id.clone()]));
+    assert_eq!(span_paths(diag), ["i.gbr"]);
+    assert_eq!(diag.affected_outputs, [STACKUP, COPPER_COUNT]);
+    assert_eq!(
+        diag.message,
+        "copper stack order is unknown: the layer numbers do not match the 3 identified copper \
+         layers: i.gbr is numbered L3, expected L2; add the missing layers or declare every copper \
+         layer with layer_role"
+    );
+
+    for layers in [
+        vec![top(), bottom(Some(2))],
+        vec![top(), inner(2), bottom(None)],
+        vec![inner(2)],
+        vec![bottom(Some(4))],
+    ] {
+        let (order, diags) = stack_order(&layers, &paths[..layers.len()], None);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(order, ResultValue::Known((0..layers.len()).collect()));
+    }
+}
+
 #[test]
 fn job_layer_count_mismatch_warning() {
     let layers = [
         layer(LayerRole::CopperTop, Some(1)),
         layer(LayerRole::SoldermaskTop, None),
-        layer(LayerRole::CopperBottom, Some(4)),
+        layer(LayerRole::CopperBottom, Some(2)),
     ];
     let paths = ["top.gbr", "mask.gbr", "bot.gbr"];
     let (order, diags) = stack_order(&layers, &paths, Some(4));

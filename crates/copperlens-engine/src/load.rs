@@ -22,10 +22,12 @@
 //! 8. 仍没有 Profile 层时，唯一的 Altium GM<n>（n ≥ 2）经几何证明闭合并包住全部铜后推断为板框
 //!    （[`crate::outline_infer`]；晚于步骤 7，推断的板框不作钻孔格式的证据；没有成为层的文件与 job
 //!    的声明表明可能有没检查到的铜或板框时不推断）；DesignSpark 的 Board Outline 文件同样推断，此时
-//!    去掉它已有的 layer_role_unknown。然后求叠层顺序；铜层取自文件头或弱文件名规则时，还要求没有角色
-//!    未知的 Gerber 层，没有成为层的文件与 job 的声明也没有表明可能有没检查到的铜
-//!    （`identify::open_stack_diag`）。这一条成立时才给 DipTrace 的内层编号
-//!    （`identify::number_diptrace_layers`），在求叠层顺序之前；
+//!    去掉它已有的 layer_role_unknown。然后求叠层顺序，还要求没有角色未知的 Gerber 层，没有成为层的文件与
+//!    job 的声明也没有表明可能有没检查到的铜（`identify::open_stack_diag`）。铜层都不是取自 Allegro 文件头
+//!    或弱文件名规则时有两条例外：底层声明的序号等于铜层数时不检查，文件名表明不是铜层的文件不算。求叠层
+//!    顺序之前，没有遗漏时给 DipTrace 的内层编号（`identify::number_diptrace_layers`），并换算 Eagle 的
+//!    内层序号（`identify::number_eagle_layers`）；之后去掉由文件名推出而与位置不符的内层序号
+//!    （`identify::drop_misnumbered`）；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -273,10 +275,12 @@ pub fn load_board(
     if open_stack.is_none() {
         identify::number_diptrace_layers(&mut layers);
     }
+    identify::number_eagle_layers(&mut layers);
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (mut stack_order, mut stack_diags) =
         identify::stack_order(&identities, &layer_paths, job_layer_number);
+    identify::drop_misnumbered(&mut layers);
     // 叠层已阻断时不再报；DipTrace 的内层例外：没有编号正是因为可能有遗漏的铜层，要指出是哪些文件
     let reported = stack_order.is_blocked() && !identify::has_diptrace_inner(&layers);
     if let Some(diag) = open_stack.filter(|_| !reported) {
@@ -706,7 +710,7 @@ fn jobs_with_unseen_copper<'a>(
 
 /// 没有成为层、可能是铜层的文件：
 ///
-/// - 无法识别的文件（含它们的重复拷贝）与跳过的符号链接，扩展名与某个 Gerber 层相同，或为 .art / .pho，
+/// - 无法识别的文件（含它们的重复拷贝）与跳过的符号链接，扩展名与某个 Gerber 层相同，或为 .art / .pho / .gbr，
 ///   或按文件名规则是铜层（[`names_copper`]）；
 /// - 内容与某个 Gerber 层相同而被丢弃的文件，不限扩展名：空层的内容可以完全相同，层只写在文件名里。
 ///   没有遗漏铜层的除外（[`is_settled_copy`]）。
@@ -726,7 +730,7 @@ fn unseen_copper_files<'a>(
             .filter(|l| matches!(l.content, LayerContent::Gerber(_)))
     };
     let mut extensions: BTreeSet<String> = gerber_layers().map(|l| extension(&l.path)).collect();
-    extensions.extend(["art", "pho"].map(str::to_owned));
+    extensions.extend(["art", "pho", "gbr"].map(str::to_owned));
     let unrecognized = files
         .iter()
         .filter(|f| f.format.is_none())

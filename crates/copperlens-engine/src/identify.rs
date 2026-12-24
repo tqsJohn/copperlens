@@ -17,8 +17,11 @@
 //! Allegro、PADS 与 DipTrace 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明
 //! 一起传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。有
 //! DipTrace 的声明时不用文件名规则给出的内层铜（[`naming_claims`]），它的内层在全部层识别之后才编号
-//! （[`number_diptrace_layers`]）；文件名表明其他用途时仍按下述优先级处理。这类来源的铜层没有工具声明的
-//! 总数可核对，另由 [`open_stack_diag`] 检查全部输入是否都已识别，以及 gbrjob 声明的铜层是否都在。
+//! （[`number_diptrace_layers`]）；文件名表明其他用途时仍按下述优先级处理。Eagle 的 ly<n> 也要看整包，由
+//! [`number_eagle_layers`] 换算成叠层序号。
+//!
+//! 不论铜层来自哪个来源，都由 [`open_stack_diag`] 检查输入是否都已识别，以及 gbrjob 声明的铜层是否都在；
+//! Allegro 文件头与弱文件名规则给出的铜层没有例外。
 //!
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
@@ -55,7 +58,8 @@ use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
 use copperlens_naming::allegro::MIXED_OUTLINE_RULE;
 use copperlens_naming::{
-    classify, diptrace, mechanical_layer, outline_fallback, NamingMatch, Strength, Vendor,
+    classify, diptrace, eagle, mechanical_layer, names_non_copper, outline_fallback, NamingMatch,
+    Strength, Vendor,
 };
 
 /// 消歧参数名。
@@ -225,8 +229,9 @@ pub fn identify_layers_with_job(
 /// unknown），同一位置按 path 字节序。paths 与 layers 一一对应。
 ///
 /// 内层铜缺 copper_index，或两个及以上铜层占据同一位置（顶层 / 底层各只有一个，内层按
-/// 序号，PITFALLS Z3）时为 Blocked，并出 layer_stackup_order_unknown。job_layer_number 与
-/// 识别出的铜层数不一致时出 layer_job_layer_count_mismatch（不阻断）。
+/// 序号，PITFALLS Z3）时为 Blocked，并出 layer_stackup_order_unknown。有两个及以上铜层时，缺少顶层或
+/// 底层、序号与从顶到底的位置不符也是如此；没有序号的底层不核对，只有一个铜层时不检查。job_layer_number
+/// 与识别出的铜层数不一致时出 layer_job_layer_count_mismatch（不阻断）。
 pub fn stack_order(
     layers: &[LayerIdentity],
     paths: &[&str],
@@ -256,15 +261,34 @@ pub fn stack_order(
         .flatten()
         .copied()
         .collect();
-    let blocked = !missing_index.is_empty() || !duplicated.is_empty();
-    if blocked {
-        diags.push(stackup_diag(&missing_index, &duplicated));
-    }
-
     let copper_count = layers
         .iter()
         .filter(|layer| layer.role.known().is_some_and(|role| role.is_copper()))
         .count();
+    let mut blocked = !missing_index.is_empty() || !duplicated.is_empty();
+    if blocked {
+        diags.push(stackup_diag(&missing_index, &duplicated));
+    } else if copper_count >= 2 {
+        let missing_sides: Vec<&str> = [
+            (LayerRole::CopperTop, "the top copper layer"),
+            (LayerRole::CopperBottom, "the bottom copper layer"),
+        ]
+        .into_iter()
+        .filter(|&(role, _)| !positions.contains_key(&(role, None)))
+        .map(|(_, name)| name)
+        .collect();
+        let misnumbered = misnumbered(layers);
+        blocked = !missing_sides.is_empty() || !misnumbered.is_empty();
+        if blocked {
+            diags.push(incomplete_diag(
+                paths,
+                copper_count,
+                &misnumbered,
+                &missing_sides,
+            ));
+        }
+    }
+
     if let Some(declared) = job_layer_number {
         if usize::try_from(declared).ok() != Some(copper_count) {
             diags.push(Diagnostic::new(
@@ -292,6 +316,50 @@ pub fn stack_order(
         ResultValue::Known(order)
     };
     (order, diags)
+}
+
+/// 序号与位置不符的铜层：(layers 的下标, 序号, 应有的序号)，从顶到底。两个及以上铜层从顶到底必须依次为 1..=n，
+/// 没有顶层时从 2 起。没有序号的底层（文件名规则）不核对。只有一个铜层（单层板或单个文件）时没有可核对的，
+/// 内层缺序号与位置重复另行阻断，都为空。
+fn misnumbered<'a>(layers: impl IntoIterator<Item = &'a LayerIdentity>) -> Vec<(usize, u32, u32)> {
+    // 键的次序就是从顶到底的次序
+    let mut copper = BTreeMap::new();
+    for (i, layer) in layers.into_iter().enumerate() {
+        let Some(&role) = layer.role.known().filter(|r| r.is_copper()) else {
+            continue;
+        };
+        let key = position_key(role, layer.copper_index);
+        if key.is_none() || copper.insert(key, (i, layer.copper_index)).is_some() {
+            return Vec::new();
+        }
+    }
+    if copper.len() < 2 {
+        return Vec::new();
+    }
+    let has_top = copper.contains_key(&Some((LayerRole::CopperTop, None)));
+    let first = if has_top { 1 } else { 2 };
+    copper
+        .into_values()
+        .zip(first..)
+        .filter_map(|((i, index), expected)| Some((i, index?, expected)))
+        .filter(|&(_, index, expected)| index != expected)
+        .collect()
+}
+
+/// 序号与位置不符时，由文件名推出的内层序号不可信（`G<n>` 从 1 还是从 2 起编号因工具而异），改为没有序号；
+/// X2、gbrjob 等声明的序号保留原值。
+pub(crate) fn drop_misnumbered(layers: &mut [BoardLayer]) {
+    if misnumbered(layers.iter().map(|l| &l.identity)).is_empty() {
+        return;
+    }
+    for layer in layers {
+        let identity = &mut layer.identity;
+        if identity.role == ResultValue::Known(LayerRole::CopperInner)
+            && identity.source == Some(Source::NamingRule)
+        {
+            identity.copper_index = None;
+        }
+    }
 }
 
 /// 判定一层。需要阻断时 role 先填空的 Blocked，由调用方在分配诊断 id 后补上。
@@ -730,7 +798,7 @@ fn ambiguous_diag(path: &str, claims: &[RoleClaim], decisive_tier: u8) -> Diagno
             ),
         )
         .with_span(file_span(path))
-        .blocking([role_output(path)]),
+        .blocking([role_output(path), COPPER_COUNT_OUTPUT.to_owned()]),
         path,
         claims,
         candidates,
@@ -994,9 +1062,51 @@ fn stackup_diag(missing_index: &[&str], duplicated: &[&str]) -> Diagnostic {
         .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT])
 }
 
-/// 叠层闭合检查：有铜层的角色取自 Allegro 文件头或弱文件名规则，而输入中还有角色未知的 Gerber 层，没有
-/// 成为层、可能是铜的文件 unseen，或声明的铜层与识别出的对不上的 gbrjob jobs 时，识别出的铜层可能不全：
-/// 返回阻断叠层与铜层数的 layer_stackup_order_unknown。铜层都由 X2、gbrjob 等声明时不检查。
+/// 序号与位置不符（misnumbered），或缺少顶层铜、底层铜（missing_sides）。
+fn incomplete_diag(
+    paths: &[&str],
+    copper_count: usize,
+    misnumbered: &[(usize, u32, u32)],
+    missing_sides: &[&str],
+) -> Diagnostic {
+    let mut reasons = Vec::new();
+    if !misnumbered.is_empty() {
+        let listed: Vec<String> = misnumbered
+            .iter()
+            .map(|&(i, index, expected)| {
+                format!("{} is numbered L{index}, expected L{expected}", paths[i])
+            })
+            .collect();
+        reasons.push(format!(
+            "the layer numbers do not match the {copper_count} identified copper layers: {}",
+            listed.join("; ")
+        ));
+    }
+    if !missing_sides.is_empty() {
+        reasons.push(format!(
+            "no file is identified as {}",
+            missing_sides.join(" or ")
+        ));
+    }
+    let message = format!(
+        "copper stack order is unknown: {}; add the missing layers or declare every copper layer \
+         with layer_role",
+        reasons.join("; ")
+    );
+    misnumbered
+        .iter()
+        .fold(
+            Diagnostic::new(LayerCode::StackupOrderUnknown, message),
+            |diag, &(i, ..)| diag.with_span(file_span(paths[i])),
+        )
+        .blocking([STACKUP_OUTPUT, COPPER_COUNT_OUTPUT])
+}
+
+/// 叠层闭合检查：输入中还有角色未知的 Gerber 层，没有成为层、可能是铜的文件 unseen，或声明的铜层与识别出的
+/// 对不上的 gbrjob jobs 时，识别出的铜层可能不全：返回阻断叠层与铜层数的 layer_stackup_order_unknown。
+///
+/// 铜层都由 X2、gbrjob 或确定的文件名规则等给出时：底层声明的序号等于铜层数且各层齐全的不检查，文件名表明不是
+/// 铜层的文件不算。有铜层取自 Allegro 文件头或弱文件名规则时没有这两条例外。
 ///
 /// DipTrace 的内层只在这里返回 None 时才编号（[`number_diptrace_layers`]）。
 pub(crate) fn open_stack_diag(
@@ -1004,25 +1114,38 @@ pub(crate) fn open_stack_diag(
     unseen: &[&str],
     jobs: &[&str],
 ) -> Option<Diagnostic> {
-    let mut copper = layers
+    let copper: Vec<&LayerIdentity> = layers
         .iter()
         .map(|l| &l.identity)
-        .filter(|i| i.role.known().is_some_and(|r| r.is_copper()));
-    let unconfirmed = copper.any(|i| match i.source {
+        .filter(|i| i.role.known().is_some_and(|r| r.is_copper()))
+        .collect();
+    let unconfirmed = copper.iter().any(|i| match i.source {
         Some(Source::G04Metadata) => true,
         Some(Source::NamingRule) => i.confidence == Confidence::Low,
         _ => false,
     });
-    if !unconfirmed {
+    if copper.is_empty() {
         return None;
     }
+    // 底层声明的序号就是铜层总数：与识别出的层数相同时没有遗漏（各层序号由 stack_order 核对）
+    let complete = !unconfirmed
+        && copper.iter().any(|i| {
+            i.role == ResultValue::Known(LayerRole::CopperBottom)
+                && i.copper_index
+                    .is_some_and(|n| usize::try_from(n) == Ok(copper.len()))
+        });
+    // 齐全时 gbrjob 与它不一致只报 layer_job_layer_count_mismatch
+    let jobs = if complete { &[] } else { jobs };
+    // 没有遗漏，或从文件名看是说明性的层
+    let settled = |path: &str| complete || !unconfirmed && names_non_copper(path);
     let unknown = layers.iter().filter(|l| {
         matches!(l.content, LayerContent::Gerber(_))
             && l.identity.role == ResultValue::Known(LayerRole::Unknown)
+            && !settled(&l.path)
     });
     let paths: BTreeSet<&str> = unknown
         .map(|l| l.path.as_str())
-        .chain(unseen.iter().copied())
+        .chain(unseen.iter().copied().filter(|path| !settled(path)))
         .collect();
     let paths: Vec<&str> = paths.into_iter().collect();
     let mut reasons = Vec::new();
@@ -1044,8 +1167,7 @@ pub(crate) fn open_stack_diag(
         return None;
     }
     let message = format!(
-        "copper stack order is unknown: the copper layers are identified only by Allegro file \
-         headers or PADS or DipTrace file names, and {}",
+        "copper stack order is unknown: some copper layers may not be identified: {}",
         reasons.join("; ")
     );
     Some(
@@ -1111,6 +1233,30 @@ pub(crate) fn number_diptrace_layers(layers: &mut [BoardLayer]) {
         let identity = &mut layer.identity;
         identity.copper_index = Some(index);
         for claim in identity.claims.iter_mut().filter(|c| is_diptrace_inner(c)) {
+            claim.copper_index = Some(index);
+        }
+    }
+}
+
+/// 内层都由 Eagle 的 ly<n> 识别时，把 Eagle 层号换算成叠层序号（[`eagle::inner_indices`]）。
+pub(crate) fn number_eagle_layers(layers: &mut [BoardLayer]) {
+    let mut inner: Vec<&mut BoardLayer> = layers
+        .iter_mut()
+        .filter(|l| l.identity.role == ResultValue::Known(LayerRole::CopperInner))
+        .collect();
+    let by_eagle = |l: &&mut BoardLayer| l.identity.detail.as_deref() == Some("eagle:ly<n>");
+    let paths: Vec<&str> = inner.iter().map(|l| l.path.as_str()).collect();
+    let Some(indices) = eagle::inner_indices(&paths).filter(|_| inner.iter().all(by_eagle)) else {
+        return;
+    };
+    for (layer, index) in inner.iter_mut().zip(indices) {
+        let identity = &mut layer.identity;
+        identity.copper_index = Some(index);
+        for claim in identity
+            .claims
+            .iter_mut()
+            .filter(|c| c.detail == "eagle:ly<n>")
+        {
             claim.copper_index = Some(index);
         }
     }

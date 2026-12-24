@@ -25,6 +25,12 @@ const EXTENSIONS: &[Rule] = &[
     Rule::exact("DRL", LayerRole::Drill).weak(),
 ];
 
+/// 不是铜层，但没有识别规则的扩展名：EasyEDA 的装配（GTA / GBA）、机械（GME / GML）、文档（GDL）、钻孔图
+/// （GDD）、自定义（GCL）与补强（GTSL / GBSL）层，Altium 不带编号的机械层（GM）。
+const NON_COPPER: [&str; 10] = [
+    "GTA", "GBA", "GME", "GML", "GDL", "GDD", "GCL", "GTSL", "GBSL", "GM",
+];
+
 /// 映射到 Other 的带编号扩展名：机械层 GM<n>、钻孔图 GD<n>、钻孔引导 GG<n>（n ≥ 1）。
 const NUMBERED_OTHER: [(&str, &str); 3] = [("GM", "GM<n>"), ("GD", "GD<n>"), ("GG", "GG<n>")];
 
@@ -52,6 +58,15 @@ pub(crate) fn outline_fallback(name: &str) -> Option<NamingMatch> {
 pub(crate) fn mechanical_layer(name: &str) -> Option<u32> {
     let (_, ext) = name.rsplit_once('.')?;
     numbered(ext, "GM", "").filter(|&n| n >= 1)
+}
+
+/// 扩展名在 [`NON_COPPER`] 中（ASCII 大小写不敏感）。
+pub(crate) fn is_non_copper(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        NON_COPPER
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ext))
+    })
 }
 
 /// 内层扩展名 G<n>（n = 1..=30，ASCII 大小写不敏感）的编号。

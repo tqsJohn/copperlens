@@ -6,8 +6,8 @@ use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
 use copperlens_naming::allegro::{inner_indices, inner_layer_name, mixed_outline};
 use copperlens_naming::{
-    board_outline, classify, classify_header, diptrace, mechanical_layer, outline_fallback,
-    HeaderMatch, NamingMatch, Strength, Vendor,
+    board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_non_copper,
+    outline_fallback, HeaderMatch, NamingMatch, Strength, Vendor,
 };
 
 fn found(
@@ -1065,6 +1065,77 @@ fn diptrace_inner_indices() {
             expected,
             "{paths:?}"
         );
+    }
+}
+
+/// Eagle 的层号从两端向中间使用：只有对称的集合能换算，与文件次序无关。
+#[test]
+fn eagle_inner_indices() {
+    let many: Vec<String> = (0..40).map(|i| format!("a{i}.ly2")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let all: Vec<String> = (2..=15).map(|i| format!("a.ly{i}")).collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let consecutive: Vec<u32> = (2..=15).collect();
+    let rows: [(&[&str], Option<&[u32]>); 11] = [
+        (&["dir/p.ly2", "p.LY15"], Some(&[2, 3])),
+        (&["p.ly15", "p.ly2"], Some(&[3, 2])),
+        (&["p.ly2", "p.ly3", "p.ly14", "p.ly15"], Some(&[2, 3, 4, 5])),
+        (&all, Some(&consecutive)),
+        (&["p.ly2", "p.ly3"], None),
+        (&["p.ly2", "p.ly3", "p.ly15"], None),
+        (&["p.ly3", "p.ly14"], None),
+        (&["p.ly2", "p.ly2"], None),
+        (&["p.ly2"], None),
+        (&["p.ly2", "p.g15"], None),
+        (&many, None),
+    ];
+    for (paths, expected) in rows {
+        let found = eagle::inner_indices(paths);
+        assert_eq!(found.as_deref(), expected, "{paths:?}");
+    }
+}
+
+/// 说明层的文件名不是铜层；铜层、板框与没有规则的文件名都不能这样断定。
+#[test]
+fn non_copper_names() {
+    for name in [
+        "b.GTS",
+        "b.gbp",
+        "b.GD1",
+        "b.GM2",
+        "b.GPT",
+        "p-B_Paste.gbr",
+        "p-Edge_Cuts.gml",
+        "dir/X.GTA",
+        "x.gba",
+        "x.GME",
+        "x.GML",
+        "x.GDL",
+        "x.GDD",
+        "x.GCL",
+        "x.GTSL",
+        "x.GBSL",
+        "x.GM",
+    ] {
+        assert!(names_non_copper(name), "{name}");
+    }
+    for name in [
+        "b.GTL",
+        "b.G1",
+        "b.GP1",
+        "p-In1_Cu.gbr",
+        "p-F_Cu.gml",
+        "p.ly2",
+        "b.GKO",
+        "b.txt",
+        "x.gbr",
+        "x.art",
+        "x.gl2",
+        "x.G2L",
+        "GML",
+        "",
+    ] {
+        assert!(!names_non_copper(name), "{name}");
     }
 }
 
