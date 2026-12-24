@@ -1215,6 +1215,7 @@ fn non_copper_names() {
         "b.G1",
         "b.GP1",
         "p-In1_Cu.gbr",
+        "p-In1_Cu.GTS",
         "p-F_Cu.gml",
         "p.ly2",
         "b.GKO",

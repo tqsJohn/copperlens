@@ -25,7 +25,7 @@
 //!    去掉它已有的 layer_role_unknown。然后求叠层顺序，还要求没有角色未知的 Gerber 层，没有成为层的文件与
 //!    job 的声明也没有表明可能有没检查到的铜（`identify::open_stack_diag`）。铜层都不是取自 Allegro 文件头
 //!    或弱文件名规则时有例外：底层声明的序号等于铜层数时不检查，文件名表明不是铜层的文件与
-//!    [`not_copper_files`] 不算。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
+//!    [`not_copper_files`] 不算；但文件名是铜层而文件头与之矛盾的底片总是算。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
 //!    （`identify::number_inner_layers`）；之后去掉由文件名推出而与位置不符的内层序号
 //!    （`identify::drop_misnumbered`）；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
@@ -283,8 +283,9 @@ pub fn load_board(
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (mut stack_order, mut stack_diags) =
         identify::stack_order(&identities, &layer_paths, job_layer_number);
+    // 在核对之后：诊断要写出原来的序号
     identify::drop_misnumbered(&mut layers);
-    // 叠层已阻断时不再报；须按整包编号的内层例外：没有编号正是因为可能有遗漏的铜层，要指出是哪些文件
+    // 叠层已阻断时不再报；有须按整包编号的声明时例外：没有编号可能正是因为有遗漏的铜层，要指出是哪些文件
     let reported = stack_order.is_blocked() && !identify::has_package_numbered_inner(&layers);
     if let Some(diag) = open_stack.filter(|_| !reported) {
         let mut ids = push_blocking(&mut stack_diags, diag);

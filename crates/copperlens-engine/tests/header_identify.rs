@@ -908,9 +908,9 @@ fn designspark_outline_with_settled_duplicates() {
     assert_eq!(copper_count(&out), 2);
 }
 
-/// 因文件头与文件名矛盾而不采用文件名时，layer_role_unknown 的说明。
-const NAME_CONTRADICTED: &str =
-    "the content stated in the file header does not match the file name";
+/// 因文件头与文件名矛盾或混有其他内容而不采用文件名时，layer_role_unknown 的说明。
+const NAME_CONTRADICTED: &str = "the file name is not used because the content stated in the file \
+     header contradicts it or is mixed with other content";
 
 /// 文件头与文件名矛盾：name 的角色未知，layer_role_unknown 的消息含 reason 与矛盾的说明，并指向文件头注释。
 fn assert_name_rejected(out: &Value, name: &str, reason: &str, row: &str) {
@@ -2262,7 +2262,16 @@ fn stack_stays_known_for_declared_copper() {
 #[test]
 fn stack_open_beside_declared_copper() {
     let top = || files([("Top Copper.gbr", x2("Copper,L1,Top", 1))]);
-    let rows: [(&str, Files, &[&str]); 9] = [
+    let rows: [(&str, Files, &[&str]); 10] = [
+        (
+            "top from an Allegro header",
+            files([
+                ("a.art", etch("TOP", 1)),
+                ("b.gbr", x2("Copper,L2,Bot", 2)),
+                ("u.gbr", plain(3)),
+            ]),
+            &["u.gbr"],
+        ),
         (
             "empty Bottom Copper.gbr",
             with(top(), [("Bottom Copper.gbr", String::new())]),
@@ -2394,14 +2403,20 @@ fn altium_stack_known_beside_library_and_dielectrics() {
     }
 }
 
-/// 反例：.2 / .3 有图元、可能被截断或为负片（没有图元的负片是整面铜），或扩展名不是纯数字时，仍可能是铜层；
+/// 反例：.2 / .3 有图元、几何不能确定、可能被截断或为负片（没有图元的负片是整面铜），或扩展名不是纯数字时，仍可能是铜层；
 /// 丢弃的拷贝按保留的那一层判断。
 #[test]
 fn stack_open_for_numbered_layers_with_copper() {
     let truncated = no_objects().replace("M02*\n", "");
     let negative = no_objects().replace("%LPD*%", "%IPNEG*%\n%LPD*%");
     let negative_x2 = gerber("%TF.FilePolarity,Negative*%\n", "");
-    let rows: [(&str, Files, &[&str]); 6] = [
+    let unknown_geometry = plain(3).replace("%FSLAX46Y46*%\n", "");
+    let rows: [(&str, Files, &[&str]); 7] = [
+        (
+            "geometry blocked",
+            files([("b.2", unknown_geometry)]),
+            &["b.2"],
+        ),
         (
             "with objects",
             files([("b.2", plain(3)), ("b.3", plain(4))]),

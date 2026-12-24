@@ -120,7 +120,7 @@ pub fn mechanical_layer(path: &str) -> Option<u32> {
     altium::mechanical_layer(basename(path))
 }
 
-/// 从文件名看不是铜层：Exact 规则都给出其他角色，或扩展名、旧版 KiCad 的层名是没有识别规则的说明层。只用于
+/// 从文件名看不是铜层：Exact 规则都给出其他角色，或扩展名、KiCad 的层名是没有识别规则的说明层。只用于
 /// 判断叠层是否可能不全，不给出角色。
 pub fn names_non_copper(path: &str) -> bool {
     let name = basename(path);

@@ -666,6 +666,20 @@ fn stack_order_numbers_must_match_positions() {
          layer with layer_role"
     );
 
+    // 逐层列举以 DIAG_OUTPUTS_LISTED_MAX 为上限
+    let layers: Vec<_> = [top()]
+        .into_iter()
+        .chain((3..104).map(inner))
+        .chain([bottom(None)])
+        .collect();
+    let names: Vec<String> = (0..layers.len()).map(|i| format!("l{i}.gbr")).collect();
+    let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (_, diags) = stack_order(&layers, &paths, None);
+    let message = &diags[0].message;
+    let last = "l100.gbr is numbered L102, expected L101; and 1 more; add the missing layers";
+    assert!(message.contains(last), "{message}");
+
+    let paths = ["t.gbr", "i.gbr", "b.gbr"];
     for layers in [
         vec![top(), bottom(Some(2))],
         vec![top(), inner(2), bottom(None)],

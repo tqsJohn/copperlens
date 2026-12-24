@@ -90,7 +90,8 @@ pub struct HeaderIssue {
     pub reason: &'static str,
     /// 相关的文件头注释。
     pub span: Span,
-    /// 文件名给出的角色能否采用（见 `copperlens_naming::allegro::allows_name`）；None 为文件头不写明内容。
+    /// 文件名给出的角色能否采用（见 `copperlens_naming::allegro::allows_name`）；None 为文件头不是
+    /// Allegro 的，或没有命中文件名规则。
     pub allows_name: Option<bool>,
     /// 底片混有板框与其他内容，不得建议声明为 Profile（见 `copperlens_naming::allegro::mixed_outline`）。
     pub mixed_outline: bool,
@@ -778,7 +779,8 @@ fn unknown_diag(
             let mut reason = issue.reason.to_owned();
             if contradicted {
                 reason.push_str(
-                    "; the content stated in the file header does not match the file name",
+                    "; the file name is not used because the content stated in the file header \
+                     contradicts it or is mixed with other content",
                 );
             }
             (
@@ -1120,12 +1122,16 @@ fn incomplete_diag(
 ) -> Diagnostic {
     let mut reasons = Vec::new();
     if !misnumbered.is_empty() {
-        let listed: Vec<String> = misnumbered
+        let mut listed: Vec<String> = misnumbered
             .iter()
+            .take(DIAG_OUTPUTS_LISTED_MAX)
             .map(|&(i, index, expected)| {
                 format!("{} is numbered L{index}, expected L{expected}", paths[i])
             })
             .collect();
+        if misnumbered.len() > listed.len() {
+            listed.push(format!("and {} more", misnumbered.len() - listed.len()));
+        }
         reasons.push(format!(
             "the layer numbers do not match the {copper_count} identified copper layers: {}",
             listed.join("; ")
@@ -1257,7 +1263,8 @@ pub(crate) fn has_package_numbered_inner(layers: &[BoardLayer]) -> bool {
 }
 
 /// 按最终角色给 [`INNER_RULES`] 的内层编号，序号同时写入各层中该规则的声明。调用方须先确认没有遗漏的铜层
-/// （[`open_stack_diag`] 为 None）。以下任一条不成立时都不编号，不给部分序号，叠层由 [`stack_order`] 阻断：
+/// （[`open_stack_diag`] 为 None）。以下任一条不成立时都不编号，不给部分序号，由 [`stack_order`]
+/// 按已有的序号核对：
 ///
 /// - 恰有一个顶层铜与一个底层铜，没有角色被阻断的 Gerber 层（它可能是铜）；
 /// - 内层都有同一条规则的声明，且该规则能推出序号；
