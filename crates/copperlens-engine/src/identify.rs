@@ -16,9 +16,9 @@
 //!
 //! Allegro、PADS 与 DipTrace 的声明由调用方从文件头得到（`crate::header_claims`），与 X2 / gbrjob 的声明
 //! 一起传入；生成器已确认但角色不能确定的文件传入 [`HeaderIssue`]，在 layer_role_unknown 中说明原因。有
-//! DipTrace 的声明时不用文件名规则（[`naming_claims`]），它的内层在全部层识别之后才编号
-//! （[`number_diptrace_layers`]）。这类来源的铜层没有工具声明的总数可核对，另由 [`open_stack_diag`] 检查
-//! 全部输入是否都已识别，以及 gbrjob 声明的铜层是否都在。
+//! DipTrace 的声明时不用文件名规则给出的内层铜（[`naming_claims`]），它的内层在全部层识别之后才编号
+//! （[`number_diptrace_layers`]）；文件名表明其他用途时仍按下述优先级处理。这类来源的铜层没有工具声明的
+//! 总数可核对，另由 [`open_stack_diag`] 检查全部输入是否都已识别，以及 gbrjob 声明的铜层是否都在。
 //!
 //! 最高层级（决定层）内的声明互不相容时阻断 role（layer_role_ambiguous）；决定层相容而
 //! 低层级不相容时采用决定层并报 layer_role_conflict，不做静默覆盖（PITFALLS G21）。
@@ -497,14 +497,13 @@ fn override_claims(
 }
 
 /// 文件名规则：Drill 规则只用于 Excellon，其余规则只用于 Gerber。
-/// 文件头已说明是 DipTrace 的 G<n> 时都不用：扩展名与主干都由用户填写，序号只由整包判断
-/// （[`number_diptrace_layers`]）。
+/// 文件头已说明是 DipTrace 的 G<n> 时不用其中的内层铜声明：扩展名与主干都由用户填写，内层序号只由整包判断
+/// （[`number_diptrace_layers`]）。文件名表明其他用途时仍按优先级处理。
 fn naming_claims(input: &IdentifyInput) -> Vec<RoleClaim> {
-    if input.claims.iter().any(is_diptrace_inner) {
-        return Vec::new();
-    }
+    let by_diptrace = input.claims.iter().any(is_diptrace_inner);
     classify(&input.path)
         .into_iter()
+        .filter(|found| !(by_diptrace && found.role == LayerRole::CopperInner))
         .filter(|found| match input.format {
             FormatKind::Excellon => found.role == LayerRole::Drill,
             FormatKind::Gerber => found.role != LayerRole::Drill,

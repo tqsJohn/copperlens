@@ -1219,6 +1219,55 @@ fn diptrace_inner_named_as_kicad() {
     }
 }
 
+/// 主干写明其他用途的 .g<n> 按主干判定角色，不计为内层，并报 layer_role_conflict。
+#[test]
+fn diptrace_extension_on_other_layers() {
+    let board = || diptrace_stack(&[2, 3]);
+    let outline = || gerber(DIPTRACE, &rect(0, 0, 40, 30));
+    let mut inner_only = board();
+    inner_only.retain(|(name, _)| name.starts_with("in"));
+    let sides = [
+        ("p-F_Cu.g1", diptrace("", 1)),
+        ("p-B_Cu.g4", diptrace("", 2)),
+    ];
+    let rows = [
+        (
+            with(board(), [("p-F_Mask.g1", diptrace("", 9))]),
+            &[("p-F_Mask.g1", "soldermask_top", "kicad:F_Mask")][..],
+        ),
+        (
+            with(board(), [("p-Edge_Cuts.g1", outline())]),
+            &[("p-Edge_Cuts.g1", "profile", "kicad:Edge_Cuts")],
+        ),
+        (
+            with(board(), [("p-Edge_Cuts.g4", outline())]),
+            &[("p-Edge_Cuts.g4", "profile", "kicad:Edge_Cuts")],
+        ),
+        (
+            with(inner_only, sides),
+            &[
+                ("p-F_Cu.g1", "copper_top", "kicad:F_Cu"),
+                ("p-B_Cu.g4", "copper_bottom", "kicad:B_Cu"),
+            ],
+        ),
+    ];
+    for (files, others) in rows {
+        let out = inspect(&files);
+        for (name, role, rule) in others {
+            assert_eq!(layer(&out, name)["role"], *role, "{name}");
+            assert_eq!(layer(&out, name)["role_detail"], *rule, "{name}");
+        }
+        let row = others[0].0;
+        assert_eq!(identity(&out, "in0.g2"), diptrace_inner(Some(2)), "{row}");
+        assert_eq!(identity(&out, "in1.g3"), diptrace_inner(Some(3)), "{row}");
+        assert_eq!(copper_count(&out), 4, "{row}");
+        let conflicts = diags(&out, "layer_role_conflict");
+        assert_eq!(conflicts.len(), others.len(), "{row}");
+        let open = diags(&out, "layer_stackup_order_unknown");
+        assert_eq!(open.len(), 0, "{row}");
+    }
+}
+
 /// 角色不能确定的钻孔文件不会是铜层，不影响编号。
 #[test]
 fn diptrace_numbers_with_undecided_drill() {
@@ -1609,14 +1658,14 @@ fn diptrace_rule_needs_diptrace_header() {
         assert_eq!(copper_count(&out), 4, "{inner:?}");
     }
 
-    // PADS 的声明同样来自文件名，但只有顶、底层：不影响按扩展名识别
+    // PADS 的声明同样来自文件名，但只有顶、底层：不影响按扩展名识别。顶层不叫 top，否则同侧有两个，都不采用
     let out = inspect(&files([
-        ("top.gtl", pads(1)),
+        ("a.gtl", pads(1)),
         ("bottom.gbl", pads(2)),
         ("top.g1", pads(3)),
     ]));
     for (name, role, index, rule) in [
-        ("top.gtl", "copper_top", Some(1), "GTL"),
+        ("a.gtl", "copper_top", Some(1), "GTL"),
         ("bottom.gbl", "copper_bottom", None, "GBL"),
         ("top.g1", "copper_inner", Some(2), "G<n>"),
     ] {
