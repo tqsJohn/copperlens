@@ -34,6 +34,9 @@ pub(super) struct Stmt<'a> {
     pub kind: StmtKind<'a>,
 }
 
+/// 可能是孔而无法解析的行（`X1.0Y`、`G05X..Y..`、`R3.5X1.0` 等），由 `header` 的 `unknown` 推入。
+pub(super) const UNPARSED_HOLE: &str = "X / Y / R";
+
 /// 语句种类。
 #[derive(Debug, Clone)]
 pub(super) enum StmtKind<'a> {
@@ -69,7 +72,8 @@ pub(super) enum StmtKind<'a> {
     },
     /// M48 头中的 R（含体中再次进入的头）：不展开，孔数不可信。
     RepeatInHeader,
-    /// 影响孔数且未实现的命令：M25 / M01 / M02 / M08 图案、M97 / M98 文字、格式不对的 R。
+    /// 影响孔数且未实现的命令：M25 / M01 / M02 / M08 图案、M97 / M98 文字、格式不对的 R，以及可能是孔而无法
+    /// 解析的行（[`UNPARSED_HOLE`]）。
     Untrusted(&'static str),
     /// 影响几何且未实现的命令：M70 / M80 / M90、非零 G93、钻孔固定循环。
     Unsupported(&'static str),
@@ -616,6 +620,7 @@ impl<'p> Machine<'p> {
                 let kind = match *what {
                     "M97" | "M98" => "text",
                     "R" => "malformed repeat code",
+                    UNPARSED_HOLE => "a coordinate or repeat line that cannot be parsed",
                     _ => "pattern",
                 };
                 self.note(
