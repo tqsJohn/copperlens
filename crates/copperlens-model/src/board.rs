@@ -18,8 +18,6 @@ pub struct BoardFile {
     pub format: Option<FormatKind>,
     pub sha256_hex: String,
     pub byte_len: u64,
-    /// 格式无法识别，但扩展名或内容像钻孔文件：其中的孔没有计入任何孔数。
-    pub suspected_drill: bool,
 }
 
 /// 一层的解析结果。
@@ -66,4 +64,22 @@ pub struct BoardModel {
     pub layers: Vec<BoardLayer>,
     pub stack_order: ResultValue<Vec<usize>>,
     pub job: Option<JobFacts>,
+    /// 孔没有计入孔数的钻孔文件与像钻孔的文件（path，各有一条 ingest_suspected_drill）。
+    pub uncounted_drills: Vec<String>,
+}
+
+impl BoardModel {
+    /// 可能漏读钻孔的文件：[`BoardModel::uncounted_drills`]，以及孔数不可信的 Excellon 层。为空时全部钻孔
+    /// 都已计入；不为空时孔数不可信，由全部孔得出的最小环宽不能给出。
+    pub fn drill_gaps(&self) -> Vec<&str> {
+        let untrusted = self.layers.iter().filter(|l| match &l.content {
+            LayerContent::Drill(doc) => !doc.counts_trusted,
+            LayerContent::Gerber(_) | LayerContent::Unparsed => false,
+        });
+        self.uncounted_drills
+            .iter()
+            .map(String::as_str)
+            .chain(untrusted.map(|l| l.path.as_str()))
+            .collect()
+    }
 }

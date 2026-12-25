@@ -375,10 +375,10 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   diagnostics with candidates and copyable resolve arguments; affected fields \
                   are null and status is \"blocked\". affected_outputs entries may contain a \
                   \"*\" segment that matches exactly one path segment; the fields actually \
-                  blocked are those that are null in data. holes.counts_trusted is false when the \
-                  hole counts may be incomplete, for example when a suspected drill file is not \
-                  recognized (ingest_suspected_drill). holes.total_slots is g85_slots plus \
-                  routed_slots.",
+                  blocked are those that are null in data. holes.counts_trusted is false when \
+                  holes may be missing from the counts: an Excellon file has lines that cannot be \
+                  counted, or a drill file is not read (ingest_suspected_drill); measure then \
+                  blocks annular_ring. holes.total_slots is g85_slots plus routed_slots.",
         args: &[
             INPUTS,
             EXCELLON_FORMAT,

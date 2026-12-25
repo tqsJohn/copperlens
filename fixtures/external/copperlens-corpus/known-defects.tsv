@@ -76,7 +76,7 @@ allegro-netduino3	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声�
 allegro-netduino3	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
 allegro-quad-vio	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
 allegro-quad-vio	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
-altium-fpd-linkiii-raspberry-hw	fact:min_annular_ring	ISS-20261219-006	Gerber 格式钻孔层未计入 annular_ring，not_applicable	not_applicable no_measured_holes /data/annular_ring/plated
+altium-fpd-linkiii-raspberry-hw	fact:min_annular_ring	ISS-20261219-006	Gerber 格式钻孔层的孔未计入，annular_ring 被阻断	blocked (null) /data/annular_ring [ingest_suspected_drill measure_layer_geometry_blocked]
 altium-oak-dm3370	fact:min_spacing_inner4	ISS-20261224-017	点值偏差超出语料容差	value=88959
 designspark-opet	fact:copper_area_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Bottom Copper.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
 designspark-opet	fact:copper_area_inner1	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Inner 1 Top.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]

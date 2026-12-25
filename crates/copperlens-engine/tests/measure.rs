@@ -645,6 +645,99 @@ fn no_copper_package(dir: &Path, with_drill: bool) -> Vec<PathBuf> {
     paths
 }
 
+/// 可能漏读钻孔：已读到的孔再多，最小环宽也不能给出；没有任何钻孔线索时仍为 no_measured_holes。
+#[test]
+fn annular_ring_blocked_when_holes_may_be_missing() {
+    let pth = drill(Some("Plated,1,2,PTH"), &[(1, "0.400")], &[(1, "X0.0Y0.0")]);
+    let gerber = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
+                  %ADD10C,0.3*%\nD10*\nX5000000Y0D03*\nM02*\n";
+    let cases: [(&str, &str, &str); 4] = [
+        ("a.drl", "binary", "ingest_suspected_drill@a.drl:0"),
+        ("a.gbr", gerber, "ingest_suspected_drill@a.gbr:0"),
+        (
+            "a.drl",
+            &pth.replace("M30", "G05X5.0Y0.0\nM30"),
+            "excellon_hit_count_untrusted@a.drl:",
+        ),
+        (
+            "a.drl",
+            &pth.replace("M30", "X5.0Y0.0A0.5\nM30"),
+            "excellon_slot_unsupported@a.drl:",
+        ),
+    ];
+    for (name, text, reason) in cases {
+        let dir = scratch();
+        let pad = write(
+            dir.path(),
+            "pad.gbr",
+            &copper("%ADD10C,1*%\nD10*\nX0Y0D03*\nX5000000Y0D03*\n"),
+        );
+        let holes = write(dir.path(), "pth.drl", &pth);
+        let extra = write(dir.path(), name, text);
+        let out = measure(&[pad, holes, extra]);
+        assert_eq!(out["status"], "blocked", "{reason}: {out}");
+        assert!(out["data"]["annular_ring"].is_null(), "{reason}: {out}");
+        let d = diags(&out, "measure_layer_geometry_blocked");
+        assert_eq!(d.len(), 1, "{reason}: {out}");
+        assert_eq!(d[0]["affected_outputs"][0], "board:board/annular_ring");
+        let message = d[0]["message"].as_str().expect("message");
+        assert!(message.contains(reason), "{reason}: {message}");
+        // 其余测量不受影响
+        assert!(!layer(&out)["min_spacing"].is_null(), "{reason}: {out}");
+    }
+
+    let dir = scratch();
+    let pad = write(
+        dir.path(),
+        "pad.gbr",
+        &copper("%ADD10C,1*%\nD10*\nX0Y0D03*\n"),
+    );
+    let out = measure(&[pad]);
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["data"]["annular_ring"]["plated"], no_measured_holes());
+}
+
+/// 格式未声明的 Excellon 旁有同一批孔的 Gerber 钻孔层：孔位未知时无法证明已计入，只因格式阻断的环宽在给出
+/// 格式后恢复。
+#[test]
+fn gerber_drill_layer_waits_for_excellon_format() {
+    let headless = "%\nT01C0.0157\nX010000Y000000\nX020000Y000000\nM30\n";
+    let gerber = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX24Y24*%\n%MOIN*%\nG01*\n\
+                  %ADD10C,0.0157*%\nD10*\nX010000Y000000D03*\nX020000Y000000D03*\nM02*\n";
+    let pads = "%ADD10C,1*%\nD10*\nX25400000Y0D03*\nX50800000Y0D03*\n";
+    let dir = scratch();
+    let inputs = [
+        write(dir.path(), "pad.gbr", &copper(pads)),
+        write(dir.path(), "holes.drl", headless),
+        write(dir.path(), "holes-PTH.gbr", gerber),
+    ];
+    let format = FileOverride {
+        file: "holes.drl".to_owned(),
+        arg: "excellon_format".to_owned(),
+        value: "inch,tz,2:4".to_owned(),
+    };
+    let run = |overrides: &[FileOverride]| -> Value {
+        serde_json::from_str(&measure_text(&inputs, overrides, &[])).expect("envelope is JSON")
+    };
+    let before = run(&[]);
+    assert_eq!(before["status"], "blocked", "{before}");
+    assert!(before["data"]["annular_ring"].is_null(), "{before}");
+    assert_eq!(
+        diags(&before, "ingest_suspected_drill").len(),
+        1,
+        "{before}"
+    );
+
+    let after = run(&[format]);
+    assert_eq!(after["status"], "ok", "{after}");
+    assert!(
+        diags(&after, "ingest_suspected_drill").is_empty(),
+        "{after}"
+    );
+    let ring = &after["data"]["annular_ring"]["unknown_plating"];
+    assert_eq!(ring["value"], 300_610, "{after}");
+}
+
 /// 没有铜层：status 为 blocked，layer_copper_missing 登记层数，请求了 annular_ring 时该字段为 null
 /// 并一同登记。
 fn assert_copper_missing(out: &Value, annular: bool, case: &str) {
