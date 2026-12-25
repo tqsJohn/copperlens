@@ -21,7 +21,7 @@ use copperlens_model::drill::{DrillFunction, Plating, ZeroMode};
 use copperlens_model::graphics::SrcPos;
 use copperlens_model::source::Source;
 
-use super::body::{self, Stmt, StmtKind};
+use super::body::{self, Stmt, StmtKind, UNPARSED_HOLE};
 use super::format::{Comp, Decl, DigitStats};
 use super::holesize::{self, Holesize};
 use super::lexer::Line;
@@ -320,6 +320,9 @@ impl<'a> Scanner<'a, '_> {
             self.out.digits.undecodable.get_or_insert(pos);
             // 它可能移动了当前位置：执行时其后的 R 不展开
             self.push(StmtKind::Unknown, pos);
+            if !free_text(code) {
+                self.push(StmtKind::Untrusted(UNPARSED_HOLE), pos);
+            }
         }
         let key = command_key(code);
         if self.unknown.len() >= DIAG_PER_CODE_MAX && !self.unknown.contains_key(&key) {
@@ -649,6 +652,12 @@ fn has_axis_number(code: &[u8]) -> bool {
                 .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.'))
                 .any(u8::is_ascii_digit)
     })
+}
+
+/// 含连续两个字母：说明文字（报告、位号表的行）。坐标与 R 重复行的每个字母后都是数值。
+fn free_text(code: &[u8]) -> bool {
+    code.windows(2)
+        .any(|pair| pair.iter().all(u8::is_ascii_alphabetic))
 }
 
 /// code[i] 处字母之后、跳过 ASCII 空白的其余部分。

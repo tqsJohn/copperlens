@@ -1129,6 +1129,11 @@ const SLOT_ONLY_DRILL: &str =
 
 /// 按相对路径写出一个目录包，返回其 inspect 输出（path 以 `pkg/` 开头）。
 fn inspect_pkg(files: &[(&str, &str)]) -> Value {
+    inspect_pkg_with(files, &[])
+}
+
+/// 同 [`inspect_pkg`]，另给出覆盖参数（file, arg, value）。
+fn inspect_pkg_with(files: &[(&str, &str)], overrides: &[(&str, &str, &str)]) -> Value {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().join("pkg");
     for (name, text) in files {
@@ -1136,7 +1141,15 @@ fn inspect_pkg(files: &[(&str, &str)]) -> Value {
         fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
         fs::write(&path, text).expect("write test file");
     }
-    inspect(&[root])
+    let overrides: Vec<FileOverride> = overrides
+        .iter()
+        .map(|&(file, arg, value)| FileOverride {
+            file: file.to_owned(),
+            arg: arg.to_owned(),
+            value: value.to_owned(),
+        })
+        .collect();
+    serde_json::from_str(&inspect_text(&[root], &overrides)).expect("envelope is JSON")
 }
 
 /// 同一目录内主干同名的 .TXT 已给出同一批孔（Altium）：只凭扩展名命中的 .DRL 是它的副本，不算疑似。
@@ -1264,4 +1277,245 @@ fn suspected_drill_companion_rule_is_narrow() {
         );
         assert_eq!(suspected_paths(&out), [path], "{files:?}: {out}");
     }
+}
+
+/// Altium 按孔型与镀铜拆分输出：Board.DRL 是全部 .TXT 的副本。后缀不在表中、主干或目录不同、没有计入任何孔的
+/// .TXT 不算。
+#[test]
+fn suspected_drill_skips_altium_split_companions() {
+    for (name, text, trusted) in [
+        ("Board-RoundHoles.TXT", READABLE_DRILL, true),
+        ("BOARD-RoundHoles-NonPlated.txt", READABLE_DRILL, true),
+        ("Board-Plated.TXT", READABLE_DRILL, true),
+        ("Board-SlotHoles.TXT", SLOT_ONLY_DRILL, true),
+        ("Board-RectHoles.TXT", SLOT_ONLY_DRILL, true),
+        ("Board-SquareHoles.TXT", READABLE_DRILL, true),
+        ("Board-BoardEdgeRout.TXT", SLOT_ONLY_DRILL, true),
+        ("Board-NPTH.TXT", READABLE_DRILL, false),
+        ("Board2-Plated.TXT", READABLE_DRILL, false),
+        ("Boardplated.TXT", READABLE_DRILL, false),
+        ("nc/Board-Plated.TXT", READABLE_DRILL, false),
+        ("Board-Plated.TXT", HEADER_ONLY_DRILL, false),
+        ("Board-Plated.TXT", "drill notes\n", false),
+    ] {
+        let out = inspect_pkg(&[(name, text), ("Board.DRL", BINARY_DRILL)]);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{name}: {out}");
+    }
+}
+
+/// 只有刀具表的 .drl（Eagle drill rack）与没有路由的 .rou（Allegro）没有孔：同一目录已有计入孔的 Excellon 时
+/// 不算疑似。截断到只剩文件头的不算没有孔。
+#[test]
+fn suspected_drill_skips_holeless_file_beside_drill() {
+    let rack = "T01 0.0200in\r\nT02  1.00mm\r\n\r\n";
+    let rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\nM16\r\nG40\r\nM30\r\n";
+    let routed = "%\r\nG90\r\nG00X1Y1\r\nM15\r\nG01X2\r\nM16\r\nM30\r\n";
+    let plunge = "%\r\nG90\r\nM15\r\nM16\r\nM30\r\n";
+    let cut_rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\n";
+    let cut_drl = ";T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS \
+                   Quantity = 3\r\n%\r\n";
+    let late = format!("{}{plunge}", "; note\n".repeat(12_000));
+    let cases: [(&[(&str, &str)], bool); 13] = [
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", rou)], true),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", routed)], false),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", plunge)], false),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", cut_rou)], false),
+        (
+            &[("b-1-4.drl", READABLE_DRILL), ("b-1-2.drl", cut_drl)],
+            false,
+        ),
+        // 嗅探窗口之后的下刀
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", &late)], false),
+        (&[("b-1-4.drl", HEADER_ONLY_DRILL), ("b.rou", rou)], false),
+        (&[("b.rou", rou)], false),
+        (&[("b.drd", READABLE_DRILL), ("b.drl", rack)], true),
+        (&[("b.xln", READABLE_DRILL), ("toollist.b.drl", rack)], true),
+        (&[("b.drl", rack)], false),
+        (&[("a/b.drd", READABLE_DRILL), ("b/b.drl", rack)], false),
+        (
+            &[("b.drd", READABLE_DRILL), ("b.drl", "T01 0.0200in\nX1\n")],
+            false,
+        ),
+    ];
+    for (files, trusted) in cases {
+        let out = inspect_pkg(files);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{files:?}: {out}");
+    }
+}
+
+/// X2 声明为 Plated 的 Gerber 钻孔层。
+fn gerber_drill(body: &str) -> String {
+    format!(
+        "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n\
+         %ADD10C,0.3*%\nD10*\n{body}M02*\n"
+    )
+}
+
+/// 去掉 [`gerber_drill`] 的 X2 声明。
+fn without_x2(text: &str) -> String {
+    text.replacen("%TF.FileFunction,Plated,1,2,PTH,Drill*%\n", "", 1)
+}
+
+/// 与 READABLE_DRILL 同位的一个孔；MORE_HOLES 另有一个只在 Gerber 中的孔。
+const SAME_HOLE: &str = "X1000000Y1000000D03*\n";
+const MORE_HOLES: &str = "X1000000Y1000000D03*\nX5000000Y1000000D03*\n";
+
+/// Gerber 格式的钻孔层（X2 Plated / NonPlated）：孔都在 Excellon 孔位上时是同一批孔，否则没有计入。
+#[test]
+fn gerber_drill_layer_holes_not_counted() {
+    let same = gerber_drill(SAME_HOLE);
+    let more = gerber_drill(MORE_HOLES);
+    let slot = gerber_drill("X3000000Y1000000D02*\nX1000000Y1000000D01*\n");
+    let empty = gerber_drill("");
+    // 同 x 不同 y 的孔；擦除的图元不是孔；没有格式声明时几何不可用
+    let above = gerber_drill("X1000000Y5000000D03*\n");
+    let erased = gerber_drill("X1000000Y1000000D03*\n%LPC*%\nX5000000Y1000000D03*\n");
+    let unreadable = same.replacen("%FSLAX46Y46*%\n", "", 1);
+    let routed = "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nG00X1.0Y1.0\nM15\nG01X3.0Y1.0\n\
+                  M16\nG05\nM30\n";
+    let map = more.replace("Plated,1,2,PTH,Drill", "Drillmap");
+    // Excellon 的孔不按坐标排序
+    let unsorted = "M48\nMETRIC\nT1C0.3\n%\nT1\nX5.0Y1.0\nX3.0Y1.0\nX1.0Y1.0\nM30\n";
+    // 没有 X2 或 X2 互相矛盾：角色未知，只凭扩展名
+    let conflicting = format!("%TF.FileFunction,Soldermask,Top*%\n{same}");
+    let (plain, plain_more) = (without_x2(&same), without_x2(&more));
+    let cases: [(&[(&str, &str)], bool); 18] = [
+        (&[("b.drl", &plain)], false),
+        // 内容重复而只保留 a.gbr：扩展名要看全部拷贝
+        (&[("a.gbr", &plain), ("b.drl", &plain)], false),
+        (&[("b.drl", &conflicting)], false),
+        (&[("b.gbr", &plain)], true),
+        // 有 Excellon 孔（或槽）时不看，即使有对不上的孔
+        (&[("b.xln", READABLE_DRILL), ("b.drl", &plain_more)], true),
+        (&[("b.xln", SLOT_ONLY_DRILL), ("b.drl", &plain_more)], true),
+        (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &same)], true),
+        (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &more)], false),
+        (&[("b.drl", unsorted), ("b-PTH.gbr", &more)], true),
+        (&[("b.drl", SLOT_ONLY_DRILL), ("b-PTH.gbr", &slot)], true),
+        (&[("b.drl", HEADER_ONLY_DRILL), ("b-PTH.gbr", &same)], false),
+        (&[("b-PTH.gbr", &same)], false),
+        (&[("b-PTH.gbr", &empty)], true),
+        (&[("b.drl", routed), ("b-PTH.gbr", &slot)], true),
+        (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &above)], false),
+        (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &erased)], true),
+        (
+            &[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &unreadable)],
+            false,
+        ),
+        (&[("b-map.gbr", &map)], true),
+    ];
+    for (files, trusted) in cases {
+        let out = inspect_pkg(files);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{files:?}: {out}");
+        assert_eq!(
+            suspected_paths(&out).is_empty(),
+            trusted,
+            "{files:?}: {out}"
+        );
+    }
+}
+
+/// layer_role 决定 Gerber 文件是否为钻孔层：指定为 Other 后不看，指定为 Plated 后按孔位判断。
+#[test]
+fn gerber_drill_role_follows_layer_role() {
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let more = gerber_drill(MORE_HOLES);
+    let (plain_same, plain_more) = (without_x2(&gerber_drill(SAME_HOLE)), without_x2(&more));
+    let cases: [(Files, (&str, &str), bool, bool); 5] = [
+        (&[("b-PTH.gbr", &more)], ("b-PTH.gbr", "Other"), false, true),
+        (&[("b.drl", &plain_more)], ("b.drl", "Other"), false, true),
+        (
+            &[("b.gbr", &plain_more)],
+            ("b.gbr", "Plated:1:2:PTH"),
+            true,
+            false,
+        ),
+        (
+            &[("a.drl", READABLE_DRILL), ("b.gbr", &plain_more)],
+            ("b.gbr", "Plated:1:2:PTH"),
+            true,
+            false,
+        ),
+        (
+            &[("a.drl", READABLE_DRILL), ("b.gbr", &plain_same)],
+            ("b.gbr", "Plated:1:2:PTH"),
+            true,
+            true,
+        ),
+    ];
+    for (files, (name, role), before, after) in cases {
+        let path = format!("pkg/{name}");
+        for (overrides, trusted) in [
+            (&[][..], before),
+            (&[(path.as_str(), "layer_role", role)][..], after),
+        ] {
+            let out = inspect_pkg_with(files, overrides);
+            let holes = &out["data"]["board"]["holes"];
+            assert_eq!(
+                holes["counts_trusted"], trusted,
+                "{name} {overrides:?}: {out}"
+            );
+        }
+    }
+}
+
+/// gbrjob 声明为 Plated 的 Gerber 层与 X2 声明的相同。
+#[test]
+fn gerber_drill_layer_declared_by_job() {
+    let job = r#"{"Header": {"GenerationSoftware": {"Vendor": "V", "Application": "A"}},
+        "FilesAttributes": [{"Path": "b.gbr", "FileFunction": "Plated,1,2,PTH"}]}"#;
+    for (body, trusted) in [(SAME_HOLE, true), (MORE_HOLES, false)] {
+        let plain = without_x2(&gerber_drill(body));
+        let out = inspect_pkg(&[
+            ("a.drl", READABLE_DRILL),
+            ("b.gbr", &plain),
+            ("b.gbrjob", job),
+        ]);
+        let layer = layer(&out, "pkg/b.gbr");
+        assert_eq!(layer["role_source"], "gbrjob", "{out}");
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{out}");
+        assert_eq!(suspected_paths(&out).is_empty(), trusted, "{out}");
+    }
+}
+
+/// 跳过的符号链接，扩展名为钻孔专用：孔没有计入；.txt 与铜层名的链接不算钻孔。
+#[cfg(unix)]
+#[test]
+fn skipped_symlink_named_as_drill_makes_counts_untrusted() {
+    for (link, trusted) in [
+        ("b-NPTH.drl", false),
+        ("b.XLN", false),
+        ("a.DRL", true),
+        ("notes.txt", true),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("pkg");
+        fs::create_dir_all(&root).expect("create directory");
+        let target = write(&root, "a.txt", READABLE_DRILL);
+        std::os::unix::fs::symlink(&target, root.join(link)).expect("symlink");
+        let out = inspect(&[root]);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["total_hits"], 1, "{link}: {out}");
+        assert_eq!(holes["counts_trusted"], trusted, "{link}: {out}");
+    }
+}
+
+/// total_slots = G85 槽 + 路由槽，按 tool 与整板分别给出。
+#[test]
+fn slots_split_into_g85_and_routed() {
+    let text = "M48\nFMAT,2\nMETRIC\nT01C0.5\n%\nG90\nG05\nT01\nX1.0Y1.0G85X3.0Y1.0\n\
+                X1.0Y2.0G85X3.0Y2.0\nG00X5.0Y1.0\nM15\nG01X7.0Y1.0\nM16\nG05\nM30\n";
+    let out = inspect_pkg(&[("b.drl", text)]);
+    let holes = &out["data"]["board"]["holes"];
+    let tool = &out["data"]["layers"][0]["drill"]["tools"][0];
+    for counts in [holes, tool] {
+        assert_eq!(counts["g85_slots"], 2, "{out}");
+        assert_eq!(counts["routed_slots"], 1, "{out}");
+    }
+    assert_eq!(holes["total_slots"], 3, "{out}");
+    assert_eq!(tool["slots"], 3, "{out}");
 }

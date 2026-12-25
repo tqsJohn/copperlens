@@ -235,7 +235,8 @@ const FACTS: [FactDef; 50] = [
         name: "total_slots",
         docs: &["inspect"],
         unit: Unit::Count,
-        extract: Extract::Pointer("/data/board/holes/total_slots"),
+        // manifest 的 total_slots 只计 G85 槽
+        extract: Extract::Pointer("/data/board/holes/g85_slots"),
         guard: Guard::Bool("/data/board/holes/counts_trusted", true),
     },
     FactDef {
@@ -1579,7 +1580,7 @@ fn fourteen_layer_docs() -> Docs {
                 "copper_layer_count": 14,
                 "outline": {"source": "profile_layer", "width_nm": 1000, "height_nm": 2000},
                 "job": {"layer_number": 14},
-                "holes": {"total_hits": 10, "total_slots": 1, "counts_trusted": true}
+                "holes": {"total_hits": 10, "total_slots": 3, "g85_slots": 1, "counts_trusted": true}
             }
         }
     });

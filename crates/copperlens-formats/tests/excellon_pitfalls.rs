@@ -736,8 +736,22 @@ fn g85_slot_counted_per_tool() {
             ),
         ]
     );
-    assert_eq!(doc.counts[&1], ToolCounts { hits: 2, slots: 0 });
-    assert_eq!(doc.counts[&2], ToolCounts { hits: 1, slots: 2 });
+    assert_eq!(
+        doc.counts[&1],
+        ToolCounts {
+            hits: 2,
+            slots: 0,
+            routed_slots: 0
+        }
+    );
+    assert_eq!(
+        doc.counts[&2],
+        ToolCounts {
+            hits: 1,
+            slots: 2,
+            routed_slots: 0
+        }
+    );
     assert!(doc.counts_trusted);
 }
 
@@ -781,7 +795,14 @@ fn route_m15_m16_slot_with_arc_radius() {
     assert_eq!(ex * ex + ey * ey, 2_000_000i128 * 2_000_000);
     assert!(sx * ey - sy * ex <= 0);
     // G85 槽与路由槽都按 tool 计入 slots
-    assert_eq!(doc.counts[&1], ToolCounts { hits: 0, slots: 2 });
+    assert_eq!(
+        doc.counts[&1],
+        ToolCounts {
+            hits: 0,
+            slots: 2,
+            routed_slots: 1
+        }
+    );
 }
 
 #[test]
@@ -815,7 +836,14 @@ fn route_bare_coordinates_continue_motion_siemens() {
             },
         ]
     );
-    assert_eq!(doc.counts[&1], ToolCounts { hits: 0, slots: 1 });
+    assert_eq!(
+        doc.counts[&1],
+        ToolCounts {
+            hits: 0,
+            slots: 1,
+            routed_slots: 1
+        }
+    );
 }
 
 #[test]
@@ -1294,17 +1322,65 @@ fn repeat_after_undrilled_line_stays_untrusted() {
     ] {
         let text = format!("M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n{line}\nR2X1.0\nM30\n");
         let (doc, diags) = run(&source("r-undrilled.drl", text.as_bytes()), &[]);
-        let diag = only(&diags, "excellon_hit_count_untrusted");
-        assert!(
-            diag.message
-                .starts_with("R after a line that is not drilled"),
-            "{line}: {}",
-            diag.message
-        );
+        let diag = diags
+            .iter()
+            .find(|d| d.message.starts_with("R after a line that is not drilled"))
+            .unwrap_or_else(|| panic!("{line}: {:?}", codes(&diags)));
+        assert_eq!(diag.code.as_str(), "excellon_hit_count_untrusted", "{line}");
         assert_eq!(diag.spans[0].line, 8, "{line}");
         assert_eq!(doc.counts[&1].hits, 1, "{line}");
         assert!(!doc.counts_trusted, "{line}");
         assert!(doc.hits.is_blocked(), "{line}");
+    }
+}
+
+#[test]
+fn unparsed_hole_line_is_untrusted() {
+    // 可能是孔而无法解析的行：孔数不可信、孔位被阻断，仍各有一条 excellon_unknown_command
+    for line in [
+        "X1.0Y",
+        "X2.0Y1.0Y2.0",
+        "X2.0Y1.0D03*",
+        "X2.0Y1.0T1",
+        "G81X2.0Y1.0",
+        "G05X2.0Y1.0",
+        "R3.5X1.0",
+        "g05 x 2.0",
+    ] {
+        let text = format!("M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n{line}\nM30\n");
+        let (doc, diags) = run(&source("unparsed.drl", text.as_bytes()), &[]);
+        let diag = only(&diags, "excellon_hit_count_untrusted");
+        assert_eq!(diag.spans[0].line, 7, "{line}");
+        assert_eq!(doc.counts[&1].hits, 1, "{line}");
+        assert!(!doc.counts_trusted, "{line}");
+        assert!(doc.hits.is_blocked(), "{line}");
+        only(&diags, "excellon_unknown_command");
+    }
+}
+
+#[test]
+fn unknown_line_without_a_hole_keeps_counts() {
+    // 不带坐标的未知命令与含说明文字的行不是漏掉的孔
+    for line in [
+        "G92",
+        "DETECT,ON",
+        "R,T",
+        "TCST,OFF",
+        "ATC,ON",
+        "M71,TZ",
+        "T01C0,4",
+        "M47 File: TUTOR.th",
+        "C1,81.45,13.90,Top,270.0",
+        "R12 10k SMD0603 X12.5 Y3.0",
+        "J1 NC X12.5 Y3.0",
+        "G04 pad X1.0Y1.0*",
+        "/",
+        "M99",
+    ] {
+        let text = format!("M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\n{line}\nM30\n");
+        let (doc, diags) = run(&source("unknown.drl", text.as_bytes()), &[]);
+        assert!(doc.counts_trusted, "{line}: {:?}", codes(&diags));
+        assert_eq!(known(&doc.hits).len(), 1, "{line}");
     }
 }
 

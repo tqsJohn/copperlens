@@ -76,10 +76,8 @@ allegro-netduino3	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声�
 allegro-netduino3	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
 allegro-quad-vio	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
 allegro-quad-vio	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
-altium-fpd-linkiii-raspberry-hw	fact:min_annular_ring	ISS-20261219-006	Gerber 格式钻孔层未计入 annular_ring，not_applicable	not_applicable no_measured_holes /data/annular_ring/plated
+altium-fpd-linkiii-raspberry-hw	fact:min_annular_ring	ISS-20261219-006	Gerber 格式钻孔层的孔未计入，annular_ring 被阻断	blocked (null) /data/annular_ring [ingest_suspected_drill measure_layer_geometry_blocked]
 altium-oak-dm3370	fact:min_spacing_inner4	ISS-20261224-017	点值偏差超出语料容差	value=88959
-altium-oak-dm3370	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=10
-circuitmaker-helium-h2st	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=5
 designspark-opet	fact:copper_area_bottom	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Bottom Copper.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
 designspark-opet	fact:copper_area_inner1	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Inner 1 Top.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
 designspark-opet	fact:copper_area_inner2	ISS-20261224-011	多象限圆弧端点相距不足 1 µm，层几何阻断	blocked (null) measure layer "board.zip!/MPPT PCB - PCB design - Inner 2 Bot.gbr" /copper_area [gerber_arc_tiny_chord measure_layer_geometry_blocked]
@@ -97,7 +95,6 @@ designspark-that-base	fact:min_spacing_bottom	ISS-20261224-012	圆弧省略 I �
 designspark-that-base	fact:min_spacing_top	ISS-20261224-012	圆弧省略 I 或 J，层几何阻断	blocked (null) measure layer "board.zip!/ANATHING-BASE_OSH - Top Copper.gbr" /min_spacing [gerber_arc_center_unresolved measure_layer_geometry_blocked]
 designspark-that-base	fact:outline_height	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
 designspark-that-base	fact:outline_width	ISS-20261224-013	板框未单独成层，outline 为 null	guard /data/board/outline/source missing
-designspark-that-base	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=15
 designspark-that-base	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared gerber_arc_center_unresolved gerber_arc_tiny_chord layer_outline_missing]
 diptrace-sandbox-fxcore	fact:min_annular_ring	ISS-20261224-010	Excellon 格式未声明，annular_ring 不计算	blocked (null) /data/annular_ring [excellon_format_undeclared measure_annular_drill_format_blocked]
 diptrace-sandbox-fxcore	l1:inspect:blocked	ISS-20261224-010	inspect blocked，阻断诊断见 observed	status is "blocked" [excellon_format_undeclared]
@@ -111,12 +108,7 @@ easyeda-dagor-brushless-controller	fact:min_spacing_bottom	ISS-20261222-014	铜�
 easyeda-dagor-brushless-controller	fact:min_spacing_inner1	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null	blocked (null) measure layer "board.zip!/Gerber_InnerLayer1.G1" /min_spacing [geom_region_invalid]
 easyeda-dagor-brushless-controller	fact:min_spacing_inner2	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null	blocked (null) measure layer "board.zip!/Gerber_InnerLayer2.G2" /min_spacing [geom_region_invalid]
 easyeda-dagor-brushless-controller	fact:min_spacing_top	ISS-20261222-014	铜层 region 轮廓未闭合，min_spacing 为 null	blocked (null) measure layer "board.zip!/Gerber_TopLayer.GTL" /min_spacing [geom_region_invalid]
-kicad-esp32-poe-l1	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=6
 kicad-exace	fact:copper_area_top	ISS-20261224-017	点值偏差超出语料容差	value=184499796
-kicad-omodri-ecatexbrd	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=2
-kicad-omodri-udriver3	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=2
-kicad-ssl-control	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=4
-kicad-tef668x	fact:total_slots	ISS-20261224-014	total_slots 计入路由槽，manifest 只计 G85	value=6
 kicad-zynqpcb	fact:copper_area_bottom	ISS-20261224-019	单层工作量超预算，copper_area 为 null	blocked (null) measure layer "board.zip!/DFTBoard-BOTTOM.gbr" /copper_area [measure_work_budget_exceeded]
 kicad-zynqpcb	fact:copper_area_inner4	ISS-20261224-019	单层工作量超预算，copper_area 为 null	blocked (null) measure layer "board.zip!/DFTBoard-SIGNAL2.gbr" /copper_area [measure_work_budget_exceeded]
 kicad-zynqpcb	fact:copper_area_inner6	ISS-20261224-019	单层工作量超预算，copper_area 为 null	blocked (null) measure layer "board.zip!/DFTBoard-SIGNAL4.gbr" /copper_area [measure_work_budget_exceeded]

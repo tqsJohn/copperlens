@@ -35,7 +35,9 @@ use copperlens_geom::expand::{Exposure, Item, Shape};
 use copperlens_geom::index::ItemIndex;
 use copperlens_geom::spacing::{scale, scaled, shift, Deviations, Poly, P};
 use copperlens_model::board::{BoardModel, LayerContent};
-use copperlens_model::diag::{CommonCode, DiagId, Diagnostic, MeasureCode, ResolveArg};
+use copperlens_model::diag::{
+    CommonCode, DiagCode, DiagId, Diagnostic, ExcellonCode, IngestCode, MeasureCode, ResolveArg,
+};
 use copperlens_model::drill::{DrillDoc, Plating};
 use copperlens_model::graphics::{BBox, GraphicsStream, Polarity, SrcPos};
 use copperlens_model::interval::BoundKind;
@@ -129,7 +131,7 @@ pub(super) fn annular_ring(
         slots: 0,
         nonplated_holes: 0,
     };
-    if drills_blocked(&drills, upstream, diags) {
+    if drills_blocked(board, &drills, upstream, diags) {
         return none;
     }
 
@@ -213,13 +215,15 @@ pub(super) fn annular_ring(
     }
 }
 
-/// 钻孔格式或孔位 Blocked 的文件各出一条阻断诊断；有任一时返回 true。
+/// 钻孔格式或孔位 Blocked 的文件，以及其余可能漏读钻孔的文件（[`BoardModel::drill_gaps`]：漏掉的孔可能是
+/// 最小值）各出一条阻断诊断；有任一时返回 true。
 fn drills_blocked(
+    board: &BoardModel,
     drills: &[(&str, &DrillDoc)],
     upstream: &[Diagnostic],
     diags: &mut Vec<Diagnostic>,
 ) -> bool {
-    let mut blocked = false;
+    let mut reported: Vec<&str> = Vec::new();
     for &(path, doc) in drills {
         if let ResultValue::Blocked(ids) = &doc.format {
             let mut d = Diagnostic::new(
@@ -239,7 +243,7 @@ fn drills_blocked(
                 }
             }
             diags.push(d);
-            blocked = true;
+            reported.push(path);
         } else if let ResultValue::Blocked(ids) = &doc.hits {
             diags.push(
                 Diagnostic::new(
@@ -252,10 +256,39 @@ fn drills_blocked(
                 .with_span(file_start(path))
                 .blocking([OUTPUT]),
             );
-            blocked = true;
+            reported.push(path);
         }
     }
-    blocked
+    for path in board.drill_gaps() {
+        if reported.contains(&path) {
+            continue;
+        }
+        // 孔数不可信的其他原因都阻断孔位，已在上面报过
+        let ids: Vec<DiagId> = upstream
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagCode::Ingest(IngestCode::SuspectedDrill)
+                        | DiagCode::Excellon(ExcellonCode::SlotUnsupported)
+                ) && d.spans.iter().any(|s| s.path == path)
+            })
+            .map(|d| d.id.clone())
+            .collect();
+        diags.push(
+            Diagnostic::new(
+                MeasureCode::LayerGeometryBlocked,
+                format!(
+                    "holes of {path} may be missing from the hole counts (see {}); annular_ring is not computed",
+                    id_list(&ids)
+                ),
+            )
+            .with_span(file_start(path))
+            .blocking([OUTPUT]),
+        );
+        reported.push(path);
+    }
+    !reported.is_empty()
 }
 
 /// 一个钻孔文件中 tool 直径未定的镀铜 / 镀铜未知孔：阻断 annular_ring，message 引用上游诊断 id。

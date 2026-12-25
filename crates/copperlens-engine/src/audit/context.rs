@@ -341,6 +341,7 @@ mod tests {
             layers: Vec::new(),
             stack_order: ResultValue::Known(Vec::new()),
             job,
+            uncounted_drills: Vec::new(),
         }
     }
 

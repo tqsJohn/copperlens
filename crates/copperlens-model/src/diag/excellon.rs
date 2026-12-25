@@ -26,7 +26,8 @@ crate::diag_codes! {
         SlotUnsupported => ("excellon_slot_unsupported", Degraded, []),
         /// 未实现的命令（镜像、交换轴、非零 G93、钻孔固定循环）：孔位与槽孔被阻断。
         UnsupportedCommand => ("excellon_unsupported_command", Degraded, []),
-        /// 图案或文字命令，或不展开的 R 重复码（R0、无 X / Y、尚无孔、槽孔或路由之后、M48 头中、格式不对）：孔数不可信，孔位被阻断。
+        /// 图案或文字命令，不展开的 R 重复码（R0、无 X / Y、尚无孔、槽孔或路由之后、M48 头中、格式不对），或带坐标 / R 而
+        /// 无法解析的行：孔数不可信，孔位被阻断。
         HitCountUntrusted => ("excellon_hit_count_untrusted", Degraded, []),
         /// ICI / G91 增量坐标：在文件整数网格上累加后再换算。
         IncrementalMode => ("excellon_incremental_mode", Info, []),
