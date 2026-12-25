@@ -7,9 +7,10 @@
 //!    取值合法，同一 (file, arg) 只出现一次；任一不满足 → invalid_args；
 //! 3. 按嗅探格式调用 Gerber / Excellon / gbrjob 的 Importer（只传本文件的覆盖），无法识别的文件
 //!    只登记为 BoardFile。其中扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含整行坐标的文件是疑似
-//!    钻孔，各出一条 ingest_suspected_drill；但只凭扩展名命中的 .drl，在同一目录（含 zip 内目录）
-//!    有主干同名、至少计入一个孔或槽的 .txt Excellon 文件时，视为同一批孔的另一种编码（Altium 的
-//!    .TXT 与二进制 .DRL），不算疑似；主干与扩展名都不区分大小写，其他扩展名组合不适用；
+//!    钻孔，各出一条 ingest_suspected_drill。只凭扩展名命中的有两种例外：二进制 .DRL，在同一目录（含 zip
+//!    内目录）有主干同名、或同名后接 [`ALTIUM_SPLITS`]、至少计入一个孔或槽的 .txt Excellon 文件，是同一批孔的
+//!    另一种编码（Altium）；内容确定没有孔位的文件（只有刀具表或只有头尾，`sniff::has_no_holes`），同一目录有
+//!    至少计入一个孔或槽的 Excellon 文件。主干与扩展名都不区分大小写；
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
@@ -44,7 +45,7 @@ use copperlens_formats::gbrjob::paths::match_paths;
 use copperlens_formats::gbrjob::{GbrJobDoc, GbrJobImporter, GbrJobSyntax, JobFile};
 use copperlens_formats::gerber::GerberImporter;
 use copperlens_formats::importer::Importer;
-use copperlens_formats::sniff::looks_like_drill;
+use copperlens_formats::sniff::{has_no_holes, looks_like_drill};
 use copperlens_formats::{excellon, gerber};
 use copperlens_geom::expand::{
     expand_layer_metered, ExpandBudget, Expanded, Item, ItemKind, ItemOrigin, Shape, WorkMeter,
@@ -897,8 +898,20 @@ fn split_path(path: &str) -> (&str, &str, &str) {
     (dir, stem, ext)
 }
 
-/// path 是 Altium 的二进制 .DRL，同一目录内主干同名的 .TXT 已计入孔或槽（counted 见
-/// [`counted_drill_paths`]）。
+/// Altium 按孔型、镀铜拆分钻孔输出时 .TXT 主干的后缀，以 '-' 接在板名后，可以连用
+/// （`Board-RoundHoles-NonPlated.TXT`）。
+const ALTIUM_SPLITS: [&str; 7] = [
+    "roundholes",
+    "slotholes",
+    "rectholes",
+    "squareholes",
+    "boardedgerout",
+    "plated",
+    "nonplated",
+];
+
+/// path 是 Altium 的二进制 .DRL，同一目录内主干同名、或同名后接 [`ALTIUM_SPLITS`] 的 .TXT 已计入孔或槽
+/// （counted 见 [`counted_drill_paths`]）。
 fn is_altium_drl_copy(path: &str, counted: &[&str]) -> bool {
     let (dir, stem, ext) = split_path(path);
     ext.eq_ignore_ascii_case("drl")
@@ -906,8 +919,20 @@ fn is_altium_drl_copy(path: &str, counted: &[&str]) -> bool {
             let (other_dir, other_stem, other_ext) = split_path(other);
             other_ext.eq_ignore_ascii_case("txt")
                 && other_dir == dir
-                && other_stem.eq_ignore_ascii_case(stem)
+                && other_stem
+                    .to_ascii_lowercase()
+                    .strip_prefix(&stem.to_ascii_lowercase())
+                    .is_some_and(|rest| {
+                        let mut parts = rest.split('-');
+                        parts.next() == Some("") && parts.all(|p| ALTIUM_SPLITS.contains(&p))
+                    })
         })
+}
+
+/// path 所在目录内有已计入孔或槽的 Excellon 文件（counted 见 [`counted_drill_paths`]）。
+fn beside_counted_drill(path: &str, counted: &[&str]) -> bool {
+    let dir = split_path(path).0;
+    counted.iter().any(|other| split_path(other).0 == dir)
 }
 
 /// 格式未识别而像钻孔的文件的 ingest_suspected_drill（判据见模块文档步骤 3）。扩展名看该文件的全部
@@ -921,8 +946,12 @@ fn suspected_drill(
         return None;
     }
     let by_content = looks_like_drill(&file.bytes);
-    let named = all_paths(file, duplicates)
-        .find(|path| names_drill(path) && !is_altium_drl_copy(path, counted));
+    let no_holes = has_no_holes(&file.bytes);
+    let named = all_paths(file, duplicates).find(|path| {
+        names_drill(path)
+            && !is_altium_drl_copy(path, counted)
+            && !(no_holes && beside_counted_drill(path, counted))
+    });
     let reason = match (named, by_content) {
         (Some(_), false) => "its extension is used only for drill files",
         (None, true) => "it has lines that are only X/Y coordinates",

@@ -1266,6 +1266,58 @@ fn suspected_drill_companion_rule_is_narrow() {
     }
 }
 
+/// Altium 按孔型与镀铜拆分输出：Board.DRL 是全部 .TXT 的副本。后缀不在表中、主干或目录不同、没有计入任何孔的
+/// .TXT 不算。
+#[test]
+fn suspected_drill_skips_altium_split_companions() {
+    for (name, text, trusted) in [
+        ("Board-RoundHoles.TXT", READABLE_DRILL, true),
+        ("BOARD-RoundHoles-NonPlated.txt", READABLE_DRILL, true),
+        ("Board-Plated.TXT", READABLE_DRILL, true),
+        ("Board-SlotHoles.TXT", SLOT_ONLY_DRILL, true),
+        ("Board-NPTH.TXT", READABLE_DRILL, false),
+        ("Board2-Plated.TXT", READABLE_DRILL, false),
+        ("Boardplated.TXT", READABLE_DRILL, false),
+        ("nc/Board-Plated.TXT", READABLE_DRILL, false),
+        ("Board-Plated.TXT", HEADER_ONLY_DRILL, false),
+        ("Board-Plated.TXT", "drill notes\n", false),
+    ] {
+        let out = inspect_pkg(&[(name, text), ("Board.DRL", BINARY_DRILL)]);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{name}: {out}");
+    }
+}
+
+/// 只有刀具表的 .drl（Eagle drill rack）与没有路由的 .rou（Allegro）没有孔：同一目录已有计入孔的 Excellon 时
+/// 不算疑似。
+#[test]
+fn suspected_drill_skips_holeless_file_beside_drill() {
+    let rack = "T01 0.0200in\r\nT02  1.00mm\r\n\r\n";
+    let rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\nM16\r\nG40\r\nM30\r\n";
+    let routed = "%\r\nG90\r\nG00X1Y1\r\nM15\r\nG01X2\r\nM16\r\nM30\r\n";
+    let plunge = "%\r\nG90\r\nM15\r\nM16\r\nM30\r\n";
+    let cases: [(&[(&str, &str)], bool); 10] = [
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", rou)], true),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", routed)], false),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", plunge)], false),
+        (&[("b-1-4.drl", HEADER_ONLY_DRILL), ("b.rou", rou)], false),
+        (&[("b.rou", rou)], false),
+        (&[("b.drd", READABLE_DRILL), ("b.drl", rack)], true),
+        (&[("b.xln", READABLE_DRILL), ("toollist.b.drl", rack)], true),
+        (&[("b.drl", rack)], false),
+        (&[("a/b.drd", READABLE_DRILL), ("b/b.drl", rack)], false),
+        (
+            &[("b.drd", READABLE_DRILL), ("b.drl", "T01 0.0200in\nX1\n")],
+            false,
+        ),
+    ];
+    for (files, trusted) in cases {
+        let out = inspect_pkg(files);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{files:?}: {out}");
+    }
+}
+
 /// total_slots = G85 槽 + 路由槽，按 tool 与整板分别给出。
 #[test]
 fn slots_split_into_g85_and_routed() {

@@ -65,6 +65,33 @@ pub fn looks_like_drill(bytes: &[u8]) -> bool {
     !window.contains(&0) && lines(window).any(is_coordinate_pair)
 }
 
+/// 内容确定没有孔位：每个非空行都是 `;` 注释、`%`、下刀（`M15`）以外不带坐标的单个命令（`G90`、`M30`），或
+/// 刀具表的一行（`T<编号> <直径>in` 或 `mm`）。例如 Eagle 的 drill rack、拼板工具的 toollist，以及 Allegro 在
+/// 板子没有路由时仍输出的 .rou。
+pub fn has_no_holes(bytes: &[u8]) -> bool {
+    let mut rows = lines(bytes).filter(|row| !row.is_empty()).peekable();
+    rows.peek().is_some() && rows.all(is_holeless_row)
+}
+
+fn is_holeless_row(row: &[u8]) -> bool {
+    let digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    let mut words = row
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    match (words.next(), words.next(), words.next()) {
+        (Some([b';', ..]), _, _) | (Some(b"%"), None, _) => true,
+        (Some(b"M15"), _, _) => false,
+        (Some([b'G' | b'M' | b'F' | b'S' | b'T', number @ ..]), None, _) => digits(number),
+        (Some([b'T', number @ ..]), Some(size), None) => {
+            let size = size
+                .strip_suffix(b"in")
+                .or_else(|| size.strip_suffix(b"mm"));
+            digits(number) && size.is_some_and(is_number)
+        }
+        _ => false,
+    }
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -102,22 +129,24 @@ fn is_coordinate_line(line: &[u8]) -> bool {
     rest.first().is_some_and(u8::is_ascii_digit)
 }
 
-/// 整行（去掉行尾空白）恰为 `X<数>Y<数>`；数为可选符号 + 数字，至多一个小数点。
+/// 可选符号 + 数字，至多一个小数点。
+fn is_number(text: &[u8]) -> bool {
+    let text = text
+        .strip_prefix(b"+")
+        .or_else(|| text.strip_prefix(b"-"))
+        .unwrap_or(text);
+    text.iter().any(u8::is_ascii_digit)
+        && text.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+        && text.iter().filter(|b| **b == b'.').count() <= 1
+}
+
+/// 整行（去掉行尾空白）恰为 `X<数>Y<数>`（[`is_number`]）。
 fn is_coordinate_pair(line: &[u8]) -> bool {
-    let number = |text: &[u8]| {
-        let text = text
-            .strip_prefix(b"+")
-            .or_else(|| text.strip_prefix(b"-"))
-            .unwrap_or(text);
-        text.iter().any(u8::is_ascii_digit)
-            && text.iter().all(|b| b.is_ascii_digit() || *b == b'.')
-            && text.iter().filter(|b| **b == b'.').count() <= 1
-    };
     let Some(rest) = line.trim_ascii_end().strip_prefix(b"X") else {
         return false;
     };
     let mut parts = rest.splitn(2, |b| *b == b'Y');
-    matches!((parts.next(), parts.next()), (Some(x), Some(y)) if number(x) && number(y))
+    matches!((parts.next(), parts.next()), (Some(x), Some(y)) if is_number(x) && is_number(y))
 }
 
 #[cfg(test)]
@@ -140,6 +169,35 @@ mod tests {
             "X1Y2Y3", "X1Y2\n\0",
         ] {
             assert!(!looks_like_drill(text.as_bytes()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn has_no_holes_needs_every_line_without_a_hole() {
+        for text in [
+            "T01 0.0200in\r\nT02  1.00mm\r\n\r\n",
+            ";EXTENTS: -2.5 -2.5 25.5 6.5\r\n%\r\nG90\r\nF1\r\nM16\r\nG40\r\nM30\r\n",
+            "T01\nM30",
+        ] {
+            assert!(has_no_holes(text.as_bytes()), "{text:?}");
+        }
+        for text in [
+            "",
+            "\r\n",
+            "G90\nX1Y2\nM30",
+            "X1",
+            "R5",
+            "T1X1",
+            "T1 X1in",
+            "G90\nM15\nM16",
+            "T1 0.02",
+            "T10.02in",
+            "T 0.02in",
+            "PU100,200;",
+            "# comment",
+            "T1\n\0",
+        ] {
+            assert!(!has_no_holes(text.as_bytes()), "{text:?}");
         }
     }
 
