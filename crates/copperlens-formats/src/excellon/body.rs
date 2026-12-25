@@ -1075,7 +1075,9 @@ impl<'p> Machine<'p> {
             self.tool_missing(route.pos, true);
             return;
         };
-        self.out.counts.entry(tool).or_default().slots += 1;
+        let counts = self.out.counts.entry(tool).or_default();
+        counts.slots += 1;
+        counts.routed_slots += 1;
         if self.grid().is_none() || route.broken {
             return;
         }

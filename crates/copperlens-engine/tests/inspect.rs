@@ -1265,3 +1265,19 @@ fn suspected_drill_companion_rule_is_narrow() {
         assert_eq!(suspected_paths(&out), [path], "{files:?}: {out}");
     }
 }
+
+/// total_slots = G85 槽 + 路由槽，按 tool 与整板分别给出。
+#[test]
+fn slots_split_into_g85_and_routed() {
+    let text = "M48\nFMAT,2\nMETRIC\nT01C0.5\n%\nG90\nG05\nT01\nX1.0Y1.0G85X3.0Y1.0\n\
+                X1.0Y2.0G85X3.0Y2.0\nG00X5.0Y1.0\nM15\nG01X7.0Y1.0\nM16\nG05\nM30\n";
+    let out = inspect_pkg(&[("b.drl", text)]);
+    let holes = &out["data"]["board"]["holes"];
+    let tool = &out["data"]["layers"][0]["drill"]["tools"][0];
+    for counts in [holes, tool] {
+        assert_eq!(counts["g85_slots"], 2, "{out}");
+        assert_eq!(counts["routed_slots"], 1, "{out}");
+    }
+    assert_eq!(holes["total_slots"], 3, "{out}");
+    assert_eq!(tool["slots"], 3, "{out}");
+}

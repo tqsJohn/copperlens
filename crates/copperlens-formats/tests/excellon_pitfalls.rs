@@ -736,8 +736,22 @@ fn g85_slot_counted_per_tool() {
             ),
         ]
     );
-    assert_eq!(doc.counts[&1], ToolCounts { hits: 2, slots: 0 });
-    assert_eq!(doc.counts[&2], ToolCounts { hits: 1, slots: 2 });
+    assert_eq!(
+        doc.counts[&1],
+        ToolCounts {
+            hits: 2,
+            slots: 0,
+            routed_slots: 0
+        }
+    );
+    assert_eq!(
+        doc.counts[&2],
+        ToolCounts {
+            hits: 1,
+            slots: 2,
+            routed_slots: 0
+        }
+    );
     assert!(doc.counts_trusted);
 }
 
@@ -781,7 +795,14 @@ fn route_m15_m16_slot_with_arc_radius() {
     assert_eq!(ex * ex + ey * ey, 2_000_000i128 * 2_000_000);
     assert!(sx * ey - sy * ex <= 0);
     // G85 槽与路由槽都按 tool 计入 slots
-    assert_eq!(doc.counts[&1], ToolCounts { hits: 0, slots: 2 });
+    assert_eq!(
+        doc.counts[&1],
+        ToolCounts {
+            hits: 0,
+            slots: 2,
+            routed_slots: 1
+        }
+    );
 }
 
 #[test]
@@ -815,7 +836,14 @@ fn route_bare_coordinates_continue_motion_siemens() {
             },
         ]
     );
-    assert_eq!(doc.counts[&1], ToolCounts { hits: 0, slots: 1 });
+    assert_eq!(
+        doc.counts[&1],
+        ToolCounts {
+            hits: 0,
+            slots: 1,
+            routed_slots: 1
+        }
+    );
 }
 
 #[test]

@@ -112,6 +112,9 @@ pub(super) struct JobSummary {
 pub(super) struct HoleSummary {
     pub total_hits: u64,
     pub total_slots: u64,
+    /// total_slots 中的 G85 直线槽与路由槽（M15 … M16）。
+    pub g85_slots: u64,
+    pub routed_slots: u64,
     pub counts_trusted: bool,
     pub by_diameter: Vec<HoleBucket>,
 }
@@ -221,6 +224,8 @@ pub(super) struct ToolSummary {
     pub plating_source: Option<Source>,
     pub hits: u64,
     pub slots: u64,
+    pub g85_slots: u64,
+    pub routed_slots: u64,
 }
 
 /// 组装 inspect 的 data；返回值第二项为 layer_pii_redacted（每层最多一条）、光圈尺寸的
@@ -378,6 +383,8 @@ fn holes(board: &BoardModel) -> HoleSummary {
     let mut summary = HoleSummary {
         total_hits: 0,
         total_slots: 0,
+        g85_slots: 0,
+        routed_slots: 0,
         counts_trusted: !board.files.iter().any(|f| f.suspected_drill),
         by_diameter: Vec::new(),
     };
@@ -390,6 +397,8 @@ fn holes(board: &BoardModel) -> HoleSummary {
         for (number, counts) in &doc.counts {
             summary.total_hits += counts.hits;
             summary.total_slots += counts.slots;
+            summary.g85_slots += counts.slots - counts.routed_slots;
+            summary.routed_slots += counts.routed_slots;
             if counts.hits == 0 && counts.slots == 0 {
                 continue;
             }
@@ -708,6 +717,8 @@ fn drill_summary(doc: &DrillDoc, redactor: &mut Redactor) -> DrillSummary {
                     plating_source: tool.plating.source,
                     hits: counts.hits,
                     slots: counts.slots,
+                    g85_slots: counts.slots - counts.routed_slots,
+                    routed_slots: counts.routed_slots,
                 }
             })
             .collect(),

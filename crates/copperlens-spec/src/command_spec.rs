@@ -377,7 +377,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   \"*\" segment that matches exactly one path segment; the fields actually \
                   blocked are those that are null in data. holes.counts_trusted is false when the \
                   hole counts may be incomplete, for example when a suspected drill file is not \
-                  recognized (ingest_suspected_drill).",
+                  recognized (ingest_suspected_drill). holes.total_slots is g85_slots plus \
+                  routed_slots.",
         args: &[
             INPUTS,
             EXCELLON_FORMAT,

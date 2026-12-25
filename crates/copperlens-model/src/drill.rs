@@ -153,6 +153,8 @@ pub struct DrillSlot {
 pub struct ToolCounts {
     pub hits: u64,
     pub slots: u64,
+    /// slots 中的路由槽（M15 … M16）；其余为 G85 直线槽。
+    pub routed_slots: u64,
 }
 
 /// 一个 Excellon 文件的 L2 结果。
