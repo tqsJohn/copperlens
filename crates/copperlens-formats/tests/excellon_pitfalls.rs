@@ -1372,6 +1372,7 @@ fn unknown_line_without_a_hole_keeps_counts() {
         "M47 File: TUTOR.th",
         "C1,81.45,13.90,Top,270.0",
         "R12 10k SMD0603 X12.5 Y3.0",
+        "J1 NC X12.5 Y3.0",
         "G04 pad X1.0Y1.0*",
         "/",
         "M99",

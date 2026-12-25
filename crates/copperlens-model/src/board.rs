@@ -69,8 +69,8 @@ pub struct BoardModel {
 }
 
 impl BoardModel {
-    /// 可能漏读钻孔的文件：[`BoardModel::uncounted_drills`]，以及孔数不可信的 Excellon 层。为空时全部钻孔
-    /// 都已计入；不为空时孔数不可信，由全部孔得出的最小环宽不能给出。
+    /// 可能漏读钻孔的文件：[`BoardModel::uncounted_drills`]，以及孔数不可信的 Excellon 层。为空时没有发现漏读的
+    /// 线索；不为空时孔数不可信，由全部孔得出的最小环宽不能给出。
     pub fn drill_gaps(&self) -> Vec<&str> {
         let untrusted = self.layers.iter().filter(|l| match &l.content {
             LayerContent::Drill(doc) => !doc.counts_trusted,

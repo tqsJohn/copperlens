@@ -1288,6 +1288,9 @@ fn suspected_drill_skips_altium_split_companions() {
         ("BOARD-RoundHoles-NonPlated.txt", READABLE_DRILL, true),
         ("Board-Plated.TXT", READABLE_DRILL, true),
         ("Board-SlotHoles.TXT", SLOT_ONLY_DRILL, true),
+        ("Board-RectHoles.TXT", SLOT_ONLY_DRILL, true),
+        ("Board-SquareHoles.TXT", READABLE_DRILL, true),
+        ("Board-BoardEdgeRout.TXT", SLOT_ONLY_DRILL, true),
         ("Board-NPTH.TXT", READABLE_DRILL, false),
         ("Board2-Plated.TXT", READABLE_DRILL, false),
         ("Boardplated.TXT", READABLE_DRILL, false),
@@ -1302,17 +1305,28 @@ fn suspected_drill_skips_altium_split_companions() {
 }
 
 /// 只有刀具表的 .drl（Eagle drill rack）与没有路由的 .rou（Allegro）没有孔：同一目录已有计入孔的 Excellon 时
-/// 不算疑似。
+/// 不算疑似。截断到只剩文件头的不算没有孔。
 #[test]
 fn suspected_drill_skips_holeless_file_beside_drill() {
     let rack = "T01 0.0200in\r\nT02  1.00mm\r\n\r\n";
     let rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\nM16\r\nG40\r\nM30\r\n";
     let routed = "%\r\nG90\r\nG00X1Y1\r\nM15\r\nG01X2\r\nM16\r\nM30\r\n";
     let plunge = "%\r\nG90\r\nM15\r\nM16\r\nM30\r\n";
-    let cases: [(&[(&str, &str)], bool); 10] = [
+    let cut_rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\n";
+    let cut_drl = ";T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS \
+                   Quantity = 3\r\n%\r\n";
+    let late = format!("{}{plunge}", "; note\n".repeat(12_000));
+    let cases: [(&[(&str, &str)], bool); 13] = [
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", rou)], true),
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", routed)], false),
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", plunge)], false),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", cut_rou)], false),
+        (
+            &[("b-1-4.drl", READABLE_DRILL), ("b-1-2.drl", cut_drl)],
+            false,
+        ),
+        // 嗅探窗口之后的下刀
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", &late)], false),
         (&[("b-1-4.drl", HEADER_ONLY_DRILL), ("b.rou", rou)], false),
         (&[("b.rou", rou)], false),
         (&[("b.drd", READABLE_DRILL), ("b.drl", rack)], true),
@@ -1362,10 +1376,12 @@ fn gerber_drill_layer_holes_not_counted() {
     let routed = "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nG00X1.0Y1.0\nM15\nG01X3.0Y1.0\n\
                   M16\nG05\nM30\n";
     let map = more.replace("Plated,1,2,PTH,Drill", "Drillmap");
+    // Excellon 的孔不按坐标排序
+    let unsorted = "M48\nMETRIC\nT1C0.3\n%\nT1\nX5.0Y1.0\nX3.0Y1.0\nX1.0Y1.0\nM30\n";
     // 没有 X2 或 X2 互相矛盾：角色未知，只凭扩展名
     let conflicting = format!("%TF.FileFunction,Soldermask,Top*%\n{same}");
     let (plain, plain_more) = (without_x2(&same), without_x2(&more));
-    let cases: [(&[(&str, &str)], bool); 17] = [
+    let cases: [(&[(&str, &str)], bool); 18] = [
         (&[("b.drl", &plain)], false),
         // 内容重复而只保留 a.gbr：扩展名要看全部拷贝
         (&[("a.gbr", &plain), ("b.drl", &plain)], false),
@@ -1376,6 +1392,7 @@ fn gerber_drill_layer_holes_not_counted() {
         (&[("b.xln", SLOT_ONLY_DRILL), ("b.drl", &plain_more)], true),
         (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &same)], true),
         (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &more)], false),
+        (&[("b.drl", unsorted), ("b-PTH.gbr", &more)], true),
         (&[("b.drl", SLOT_ONLY_DRILL), ("b-PTH.gbr", &slot)], true),
         (&[("b.drl", HEADER_ONLY_DRILL), ("b-PTH.gbr", &same)], false),
         (&[("b-PTH.gbr", &same)], false),
