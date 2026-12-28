@@ -5,6 +5,9 @@
 //! 钢网、丝印 SUBCLASS 下结论；板框只在底片没有其他内容时认定。记录不完整、不是正片，或内容互相
 //! 矛盾时为 [`HeaderMatch::Undecided`]，此时由 [`allows_name`] 判断文件名给出的角色能否采用。CLASS /
 //! SUBCLASS 按 ASCII 大小写不敏感比较，重复的行按一行计。
+//!
+//! 底片是否写明为负片由 [`negative_mode`] 给出，不要求记录完整；角色不能确定时，是否可能有铜由
+//! [`states_copper`] 给出。
 
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
@@ -261,6 +264,40 @@ fn origin(header: &GerberHeader) -> Option<SrcPos> {
     Some(found.pos)
 }
 
+/// 文件头写明底片是负片（有一条 `Mode` 行的值为 Negative）时，该行的位置；不要求记录完整。
+pub fn negative_mode(header: &GerberHeader) -> Option<SrcPos> {
+    origin(header)?;
+    let mut modes = header.comments.iter().filter(|c| {
+        field(c).is_some_and(|(key, value)| key == "Mode" && value.eq_ignore_ascii_case("Negative"))
+    });
+    modes.next().map(|c| c.pos)
+}
+
+/// 写明 ETCH 的底片上第一条不是导体、焊盘或过孔的内容（板框、图框等）的位置。它们画在同一张图形里，
+/// 无法与铜区分。
+pub fn non_copper_on_etch(header: &GerberHeader) -> Option<SrcPos> {
+    let contents = readable(header)?;
+    etch(&contents)?;
+    contents.iter().find(|c| !c.is_conductor()).map(|c| c.pos)
+}
+
+/// 从文件头写明的内容看，底片上是否可能有铜，不看 Mode：Some(true) 为写明 ETCH；Some(false) 为记录完整、没有
+/// 任何导体、焊盘或过孔，且写明阻焊、钢网、丝印或装配，或全部内容只是图纸与说明。其余（含不是 Allegro 的
+/// 文件头）为 None。
+pub fn states_copper(header: &GerberHeader) -> Option<bool> {
+    if etch(&readable(header)?).is_some() {
+        return Some(true);
+    }
+    let contents = layer_contents(record(header, origin(header)?).ok()?).ok()?;
+    if contents.iter().any(Content::is_conductor) {
+        return None;
+    }
+    let other_function = contents
+        .iter()
+        .any(|c| c.function().is_some() || c.is_assembly());
+    (other_function || contents.iter().all(|c| c.has_class(&DOCUMENT_CLASSES))).then_some(false)
+}
+
 /// `Layer` 行的值；不是 CLASS/SUBCLASS 时为 None。有损解码后含 U+FFFD 的名字无法比较：不同的原文可能
 /// 解码成相同的文本。
 fn content(value: &str, pos: SrcPos) -> Option<Content<'_>> {
@@ -276,6 +313,20 @@ fn content(value: &str, pos: SrcPos) -> Option<Content<'_>> {
 }
 
 fn record_contents(header: &GerberHeader, origin: SrcPos) -> Result<Vec<Content<'_>>, HeaderMatch> {
+    let record = record(header, origin)?;
+    let modes: Vec<(&str, SrcPos)> = values(record, "Mode").collect();
+    if !matches!(modes.as_slice(), [("Positive", _)]) {
+        let pos = modes.last().map_or(record[0].pos, |m| m.1);
+        return Err(HeaderMatch::Undecided {
+            reason: NOT_POSITIVE,
+            pos,
+        });
+    }
+    layer_contents(record)
+}
+
+/// 唯一一份完整的识别记录中的注释；不要求 Mode 为 Positive。
+fn record(header: &GerberHeader, origin: SrcPos) -> Result<&[HeaderComment], HeaderMatch> {
     let undecided = |reason, pos| Err(HeaderMatch::Undecided { reason, pos });
     if header.truncated {
         return undecided(TRUNCATED, origin);
@@ -291,24 +342,29 @@ fn record_contents(header: &GerberHeader, origin: SrcPos) -> Result<Vec<Content<
             .map(|(i, _)| i)
             .collect()
     };
-    let record = match (marks(BEGIN).as_slice(), marks(END).as_slice()) {
-        (&[begin], &[end]) if begin < end => &header.comments[begin..end],
-        _ => return undecided(NO_RECORD, origin),
-    };
-    let values = |name: &'static str| {
-        record.iter().filter_map(move |c| {
-            field(c)
-                .filter(|(key, _)| *key == name)
-                .map(|(_, value)| (value, c.pos))
-        })
-    };
-
-    let modes: Vec<(&str, SrcPos)> = values("Mode").collect();
-    if !matches!(modes.as_slice(), [("Positive", _)]) {
-        return undecided(NOT_POSITIVE, modes.last().map_or(record[0].pos, |m| m.1));
+    match (marks(BEGIN).as_slice(), marks(END).as_slice()) {
+        (&[begin], &[end]) if begin < end => Ok(&header.comments[begin..end]),
+        _ => undecided(NO_RECORD, origin),
     }
+}
+
+/// 记录中键为 name 的各行的值与位置。
+fn values<'a>(
+    record: &'a [HeaderComment],
+    name: &'static str,
+) -> impl Iterator<Item = (&'a str, SrcPos)> {
+    record.iter().filter_map(move |c| {
+        field(c)
+            .filter(|(key, _)| *key == name)
+            .map(|(_, value)| (value, c.pos))
+    })
+}
+
+/// 记录中各条 `Layer` 行的内容（至少一条）；有不能读出的行时为 Err。
+fn layer_contents(record: &[HeaderComment]) -> Result<Vec<Content<'_>>, HeaderMatch> {
+    let undecided = |reason, pos| Err(HeaderMatch::Undecided { reason, pos });
     let mut contents = Vec::new();
-    for (value, pos) in values("Layer") {
+    for (value, pos) in values(record, "Layer") {
         let Some(content) = content(value, pos) else {
             return undecided(NO_CONTENT, pos);
         };

@@ -31,6 +31,8 @@
 //!   measured 精确 [0, 0]，method = "containment"），判 fail；孔心不在铜内但有带孔焊盘的 owner /
 //!   possible owner 时同一规则的实体 measured = [0, ⌈rmax + slack − r_lo⌉]（empirical，method =
 //!   "pad_hole"，取最大的 rmax），上界为 0 时判 fail，否则 uncertain；
+//! - 底片混有板框等其他内容的铜层（[`is_mixed_copper_film`]）不给 pass，改为 uncertain，fail 保留：这些线
+//!   可能把近处的铜与孔的焊盘连成一块，使它不参与比较；NPTH 铜环实体的判定不变；
 //! - 工作量按每层 SPACING_PAIR_EVAL_MAX 封顶（分岛与孔扫描合计，先计数后求值），超限该层 blocked
 //!   （measure_work_budget_exceeded），不输出部分列表。
 
@@ -68,9 +70,10 @@ use crate::audit::threshold_spacing::{
     evidence_at, overflow_diag, pair_budget_diag, push_entity, radius_nm, shape_slack, EntityMeta,
     BOOLEAN_HIDDEN_MERGE_POSSIBLE,
 };
-use crate::load::synthetic_kind;
+use crate::load::{is_mixed_copper_film, synthetic_kind};
 use crate::measure::area::file_start;
 use crate::measure::config::{D_EMP_NM, SPACING_PAIR_EVAL_MAX};
+use crate::measure::uncertain::NON_COPPER_CONTENT_ON_FILM;
 use crate::measure::{Candidate, MinTracker};
 
 const CHECK: AuditCheck = AuditCheck::HoleToCopper;
@@ -578,6 +581,7 @@ fn scope(
         path,
         items,
         shapes,
+        mixed_film: is_mixed_copper_film(layer.layer),
     };
     match evaluate(&copper, table, &sets, pair_max) {
         Ok(LayerOutcome::Evaluated(sink)) => report(ScopeResult::Evaluated(sink)),
@@ -653,6 +657,7 @@ struct Copper<'a> {
     path: &'a str,
     items: &'a [Item],
     shapes: &'a [ScaledShape],
+    mixed_film: bool,
 }
 
 /// 一个形状对某孔的比较方式（由 Ownership 与孔类别决定，见模块文档）。
@@ -722,6 +727,10 @@ fn evaluate(
     if hidden_merge {
         sink.coverage_loss(BOOLEAN_HIDDEN_MERGE_POSSIBLE);
     }
+    if copper.mixed_film {
+        sink.coverage_loss(NON_COPPER_CONTENT_ON_FILM);
+    }
+    let coverage_loss = hidden_merge || copper.mixed_film;
     let slack2 = ovf(i128::from(slack).checked_mul(2))?;
     let radius_s = ovf(scale(radius))?;
     let ring = npth_ring_set();
@@ -888,10 +897,10 @@ fn evaluate(
             }
         }
         if tracker.best().is_none() {
-            sink.count_beyond(1, &class.set, hidden_merge);
+            sink.count_beyond(1, &class.set, coverage_loss);
             continue;
         }
-        push_entity(&mut sink, &class.set, tracker, hidden_merge, meta(), |c| {
+        push_entity(&mut sink, &class.set, tracker, coverage_loss, meta(), |c| {
             let (k, j) = c.pair;
             let prim = &table.prims[k];
             let reach = search_reach(radius_s, a_max, prim, slack)?;

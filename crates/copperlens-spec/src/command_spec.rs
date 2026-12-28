@@ -188,7 +188,8 @@ pub const GERBER_FORMAT: ArgSpec = flag(
 pub const IMAGE_POLARITY: ArgSpec = flag(
     "image_polarity",
     ArgType::StringList,
-    "Per-file Gerber image polarity, as <file>=<positive|negative>. Repeatable.",
+    "Per-file Gerber image polarity, as <file>=<positive|negative>. Needed when the file has \
+     %IPNEG*% or an Allegro header with Mode: Negative. Repeatable.",
 );
 
 pub const ARC_MODE: ArgSpec = flag(

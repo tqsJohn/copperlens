@@ -32,6 +32,8 @@ crate::diag_codes! {
         /// 没有 Profile 层，gbrjob 也没有声明 Size：板框未知。板框与其他内容画在同一张 Allegro 底片上时，
         /// message 说明该底片，resolve_with 不建议把它声明为板框。
         OutlineMissing => ("layer_outline_missing", Degraded, ["layer_role"]),
+        /// Allegro 铜层底片的文件头写明还有板框、图框等内容：它们计入铜的测量值。
+        CopperFilmMixed => ("layer_copper_film_mixed", Warning, []),
         /// 多个层被识别为 Profile：板框有歧义。
         OutlineMultiple => ("layer_outline_multiple", Ambiguous, ["layer_role"]),
         /// 没有角色已知为铜的层：铜层数未知（不是 0），也没有可测量的铜层。

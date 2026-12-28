@@ -4,7 +4,10 @@
 use copperlens_model::drill::Plating;
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
-use copperlens_naming::allegro::{allows_name, inner_indices, inner_layer_name, mixed_outline};
+use copperlens_naming::allegro::{
+    allows_name, inner_indices, inner_layer_name, mixed_outline, negative_mode, non_copper_on_etch,
+    states_copper,
+};
 use copperlens_naming::{
     board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_dielectric,
     names_non_copper, outline_fallback, HeaderMatch, NamingMatch, Strength, Vendor,
@@ -1125,6 +1128,121 @@ fn allegro_name_compatibility() {
     }
     // 不是 Allegro 的文件头：不适用
     assert_eq!(allows_name(&GerberHeader::default(), CopperTop), None);
+}
+
+/// 有一条 Mode 行为 Negative（不分大小写）时给出它的位置，不要求记录完整。
+#[test]
+fn allegro_negative_mode() {
+    let line = |header: &GerberHeader| negative_mode(header).map(|pos| pos.line);
+    let film = |mode| allegro_film(&["ETCH/L2"], mode, false);
+    // 唯一的 Layer 行在第 3 行，Mode 行在第 4 行
+    for (mode, expected) in [
+        (Some("Positive"), None),
+        (Some("Not Negative"), None),
+        (None, None),
+        (Some("Negative"), Some(4)),
+        (Some("NEGATIVE"), Some(4)),
+    ] {
+        assert_eq!(line(&film(mode)), expected, "{mode:?}");
+    }
+    let record = |comments: &[&str]| {
+        let origin = "File Origin:  Cadence Allegro 17.4-S000";
+        header(&[&[origin], comments].concat())
+    };
+    assert_eq!(
+        line(&record(&["Mode: Positive", "Mode: Negative"])),
+        Some(3)
+    );
+    assert_eq!(
+        line(&record(&["Mode: Negative", "Mode: Positive"])),
+        Some(2)
+    );
+    assert_eq!(
+        line(&allegro_film(&["ETCH/L2"], Some("Negative"), true)),
+        Some(4)
+    );
+
+    // 不是 Allegro 的文件头：不适用
+    let other = header(&["File Origin:  Other CAM 1.0", "Mode: Negative"]);
+    assert_eq!(line(&other), None);
+}
+
+/// 写明 ETCH 的底片上第一条不是导体、焊盘或过孔的内容；没有 ETCH 的底片不适用。
+#[test]
+fn allegro_non_copper_on_etch() {
+    // 第 i 条 Layer 行（从 0 起）在第 i + 3 行
+    let rows: [(&[&str], Option<u32>); 9] = [
+        (&["ETCH/TOP", "BOARD GEOMETRY/OUTLINE"], Some(4)),
+        (
+            &["DRAWING FORMAT/TITLE_BLOCK", "PIN/TOP", "ETCH/TOP"],
+            Some(3),
+        ),
+        (&["ETCH/TOP", "PIN/TOP", "REF DES/SILKSCREEN_TOP"], Some(5)),
+        (&["ETCH/TOP", "PIN/SOLDERMASK_TOP"], Some(4)),
+        (&["ETCH/L2", "ROUTE KEEPOUT/ALL"], Some(4)),
+        (&["ETCH/L2", "PIN/L2", "VIA CLASS/L2", "ANTI ETCH/L2"], None),
+        (&["etch/L2"], None),
+        (&["PIN/TOP", "BOARD GEOMETRY/OUTLINE"], None),
+        (&[], None),
+    ];
+    for (layers, expected) in rows {
+        let line = |header: &GerberHeader| non_copper_on_etch(header).map(|pos| pos.line);
+        assert_eq!(line(&allegro_record(layers)), expected, "{layers:?}");
+        // 记录不完整或不是正片时同样判断
+        let film = allegro_film(layers, Some("Negative"), true);
+        assert_eq!(line(&film), expected, "{layers:?}");
+    }
+    let other = header(&["Layer: ETCH/TOP", "Layer: BOARD GEOMETRY/OUTLINE"]);
+    assert_eq!(non_copper_on_etch(&other), None);
+}
+
+/// 角色不能确定的底片是否可能有铜：写明 ETCH 的可能有；记录完整且没有任何导体内容的没有；其余不能判断。
+#[test]
+fn allegro_states_copper() {
+    const MASK: &str = "PIN/SOLDERMASK_TOP";
+    const PASTE: &str = "PIN/PASTEMASK_TOP";
+    const LEGEND: &str = "REF DES/SILKSCREEN_TOP";
+    const ASSEMBLY: &str = "PACKAGE GEOMETRY/ASSEMBLY_TOP";
+    let copper: [&[&str]; 4] = [
+        &["ETCH/GND"],
+        &["ETCH/TOP", LEGEND],
+        &["ETCH/TOP", ASSEMBLY],
+        &["PIN/TOP", "etch/TOP", "ETCH/BOTTOM"],
+    ];
+    let none: [&[&str]; 5] = [
+        &[MASK, PASTE],
+        &[LEGEND, ASSEMBLY],
+        &[MASK],
+        &[MASK, "ROUTE KEEPOUT/ALL"],
+        &["BOARD GEOMETRY/OUTLINE", "DRAWING FORMAT/TITLE_BLOCK"],
+    ];
+    let unclear: [&[&str]; 7] = [
+        &[],
+        &["PIN/TOP"],
+        &["ROUTE KEEPOUT/ALL"],
+        &["CONDUCTOR/GND", MASK, PASTE],
+        &["ANTI ETCH/GND", LEGEND],
+        &["PIN/TOP", ASSEMBLY],
+        &[MASK, "no subclass"],
+    ];
+    for (rows, expected) in [
+        (&copper[..], Some(true)),
+        (&none[..], Some(false)),
+        (&unclear[..], None),
+    ] {
+        for layers in rows {
+            for mode in [Some("Positive"), Some("Negative"), None] {
+                let film = allegro_film(layers, mode, false);
+                assert_eq!(states_copper(&film), expected, "{layers:?} {mode:?}");
+                // 记录不完整：没有读到的部分可能写明了铜
+                let film = allegro_film(layers, mode, true);
+                let expected = expected.filter(|copper| *copper);
+                assert_eq!(states_copper(&film), expected, "{layers:?} {mode:?}");
+            }
+        }
+    }
+    let other = header(&["Layer: ETCH/TOP"]);
+    assert_eq!(states_copper(&other), None);
 }
 
 /// Eagle 的层号从两端向中间使用：只有对称的集合能换算，与文件次序无关。

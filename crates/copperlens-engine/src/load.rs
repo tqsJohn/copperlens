@@ -6,7 +6,8 @@
 //! 2. 校验按文件覆盖参数（先于任何解析）：file 逐字节等于某个输入 path，参数适用于该文件的格式，
 //!    取值合法，同一 (file, arg) 只出现一次；任一不满足 → invalid_args；
 //! 3. 按嗅探格式调用 Gerber / Excellon / gbrjob 的 Importer（只传本文件的覆盖），无法识别的文件
-//!    只登记为 BoardFile。孔没有计入孔数的钻孔文件（[`uncounted_drills`]）各出一条
+//!    只登记为 BoardFile。Allegro 文件头写明 `Mode: Negative` 的底片，图像极性与 %IPNEG 一样不能确定
+//!    （[`block_negative_film`]）。孔没有计入孔数的钻孔文件（[`uncounted_drills`]）各出一条
 //!    ingest_suspected_drill：
 //!    - 格式未识别，而扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含整行坐标的文件。只凭扩展名命中的
 //!      有两种例外：二进制 .DRL，在同一目录（含 zip 内目录）有主干同名、或同名后接 [`ALTIUM_SPLITS`]、
@@ -31,9 +32,12 @@
 //!    去掉它已有的 layer_role_unknown。然后求叠层顺序，还要求没有角色未知的 Gerber 层，没有成为层的文件与
 //!    job 的声明也没有表明可能有没检查到的铜（`identify::open_stack_diag`）。铜层都不是取自 Allegro 文件头
 //!    或弱文件名规则时有例外：底层声明的序号等于铜层数时不检查，文件名表明不是铜层的文件与
-//!    [`not_copper_files`] 不算；但文件名是铜层而文件头与之矛盾的底片总是算。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
+//!    [`not_copper_files`] 不算；但文件名是铜层而文件头与之矛盾的底片总是算。Allegro 底片先看文件头写明的内容
+//!    （`allegro::states_copper`）：有 ETCH 的总是算；没有铜的，铜层都不是取自 Allegro 文件头或弱文件名规则时
+//!    不算；不能判断时才看文件名。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
 //!    （`identify::number_inner_layers`）；之后去掉由文件名推出而与位置不符的内层序号
-//!    （`identify::drop_misnumbered`）；
+//!    （`identify::drop_misnumbered`）；铜层底片的文件头写明还有板框等其他内容时，全包出一条
+//!    layer_copper_film_mixed（[`is_mixed_copper_film`]），按最终角色判断；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -59,17 +63,20 @@ use copperlens_geom::expand::{
 use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
-    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, GerberCode, IngestCode, LayerCode,
+    assign_ids, sort_diagnostics, Candidate, Chosen, CommonCode, Confidence, DiagCode, DiagId,
+    Diagnostic, GerberCode, IngestCode, LayerCode, ResolveArg,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{
-    BBox, FilePolarity, GerberHeader, ImagePolarity, ObjectKind, Polarity, Segment, SrcPos,
+    BBox, FilePolarity, GerberDoc, GerberHeader, ImagePolarity, ObjectKind, Polarity, Segment,
+    SrcPos,
 };
 use copperlens_model::json::coord_in_json_range as json_coord_ok;
 use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Source, SourceFile, SourceFileId, Span};
+use copperlens_naming::allegro::{negative_mode, non_copper_on_etch};
 use copperlens_naming::{classify, mechanical_layer, names_dielectric};
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
@@ -144,7 +151,10 @@ pub fn load_board(
             .collect();
         match file.format {
             Some(FormatKind::Gerber) => {
-                let (doc, diags) = GerberImporter::import(file, &own);
+                let (mut doc, mut diags) = GerberImporter::import(file, &own);
+                if let Some(doc) = &mut doc {
+                    block_negative_film(&file.path, &own, doc, &mut diags);
+                }
                 parsed.push(Parsed {
                     file,
                     format: FormatKind::Gerber,
@@ -279,13 +289,27 @@ pub fn load_board(
         diagnostics.retain(|d| d.code != LayerCode::RoleUnknown.into() || !same_file(d));
         diagnostics.push(diag);
     }
-    let not_copper = not_copper_files(&files, &duplicates, &layers, &layer_files, &truncated);
+    // 结束标记之后还有数据的文件不是空的，只是没有读取
+    let mut unread = truncated.clone();
+    unread.extend(
+        layers
+            .iter()
+            .zip(&layer_diags)
+            .filter(|(_, diags)| {
+                diags
+                    .iter()
+                    .any(|d| d.code == GerberCode::DataAfterEnd.into())
+            })
+            .map(|(layer, _)| layer.file),
+    );
+    let not_copper = not_copper_files(&files, &duplicates, &layers, &layer_files, &unread);
     let open_stack =
         identify::open_stack_diag(&layers, &unseen_copper, &not_copper, &unmatched_jobs);
     if open_stack.is_none() {
         identify::number_inner_layers(&mut layers);
     }
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
+    diagnostics.extend(mixed_film_diag(&layers));
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (mut stack_order, mut stack_diags) =
         identify::stack_order(&identities, &layer_paths, job_layer_number);
@@ -487,6 +511,93 @@ pub fn summarize_layers(board: &BoardModel, meter: &mut WorkMeter) -> Vec<Option
             })
         })
         .collect()
+}
+
+/// 铜层底片的文件头写明还画有板框、图框等内容：这些线条与铜分不开，可能把不相连的铜连成一块。
+pub(crate) fn is_mixed_copper_film(layer: &BoardLayer) -> bool {
+    layer.identity.role.known().is_some_and(|r| r.is_copper())
+        && header(&layer.content)
+            .and_then(non_copper_on_etch)
+            .is_some()
+}
+
+/// 文件头写明还画有板框、图框等内容的铜层底片：不阻断，说明哪些结果会把它们当作铜。全包一条，没有 span：排在
+/// 最前，不会因不阻断的诊断过多而被省略。
+fn mixed_film_diag(layers: &[BoardLayer]) -> Option<Diagnostic> {
+    let paths: Vec<&str> = layers
+        .iter()
+        .filter(|l| is_mixed_copper_film(l))
+        .map(|l| l.path.as_str())
+        .collect();
+    (!paths.is_empty()).then(|| {
+        Diagnostic::new(
+            LayerCode::CopperFilmMixed,
+            format!(
+                "the Allegro film headers state content other than copper (for example the board \
+                 outline) on {} copper film(s): it cannot be told apart from copper and is included \
+                 in copper_area, min_width, min_spacing and the copper checks of audit: {}",
+                paths.len(),
+                identify::listed(&paths)
+            ),
+        )
+    })
+}
+
+/// Allegro 文件头写明 `Mode: Negative` 时，图形画的可能是没有铜的地方，而文件没有用 %IPNEG 声明：图像极性不能
+/// 确定，与 %IPNEG 同样处理：没有 image_polarity 覆盖时为 Blocked；有覆盖时值已由解析器取自覆盖，这里只留下记录
+/// （诊断填 chosen，另有一条 gerber_override_applied）。
+fn block_negative_film(
+    path: &str,
+    own: &[FileOverride],
+    doc: &mut GerberDoc,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Some(pos) = negative_mode(&doc.header) else {
+        return;
+    };
+    let ipneg = DiagCode::from(GerberCode::ImagePolarityNegative);
+    if doc.file_polarity == Some(FilePolarity::Negative) || diags.iter().any(|d| d.code == ipneg) {
+        return;
+    }
+    let values = ["positive", "negative"];
+    let mut diag = Diagnostic::new(
+        ipneg,
+        "the Allegro file header states Mode: Negative but the file has no %IPNEG*%: the graphics may show where material is absent",
+    )
+    .with_span(pos.to_span(path))
+    .with_candidates(values.map(|value| Candidate {
+        interpretation: BTreeMap::from([("image_polarity".to_owned(), value.to_owned())]),
+        evidence: Vec::new(),
+        consequence: BTreeMap::new(),
+        confidence: Confidence::Low,
+        recommended: false,
+    }));
+    for value in values {
+        diag = diag.with_resolve(ResolveArg::file_override("image_polarity", path, value));
+    }
+    let Some(chosen) = own.iter().find(|o| o.arg == "image_polarity") else {
+        let diag = diag.blocking([format!("file:{path}/image_polarity")]);
+        doc.image_polarity = ResultValue::Blocked(push_blocking(diags, diag));
+        return;
+    };
+    diag.chosen = values
+        .iter()
+        .position(|value| *value == chosen.value)
+        .map(|index| Chosen {
+            index,
+            source: Source::UserOverride,
+        });
+    // 解析器不看 Mode：覆盖为 negative 时它已说明覆盖与文件的默认极性不同，换成这里的说明
+    let applied = format!("override image_polarity={} is applied: ", chosen.value);
+    diags.retain(|d| !d.message.starts_with(&applied));
+    diags.push(diag);
+    diags.push(
+        Diagnostic::new(
+            GerberCode::OverrideApplied,
+            format!("{applied}it resolves Mode: Negative"),
+        )
+        .with_span(pos.to_span(path)),
+    );
 }
 
 /// 覆盖参数校验：file 存在、(file, arg) 不重复、参数适用于该文件格式且取值合法。
@@ -754,7 +865,7 @@ fn unseen_copper_files<'a>(
 /// 从文件名看可能是铜层，但结合内容或其他层看不是的文件：
 ///
 /// - Altium 的介质层（`copperlens_naming::names_dielectric`），含内容相同而被丢弃的拷贝：对应的层是正片，没有
-///   图元，也没有缺少结束标记；
+///   图元，没有缺少结束标记，结束标记之后也没有数据（有的在 unread 中）；
 /// - 无法识别的文件，只因文件名是顶层或底层铜而列入 [`unseen_copper_files`]，而该侧铜层已经识别到：KiCad 的
 ///   .cmp 是元件对应表，按 Eagle 规则是顶层铜。
 ///
@@ -764,7 +875,7 @@ fn not_copper_files<'a>(
     duplicates: &'a [Duplicate],
     layers: &[BoardLayer],
     layer_files: &[&'a SourceFile],
-    truncated: &BTreeSet<SourceFileId>,
+    unread: &BTreeSet<SourceFileId>,
 ) -> BTreeSet<&'a str> {
     let is_empty = |layer: &BoardLayer| match &layer.content {
         LayerContent::Gerber(doc) => {
@@ -772,7 +883,7 @@ fn not_copper_files<'a>(
             geometry.is_some_and(|stream| stream.objects.is_empty())
                 && doc.image_polarity.known() == Some(&ImagePolarity::Positive)
                 && doc.file_polarity != Some(FilePolarity::Negative)
-                && !truncated.contains(&layer.file)
+                && !unread.contains(&layer.file)
         }
         LayerContent::Drill(_) | LayerContent::Unparsed => false,
     };

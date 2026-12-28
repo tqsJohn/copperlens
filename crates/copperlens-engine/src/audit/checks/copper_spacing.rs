@@ -3,6 +3,8 @@
 //! 逐铜层（scope = 层，path 字节序）用阈值模式线距（[`scan_same_layer`]）列出间距可能低于阈值的
 //! 铜岛对：实体为 possible 分岛的岛对，basis 为 net_basis = "geometric_island"、route = "pairs" |
 //! "boolean"；半径外的岛对按 judge_beyond 计数（候选缺阈值 → uncertain）。没有铜层时 board scope 为 not_applicable(no_copper_layer)。
+//! 底片混有板框等其他内容的铜层（`load::is_mixed_copper_film`）不给 pass，改为 uncertain，fail 保留：这些线
+//! 可能把间距不足的铜连成一块。
 //! 检查不另行合成（所用几何已在 prepare 中准入、合成并结算）；工作量按每层 SPACING_PAIR_EVAL_MAX
 //! 封顶（先计数后求值），超限该层 blocked（measure_work_budget_exceeded），不输出部分列表。
 
@@ -20,7 +22,9 @@ use crate::audit::threshold_spacing::{
     overflow_diag, pair_budget_diag, push_entity, radius_nm, scan_same_layer, EntityMeta,
     SameLayer, SameLayerPairs, SameLayerScan, BOOLEAN_HIDDEN_MERGE_POSSIBLE,
 };
+use crate::load::is_mixed_copper_film;
 use crate::measure::config::SPACING_PAIR_EVAL_MAX;
+use crate::measure::uncertain::NON_COPPER_CONTENT_ON_FILM;
 
 const CHECK: AuditCheck = AuditCheck::CopperSpacing;
 
@@ -80,7 +84,7 @@ fn scope(ctx: &mut CheckCtx<'_, '_>, layer: &PreparedLayer<'_>, pair_max: u64) -
             return report(ScopeResult::Blocked);
         }
     };
-    match evaluate(&input, pairs, &set) {
+    match evaluate(&input, pairs, &set, is_mixed_copper_film(layer.layer)) {
         Ok(sink) => report(ScopeResult::Evaluated(sink)),
         Err(Overflow) => {
             ctx.diags.push(overflow_diag(path, CHECK));
@@ -94,13 +98,18 @@ fn evaluate(
     input: &SameLayer<'_>,
     mut pairs: SameLayerPairs,
     set: &ThresholdSet,
+    mixed_film: bool,
 ) -> Result<FindingSink, Overflow> {
     let path = input.path;
     let mut sink = FindingSink::new(CHECK, Scope::Layer(path.to_owned()));
     if pairs.hidden_merge {
         sink.coverage_loss(BOOLEAN_HIDDEN_MERGE_POSSIBLE);
     }
-    sink.count_beyond(pairs.pass_beyond, set, pairs.hidden_merge);
+    if mixed_film {
+        sink.coverage_loss(NON_COPPER_CONTENT_ON_FILM);
+    }
+    let coverage_loss = pairs.hidden_merge || mixed_film;
+    sink.count_beyond(pairs.pass_beyond, set, coverage_loss);
     let entities = std::mem::take(&mut pairs.entities);
     for tracker in entities.into_values() {
         let meta = EntityMeta {
@@ -110,7 +119,7 @@ fn evaluate(
                 ("route", pairs.route.to_owned()),
             ]),
         };
-        push_entity(&mut sink, set, tracker, pairs.hidden_merge, meta, |c| {
+        push_entity(&mut sink, set, tracker, coverage_loss, meta, |c| {
             pairs.locate(input, c)
         })?;
     }

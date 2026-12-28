@@ -5,6 +5,8 @@
 //! value ≤ UNCERTAIN_D_FACTOR · D（"value_le_factor_d"，D 为该结果所用的布尔位移界：proven 路径为 0，
 //! empirical 路径为 D_EMP_NM）。面积只判 lower ≤ 0 ≤ upper。系数按十进制原文做有理数比较
 //! value · 10^scale ≤ mantissa · D，不经浮点。
+//!
+//! [`NON_COPPER_CONTENT_ON_FILM`] 不由区间判定，由 measure_layer 追加在上述原因之后。
 
 use copperlens_model::interval::Interval;
 use copperlens_model::json::AreaMm2;
@@ -15,6 +17,9 @@ use super::config::{UNCERTAIN_D_FACTOR, UNCERTAIN_LOWER_NM};
 pub const LOWER_BELOW_1UM: &str = "lower_below_1um";
 pub const INTERVAL_SPANS_ZERO: &str = "interval_spans_zero";
 pub const VALUE_LE_FACTOR_D: &str = "value_le_factor_d";
+/// 铜层底片还画有板框、图框等内容（[`crate::load::is_mixed_copper_film`]）：它们计入铜，还可能把不相连的铜连成
+/// 一块。measure 的标记，也是 audit 中按铜岛判断的检查的 coverage_loss。
+pub const NON_COPPER_CONTENT_ON_FILM: &str = "non_copper_content_on_film";
 
 /// 长度区间的 uncertain 原因；d_nm 为该结果所用的 D。
 pub fn judge_length(interval: &Interval<Nm>, d_nm: i64) -> Vec<&'static str> {

@@ -50,13 +50,14 @@ use copperlens_model::diag::{
     ResolveArg, Stance, DIAG_OUTPUTS_LISTED_MAX,
 };
 use copperlens_model::drill::Plating;
+use copperlens_model::graphics::GerberHeader;
 use copperlens_model::layer::{
     parse_file_function, parse_layer_role_override, FileFunction, FileFunctionError, LayerIdentity,
     LayerRole, RoleClaim,
 };
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
-use copperlens_naming::allegro::MIXED_OUTLINE_RULE;
+use copperlens_naming::allegro::{states_copper, MIXED_OUTLINE_RULE};
 use copperlens_naming::{
     classify, diptrace, eagle, mechanical_layer, names_non_copper, outline_fallback, NamingMatch,
     Strength,
@@ -1164,6 +1165,9 @@ fn incomplete_diag(
 /// 铜层的文件，与 not_copper（文件名不能排除，但结合内容或其他层看不是铜层）中的文件不算。有铜层取自 Allegro
 /// 文件头或弱文件名规则时没有这些例外。文件名是铜层而文件头与之矛盾的底片，任何情况下都算。
 ///
+/// 层中的 Allegro 底片先按文件头写明的内容判断（[`states_copper`]）：写明 ETCH 的任何情况下都算；写明没有铜的，
+/// 只在有铜层取自 Allegro 文件头或弱文件名规则时算；不能判断时按上述文件名规则。
+///
 /// 内层须按整包编号的，只在这里返回 None 时才编号（[`number_inner_layers`]）。
 pub(crate) fn open_stack_diag(
     layers: &[BoardLayer],
@@ -1197,10 +1201,19 @@ pub(crate) fn open_stack_diag(
     let settled = |path: &str| {
         complete || !unconfirmed && (names_non_copper(path) || not_copper.contains(path))
     };
+    // Allegro 底片按文件头写明的内容判断，不能判断时才看文件名；写明 ETCH 的总是可能的铜层
+    let possible = |path: &str, header: &GerberHeader| match states_copper(header) {
+        Some(true) => true,
+        Some(false) => unconfirmed,
+        None => !settled(path),
+    };
     let unknown = layers.iter().filter(|l| {
-        matches!(l.content, LayerContent::Gerber(_))
-            && l.identity.role == ResultValue::Known(LayerRole::Unknown)
-            && (!settled(&l.path) || l.identity.claims.iter().any(|c| c.role.is_copper()))
+        let LayerContent::Gerber(doc) = &l.content else {
+            return false;
+        };
+        l.identity.role == ResultValue::Known(LayerRole::Unknown)
+            && (possible(&l.path, &doc.header)
+                || l.identity.claims.iter().any(|c| c.role.is_copper()))
     });
     let paths: BTreeSet<&str> = unknown
         .map(|l| l.path.as_str())

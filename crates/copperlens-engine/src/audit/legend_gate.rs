@@ -1,9 +1,9 @@
 //! 丝印层极性闸门（[`super::prepare`] 在合成丝印层之前调用）。所有者：TASK-010
 //!
 //! 油墨 = compose(L) 仅当文件极性为 Positive 或未声明（dark = 油墨）且 image polarity 已知为
-//! Positive；其余情形该层不审计，返回 audit_legend_polarity_unsupported：IPNEG 未确认（引用上游
-//! 诊断）、image polarity Negative、TF.FilePolarity,Negative（dark = 无油墨）。不复用铜层的拒绝
-//! 规则 `measure::reject`。
+//! Positive；其余情形该层不审计，返回 audit_legend_polarity_unsupported：IPNEG 或 Allegro 文件头写明的
+//! Mode: Negative 未确认（引用上游诊断）、image polarity Negative、TF.FilePolarity,Negative（dark = 无
+//! 油墨）。不复用铜层的拒绝规则 `measure::reject`。
 //!
 //! 返回 Some 时该层不合成、不计费；诊断不带 affected_outputs，由 prepare 补上依赖该层的 audit 输出。
 //! 几何是否可用也由 prepare 判定（audit_layer_geometry_blocked）。
@@ -23,7 +23,7 @@ pub fn legend_gate(path: &str, doc: &GerberDoc, upstream: &[Diagnostic]) -> Opti
             let d = Diagnostic::new(
                 AuditCode::LegendPolarityUnsupported,
                 format!(
-                    "legend layer {path} declares a negative image polarity (%IPNEG*%, see {}); its ink cannot be derived until image_polarity is confirmed; the layer is not audited",
+                    "legend layer {path} declares a negative image polarity (see {}); its ink cannot be derived until image_polarity is confirmed; the layer is not audited",
                     id_list(ids)
                 ),
             );
