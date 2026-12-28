@@ -6,6 +6,7 @@ use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
 use copperlens_naming::allegro::{
     allows_name, inner_indices, inner_layer_name, mixed_outline, negative_mode, non_copper_on_etch,
+    states_copper,
 };
 use copperlens_naming::{
     board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_dielectric,
@@ -1193,6 +1194,55 @@ fn allegro_non_copper_on_etch() {
     }
     let other = header(&["Layer: ETCH/TOP", "Layer: BOARD GEOMETRY/OUTLINE"]);
     assert_eq!(non_copper_on_etch(&other), None);
+}
+
+/// 角色不能确定的底片是否可能有铜：写明 ETCH 的可能有；记录完整且没有任何导体内容的没有；其余不能判断。
+#[test]
+fn allegro_states_copper() {
+    const MASK: &str = "PIN/SOLDERMASK_TOP";
+    const PASTE: &str = "PIN/PASTEMASK_TOP";
+    const LEGEND: &str = "REF DES/SILKSCREEN_TOP";
+    const ASSEMBLY: &str = "PACKAGE GEOMETRY/ASSEMBLY_TOP";
+    let copper: [&[&str]; 4] = [
+        &["ETCH/GND"],
+        &["ETCH/TOP", LEGEND],
+        &["ETCH/TOP", ASSEMBLY],
+        &["PIN/TOP", "etch/TOP", "ETCH/BOTTOM"],
+    ];
+    let none: [&[&str]; 5] = [
+        &[MASK, PASTE],
+        &[LEGEND, ASSEMBLY],
+        &[MASK],
+        &[MASK, "ROUTE KEEPOUT/ALL"],
+        &["BOARD GEOMETRY/OUTLINE", "DRAWING FORMAT/TITLE_BLOCK"],
+    ];
+    let unclear: [&[&str]; 7] = [
+        &[],
+        &["PIN/TOP"],
+        &["ROUTE KEEPOUT/ALL"],
+        &["CONDUCTOR/GND", MASK, PASTE],
+        &["ANTI ETCH/GND", LEGEND],
+        &["PIN/TOP", ASSEMBLY],
+        &[MASK, "no subclass"],
+    ];
+    for (rows, expected) in [
+        (&copper[..], Some(true)),
+        (&none[..], Some(false)),
+        (&unclear[..], None),
+    ] {
+        for layers in rows {
+            for mode in [Some("Positive"), Some("Negative"), None] {
+                let film = allegro_film(layers, mode, false);
+                assert_eq!(states_copper(&film), expected, "{layers:?} {mode:?}");
+                // 记录不完整：没有读到的部分可能写明了铜
+                let film = allegro_film(layers, mode, true);
+                let expected = expected.filter(|copper| *copper);
+                assert_eq!(states_copper(&film), expected, "{layers:?} {mode:?}");
+            }
+        }
+    }
+    let other = header(&["Layer: ETCH/TOP"]);
+    assert_eq!(states_copper(&other), None);
 }
 
 /// Eagle 的层号从两端向中间使用：只有对称的集合能换算，与文件次序无关。

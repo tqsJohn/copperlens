@@ -32,7 +32,9 @@
 //!    去掉它已有的 layer_role_unknown。然后求叠层顺序，还要求没有角色未知的 Gerber 层，没有成为层的文件与
 //!    job 的声明也没有表明可能有没检查到的铜（`identify::open_stack_diag`）。铜层都不是取自 Allegro 文件头
 //!    或弱文件名规则时有例外：底层声明的序号等于铜层数时不检查，文件名表明不是铜层的文件与
-//!    [`not_copper_files`] 不算；但文件名是铜层而文件头与之矛盾的底片总是算。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
+//!    [`not_copper_files`] 不算；但文件名是铜层而文件头与之矛盾的底片总是算。Allegro 底片先看文件头写明的内容
+//!    （`allegro::states_copper`）：有 ETCH 的总是算；没有铜的，铜层都不是取自 Allegro 文件头或弱文件名规则时
+//!    不算；不能判断时才看文件名。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
 //!    （`identify::number_inner_layers`）；之后去掉由文件名推出而与位置不符的内层序号
 //!    （`identify::drop_misnumbered`）；铜层底片的文件头写明还有板框等其他内容时，全包出一条
 //!    layer_copper_film_mixed（[`is_mixed_copper_film`]），按最终角色判断；
@@ -287,7 +289,20 @@ pub fn load_board(
         diagnostics.retain(|d| d.code != LayerCode::RoleUnknown.into() || !same_file(d));
         diagnostics.push(diag);
     }
-    let not_copper = not_copper_files(&files, &duplicates, &layers, &layer_files, &truncated);
+    // 结束标记之后还有数据的文件不是空的，只是没有读取
+    let mut unread = truncated.clone();
+    unread.extend(
+        layers
+            .iter()
+            .zip(&layer_diags)
+            .filter(|(_, diags)| {
+                diags
+                    .iter()
+                    .any(|d| d.code == GerberCode::DataAfterEnd.into())
+            })
+            .map(|(layer, _)| layer.file),
+    );
+    let not_copper = not_copper_files(&files, &duplicates, &layers, &layer_files, &unread);
     let open_stack =
         identify::open_stack_diag(&layers, &unseen_copper, &not_copper, &unmatched_jobs);
     if open_stack.is_none() {
@@ -830,7 +845,7 @@ fn unseen_copper_files<'a>(
 /// 从文件名看可能是铜层，但结合内容或其他层看不是的文件：
 ///
 /// - Altium 的介质层（`copperlens_naming::names_dielectric`），含内容相同而被丢弃的拷贝：对应的层是正片，没有
-///   图元，也没有缺少结束标记；
+///   图元，没有缺少结束标记，结束标记之后也没有数据（有的在 unread 中）；
 /// - 无法识别的文件，只因文件名是顶层或底层铜而列入 [`unseen_copper_files`]，而该侧铜层已经识别到：KiCad 的
 ///   .cmp 是元件对应表，按 Eagle 规则是顶层铜。
 ///
@@ -840,7 +855,7 @@ fn not_copper_files<'a>(
     duplicates: &'a [Duplicate],
     layers: &[BoardLayer],
     layer_files: &[&'a SourceFile],
-    truncated: &BTreeSet<SourceFileId>,
+    unread: &BTreeSet<SourceFileId>,
 ) -> BTreeSet<&'a str> {
     let is_empty = |layer: &BoardLayer| match &layer.content {
         LayerContent::Gerber(doc) => {
@@ -848,7 +863,7 @@ fn not_copper_files<'a>(
             geometry.is_some_and(|stream| stream.objects.is_empty())
                 && doc.image_polarity.known() == Some(&ImagePolarity::Positive)
                 && doc.file_polarity != Some(FilePolarity::Negative)
-                && !truncated.contains(&layer.file)
+                && !unread.contains(&layer.file)
         }
         LayerContent::Drill(_) | LayerContent::Unparsed => false,
     };

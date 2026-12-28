@@ -1186,6 +1186,75 @@ fn allegro_undecided_films() {
     }
 }
 
+/// 写明 ETCH 的底片总是可能的铜层，不看文件名像什么、是不是负片、是否还有丝印或装配内容，顶层与底层都由 X2
+/// 写明时也是。
+#[test]
+fn film_stating_etch_may_be_copper() {
+    let negative = allegro_head(&["ETCH/GND"]).replace("Positive", "Negative");
+    let no_mode = allegro_head(&["ETCH/GND"]).replace(MODE, "");
+    let silk = allegro_head(&["ETCH/TOP", "REF DES/SILKSCREEN_TOP"]);
+    let assembly = allegro_head(&["ETCH/TOP", "PACKAGE GEOMETRY/ASSEMBLY_TOP"]);
+    let complete = files([
+        ("t.gbr", x2("Copper,L1,Top", 1)),
+        ("u.gbr", x2("Copper,L2,Bot", 2)),
+    ]);
+    for (row, board, name, head) in [
+        ("negative GTS", plain_board(), "b.GTS", &negative),
+        ("negative GM2", plain_board(), "b.GM2", &negative),
+        ("negative GML", plain_board(), "b.GML", &negative),
+        ("no mode", plain_board(), "b.GM2", &no_mode),
+        ("with silkscreen", plain_board(), "b.GTO", &silk),
+        ("with assembly", plain_board(), "b.GM2", &assembly),
+        ("X2 complete", complete, "b.GM2", &negative),
+    ] {
+        assert_eq!(copper_count(&inspect(&outlined(board.clone()))), 2, "{row}");
+        let film = gerber(head, &pad(3, 5));
+        let out = inspect(&outlined(with(board, [(name, film)])));
+        assert_eq!(out["status"], "blocked", "{row}");
+        assert_eq!(layer(&out, name)["role"], "unknown", "{row}");
+        assert_stack_open(&out, &[name], row);
+    }
+}
+
+/// 记录完整且写明没有铜的底片，在铜层角色都已确认时不影响层数；铜层取自 Allegro 文件头时仍阻断。
+#[test]
+fn film_stating_no_copper_keeps_a_confirmed_stack() {
+    let mask_and_paste = allegro_head(&["PIN/SOLDERMASK_TOP", "PIN/PASTEMASK_TOP"]);
+    let negative = allegro_head(&["PIN/SOLDERMASK_TOP"]).replace("Positive", "Negative");
+    let film = |head: &str| gerber(head, &pad(3, 5));
+    let polarity = "gerber_image_polarity_negative";
+    for (row, head, status, blocking) in [
+        ("mask and paste", &mask_and_paste, "ok", vec![]),
+        ("negative mask", &negative, "blocked", vec![polarity]),
+    ] {
+        let board = with(plain_board(), [("b.gbr", film(head))]);
+        let out = inspect(&outlined(board));
+        assert_eq!(layer(&out, "b.gbr")["role"], "unknown", "{row}");
+        assert_eq!(copper_count(&out), 2, "{row}");
+        assert_ne!(out["data"]["board"]["stackup"], Value::Null, "{row}");
+        assert_eq!(out["status"], status, "{row}");
+        let found = out["diagnostics"].as_array().expect("diagnostics");
+        let found: Vec<&Value> = found
+            .iter()
+            .filter(|d| d["affected_outputs"] != json!([]))
+            .map(|d| &d["code"])
+            .collect();
+        assert_eq!(found, blocking, "{row}");
+    }
+
+    // 反例：铜层只由文件头认出，或底片还有未写明 ETCH 的导体内容、记录不完整
+    let board = with(allegro_board(), [("c.art", film(&mask_and_paste))]);
+    assert_stack_open(&inspect(&outlined(board)), &["c.art"], "unconfirmed");
+    let layers = ["PIN/SOLDERMASK_TOP", "PIN/PASTEMASK_TOP", "CONDUCTOR/GND"];
+    for (row, head) in [
+        ("conductor", allegro_head(&layers)),
+        ("no end", mask_and_paste.replace(END, "")),
+    ] {
+        let board = with(plain_board(), [("b.gbr", film(&head))]);
+        assert_stack_open(&inspect(&outlined(board)), &["b.gbr"], row);
+    }
+}
+
 /// 没有 Allegro 的 File Origin：规则不适用，诊断与没有任何来源时逐字相同。
 #[test]
 fn allegro_without_file_origin() {
@@ -2425,7 +2494,9 @@ fn stack_open_for_numbered_layers_with_copper() {
     let negative = no_objects().replace("%LPD*%", "%IPNEG*%\n%LPD*%");
     let negative_x2 = gerber("%TF.FilePolarity,Negative*%\n", "");
     let unknown_geometry = plain(3).replace("%FSLAX46Y46*%\n", "");
-    let rows: [(&str, Files, &[&str]); 7] = [
+    let states_etch = allegro_head(&["ETCH/GND"]);
+    let after_end = no_objects() + &pad(3, 5) + "M02*\n";
+    let rows: [(&str, Files, &[&str]); 10] = [
         (
             "geometry blocked",
             files([("b.2", unknown_geometry)]),
@@ -2448,6 +2519,21 @@ fn stack_open_for_numbered_layers_with_copper() {
             "other names",
             files([("b.2", no_objects()), ("b.2a", no_objects())]),
             &["b.2a"],
+        ),
+        // 文件头写明 ETCH（没有 Mode 行，或为负片），或结束标记之后还有没读取的数据
+        (
+            "states ETCH",
+            files([("b.2", gerber(&states_etch.replace(MODE, ""), ""))]),
+            &["b.2"],
+        ),
+        ("data after end", files([("b.2", after_end)]), &["b.2"]),
+        (
+            "negative ETCH",
+            files([(
+                "b.2",
+                gerber(&states_etch.replace("Positive", "Negative"), ""),
+            )]),
+            &["b.2"],
         ),
     ];
     for (row, extra, open) in rows {
