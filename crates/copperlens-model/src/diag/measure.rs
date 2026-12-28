@@ -4,7 +4,7 @@
 
 crate::diag_codes! {
     pub enum MeasureCode {
-        /// %IPNEG 且没有 image_polarity 覆盖：该层的测量值为 null。
+        /// %IPNEG 或 Allegro 文件头写明 Mode: Negative，且没有 image_polarity 覆盖：该层的测量值为 null。
         ImagePolarityNegative => ("measure_image_polarity_negative", Ambiguous, ["image_polarity"]),
         /// 负片层（FilePolarity Negative 或 image_polarity 覆盖为 negative）：S1 不测量。
         NegativeLayerUnsupported => ("measure_negative_layer_unsupported", Degraded, []),

@@ -742,7 +742,7 @@ pub(crate) fn reject(path: &str, doc: &GerberDoc, upstream: &[Diagnostic]) -> Op
         let mut d = Diagnostic::new(
             MeasureCode::ImagePolarityNegative,
             format!(
-                "layer {path} declares a negative image polarity (%IPNEG*%, see {}); copper measurements need image_polarity to be confirmed",
+                "layer {path} declares a negative image polarity (see {}); copper measurements need image_polarity to be confirmed",
                 id_list(ids)
             ),
         );

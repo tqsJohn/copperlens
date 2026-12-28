@@ -5,6 +5,8 @@
 //! 钢网、丝印 SUBCLASS 下结论；板框只在底片没有其他内容时认定。记录不完整、不是正片，或内容互相
 //! 矛盾时为 [`HeaderMatch::Undecided`]，此时由 [`allows_name`] 判断文件名给出的角色能否采用。CLASS /
 //! SUBCLASS 按 ASCII 大小写不敏感比较，重复的行按一行计。
+//!
+//! 底片是否写明为负片由 [`negative_mode`] 给出，不要求记录完整。
 
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
@@ -259,6 +261,15 @@ fn origin(header: &GerberHeader) -> Option<SrcPos> {
         })
     })?;
     Some(found.pos)
+}
+
+/// 文件头写明底片是负片（有一条 `Mode` 行的值为 Negative）时，该行的位置；不要求记录完整。
+pub fn negative_mode(header: &GerberHeader) -> Option<SrcPos> {
+    origin(header)?;
+    let mut modes = header.comments.iter().filter(|c| {
+        field(c).is_some_and(|(key, value)| key == "Mode" && value.eq_ignore_ascii_case("Negative"))
+    });
+    modes.next().map(|c| c.pos)
 }
 
 /// `Layer` 行的值；不是 CLASS/SUBCLASS 时为 None。有损解码后含 U+FFFD 的名字无法比较：不同的原文可能

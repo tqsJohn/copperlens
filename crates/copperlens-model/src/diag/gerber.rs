@@ -2,7 +2,8 @@
 //!
 //! Gerber 解析诊断码：code 以 "gerber_" 开头，变体只由所有者任务追加。
 //! 使几何不可确定的诊断由解析器登记阻断 `layer:<path>/geometry`；FS / MO 类另登记
-//! `file:<path>/format` 或 `file:<path>/units`，IPNEG 登记 `file:<path>/image_polarity`。
+//! `file:<path>/format` 或 `file:<path>/units`，IPNEG 或 Allegro 文件头写明 Mode: Negative 时登记
+//! `file:<path>/image_polarity`。
 //! 数值换算错误复用 CommonCode（decimal_out_of_range 等），不另建码。
 
 crate::diag_codes! {
@@ -21,7 +22,7 @@ crate::diag_codes! {
         FsLowResolution => ("gerber_fs_low_resolution", Info, []),
         /// 增量坐标（%FS 的 I 或 G91）不受支持（GS §8.2.1.2）。
         IncrementalUnsupported => ("gerber_incremental_unsupported", Error, []),
-        /// %IPNEG：负片图像的处理方式不明确（GS §8.1.4）。
+        /// %IPNEG：负片图像的处理方式不明确（GS §8.1.4）；或 Allegro 文件头写明 Mode: Negative 而没有 %IPNEG。
         ImagePolarityNegative => ("gerber_image_polarity_negative", Ambiguous, ["image_polarity"]),
         /// 已弃用的命令取默认值或没有效果，已跳过（GS §8.1）。
         DeprecatedCommand => ("gerber_deprecated_command", Info, []),

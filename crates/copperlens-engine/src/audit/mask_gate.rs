@@ -1,9 +1,9 @@
 //! 阻焊层极性闸门（[`super::prepare`] 在合成阻焊层之前调用）。所有者：TASK-010
 //!
 //! 开窗 = compose(L) 仅当文件极性为 Negative 或未声明（dark = 开窗）且 image polarity 已知为
-//! Positive；其余情形该层不审计，返回 audit_mask_polarity_unsupported：IPNEG 未确认（引用上游
-//! 诊断）、image polarity Negative、TF.FilePolarity,Positive（dark = 阻焊材料，求开窗需要板框
-//! 多边形）。不复用铜层的拒绝规则 `measure::reject`：它会拒绝所有 Negative 阻焊层。
+//! Positive；其余情形该层不审计，返回 audit_mask_polarity_unsupported：IPNEG 或 Allegro 文件头写明的
+//! Mode: Negative 未确认（引用上游诊断）、image polarity Negative、TF.FilePolarity,Positive（dark = 阻焊
+//! 材料，求开窗需要板框多边形）。不复用铜层的拒绝规则 `measure::reject`：它会拒绝所有 Negative 阻焊层。
 //!
 //! 返回 Some 时该层不合成、不计费；诊断不带 affected_outputs，由 prepare 补上依赖该层的 audit 输出。
 //! 几何是否可用也由 prepare 判定（audit_layer_geometry_blocked）。
@@ -22,7 +22,7 @@ pub fn mask_gate(path: &str, doc: &GerberDoc, upstream: &[Diagnostic]) -> Option
             let d = Diagnostic::new(
                 AuditCode::MaskPolarityUnsupported,
                 format!(
-                    "soldermask layer {path} declares a negative image polarity (%IPNEG*%, see {}); its openings cannot be derived until image_polarity is confirmed; the layer is not audited",
+                    "soldermask layer {path} declares a negative image polarity (see {}); its openings cannot be derived until image_polarity is confirmed; the layer is not audited",
                     id_list(ids)
                 ),
             );

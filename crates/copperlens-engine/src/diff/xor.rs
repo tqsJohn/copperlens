@@ -413,7 +413,7 @@ fn rejection<'s>(side: &XorSide<'s>) -> Result<&'s [Item], &'static str> {
         return Err("has no parsed Gerber geometry");
     };
     if doc.image_polarity.is_blocked() {
-        return Err("declares a negative image polarity (%IPNEG*%) that is not confirmed");
+        return Err("declares a negative image polarity that is not confirmed");
     }
     if doc.image_polarity.known() == Some(&ImagePolarity::Negative) {
         return Err("is a negative copper layer (image polarity negative)");

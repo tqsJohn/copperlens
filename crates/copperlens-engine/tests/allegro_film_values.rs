@@ -1,0 +1,414 @@
+//! Allegro 底片文件头写明的内容怎样影响 measure / audit / render / diff 的数值：`Mode: Negative` 的底片图像极性
+//! 不能确定，不给数值，也不参与比较与绘制。输入全部为手写的最小底片，写入临时目录。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use copperlens_engine::{audit, diff, inspect, measure, render};
+use copperlens_model::source::FileOverride;
+use copperlens_spec::envelope::success_json;
+use copperlens_spec::request::{
+    AuditCheck, AuditParams, AuditRequest, DiffRequest, InspectRequest, MeasureKind,
+    MeasureRequest, ProfileId, RenderFormat, RenderRequest, Side,
+};
+use serde_json::{json, Value};
+
+/// 一个包：(包内文件名, 文本)。
+type Files = Vec<(&'static str, String)>;
+
+const BEGIN: &str = "G04 ================== begin FILE IDENTIFICATION RECORD ==================*\n";
+const END: &str = "G04 ================== end FILE IDENTIFICATION RECORD ====================*\n";
+
+/// Allegro 底片的文件头：layers 为各 Layer 行的内容，modes 为各 Mode 行的值。
+fn allegro_head(layers: &[&str], modes: &[&str]) -> String {
+    let lines = |key: &str, values: &[&str]| -> String {
+        let line = |v: &&str| format!("G04 {key}:  {v}*\n");
+        values.iter().map(line).collect()
+    };
+    let layers = lines("Layer", layers);
+    let modes = lines("Mode", modes);
+    format!("{BEGIN}G04 File Origin:  Cadence Allegro 17.4-S000*\n{layers}{modes}{END}")
+}
+
+/// 单位 mm、4.6 格式（坐标即 nm）；光圈 D10 为 1.0 mm，D11 为 0.2 mm，D12 为 0.1 mm，D13 为 0.4 mm。
+fn gerber(head: &str, body: &str) -> String {
+    format!(
+        "{head}%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0*%\n%ADD11C,0.2*%\n%ADD12C,0.1*%\n\
+         %ADD13C,0.4*%\n%LPD*%\nG01*\n{body}M02*\n"
+    )
+}
+
+/// X2 的 .FileFunction 属性行。
+fn file_function(function: &str) -> String {
+    format!("%TF.FileFunction,{function}*%\n")
+}
+
+/// 光圈 aperture 在各点（µm）的焊盘。
+fn pads(aperture: &str, points: &[(i64, i64)]) -> String {
+    let flash = |(x, y): &(i64, i64)| format!("X{}Y{}D03*\n", x * 1000, y * 1000);
+    let flashes: String = points.iter().map(flash).collect();
+    format!("{aperture}*\n{flashes}")
+}
+
+/// 光圈 aperture 依次经过各点（µm）的折线。
+fn line(aperture: &str, points: &[(i64, i64)]) -> String {
+    let mut text = format!("{aperture}*\n");
+    for (i, (x, y)) in points.iter().enumerate() {
+        let op = if i == 0 { "D02" } else { "D01" };
+        text += &format!("X{}Y{}{op}*\n", x * 1000, y * 1000);
+    }
+    text
+}
+
+/// 两个 1.0 mm 焊盘，其中一个引出一段 0.2 mm 宽、长 length（µm）的线。
+fn copper(length: i64) -> String {
+    pads("D10", &[(5000, 5000), (8000, 5000)])
+        + &line("D11", &[(5000, 5000), (5000, 5000 + length)])
+}
+
+/// 12 mm 见方的板框线，线宽 0.1 mm。
+fn outline() -> String {
+    let corners = [(0, 0), (12_000, 0), (12_000, 12_000), (0, 12_000), (0, 0)];
+    line("D12", &corners)
+}
+
+/// 没有文件头的两层板与板框；底层的线较长，与顶层内容不同（内容相同的文件只留一份）。
+fn plain_board() -> Files {
+    vec![
+        ("b.GTL", gerber("", &copper(3000))),
+        ("b.GBL", gerber("", &copper(4000))),
+        ("b.GKO", gerber("", &outline())),
+    ]
+}
+
+fn with(mut base: Files, name: &'static str, text: String) -> Files {
+    base.push((name, text));
+    base
+}
+
+fn file_override(file: &str, arg: &str, value: &str) -> FileOverride {
+    FileOverride {
+        file: format!("pkg/{file}"),
+        arg: arg.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+/// 写入 dir/pkg，返回包目录。
+fn write_pkg(dir: &Path, files: &Files) -> PathBuf {
+    let pkg = dir.join("pkg");
+    fs::create_dir_all(&pkg).expect("mkdir");
+    for (name, text) in files {
+        fs::write(pkg.join(name), text).expect("write test file");
+    }
+    pkg
+}
+
+fn parse(text: &str) -> Value {
+    serde_json::from_str(text).expect("valid JSON")
+}
+
+fn inspect(files: &Files, overrides: &[FileOverride]) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = inspect::run(&InspectRequest {
+        inputs: vec![write_pkg(dir.path(), files)],
+        overrides: overrides.to_vec(),
+    });
+    parse(&success_json("inspect", out.expect("inspect succeeds")).expect("serializes"))
+}
+
+fn measure(files: &Files, overrides: &[FileOverride]) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = measure::run(&MeasureRequest {
+        inputs: vec![write_pkg(dir.path(), files)],
+        overrides: overrides.to_vec(),
+        only: MeasureKind::ALL.to_vec(),
+        layer: Vec::new(),
+    });
+    parse(&success_json("measure", out.expect("measure succeeds")).expect("serializes"))
+}
+
+fn audit(files: &Files, overrides: &[FileOverride], checks: &[AuditCheck]) -> Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = audit::run(&AuditRequest {
+        params: AuditParams {
+            inputs: vec![write_pkg(dir.path(), files)],
+            overrides: overrides.to_vec(),
+            profile: Some(ProfileId::Jlcpcb),
+            profile_file: None,
+            copper_weight: None,
+            mask_color: None,
+            edge_type: None,
+            checks: checks.to_vec(),
+            layer: Vec::new(),
+        },
+    });
+    parse(&success_json("audit", out.expect("audit succeeds")).expect("serializes"))
+}
+
+fn layer<'a>(out: &'a Value, name: &str) -> &'a Value {
+    let path = format!("pkg/{name}");
+    let layers = out["data"]["layers"].as_array().expect("layers");
+    let found = layers.iter().find(|l| l["path"] == path);
+    found.unwrap_or_else(|| panic!("no layer {path}"))
+}
+
+/// 检查 check 在层 name 上的结果。
+fn scope<'a>(out: &'a Value, check: &str, name: &str) -> &'a Value {
+    let scope = format!("layer:pkg/{name}");
+    let checks = out["data"]["checks"].as_array().expect("checks");
+    let found = checks
+        .iter()
+        .find(|c| c["check"] == check && c["scope"] == scope);
+    found.unwrap_or_else(|| panic!("no {check} {scope}"))
+}
+
+fn diags<'a>(out: &'a Value, code: &str) -> Vec<&'a Value> {
+    let all = out["diagnostics"].as_array().expect("diagnostics");
+    all.iter().filter(|d| d["code"] == code).collect()
+}
+
+/// 层 name 的 [copper_area, min_width, min_spacing]：每项为 [数值, uncertain, uncertain_reasons]，没有数值时原样。
+fn values(out: &Value, name: &str) -> Value {
+    let layer = layer(out, name);
+    let area = &layer["copper_area"];
+    let summary = |field: &Value, value: &Value| match value {
+        Value::Null => field.clone(),
+        _ => json!([value, field["uncertain"], field["uncertain_reasons"]]),
+    };
+    json!([
+        summary(area, &area["area_mm2"]["value"]),
+        summary(&layer["min_width"], &layer["min_width"]["value"]),
+        summary(&layer["min_spacing"], &layer["min_spacing"]["value"]),
+    ])
+}
+
+/// 没有标记的数值：铜面积（mm²）、最小线宽与最小间距（nm）。
+fn clean(area: f64, width: u32, spacing: u32) -> Value {
+    json!([[area, false, []], [width, false, []], [spacing, false, []]])
+}
+
+/// name 恰有一条 gerber_image_polarity_negative：阻断该文件的 image_polarity，有两个候选与两个覆盖值，位置为
+/// 写明负片的那一行。
+fn assert_polarity_unknown(out: &Value, name: &str, text: &str, row: &str) {
+    let found = diags(out, "gerber_image_polarity_negative");
+    assert_eq!(found.len(), 1, "{row}");
+    let path = format!("pkg/{name}");
+    assert_eq!(
+        found[0]["affected_outputs"],
+        json!([format!("file:{path}/image_polarity")]),
+        "{row}"
+    );
+    let candidates = found[0]["candidates"].as_array().expect("candidates");
+    let candidates: Vec<&Value> = candidates
+        .iter()
+        .map(|c| &c["interpretation"]["image_polarity"])
+        .collect();
+    assert_eq!(candidates, ["positive", "negative"], "{row}");
+    let resolve = found[0]["resolve_with"].as_array().expect("resolve_with");
+    let resolve: Vec<&Value> = resolve.iter().map(|r| &r["value"]).collect();
+    let expected = ["positive", "negative"].map(|v| format!("{path}={v}"));
+    assert_eq!(resolve, expected.each_ref(), "{row}");
+    let span = &found[0]["spans"][0];
+    assert_eq!(span["path"], path, "{row}");
+    let at = |key: &str| usize::try_from(span[key].as_u64().expect("offset")).expect("usize");
+    assert_eq!(
+        &text[at("byte_start")..at("byte_end")],
+        "G04 Mode:  Negative*",
+        "{row}"
+    );
+}
+
+/// 内层铜的底片，Mode 为 modes；extra 接在文件头之后。
+fn inner_film(modes: &[&str], extra: &str) -> String {
+    let head = allegro_head(&["ETCH/GND"], modes);
+    gerber(&(head + extra), &copper(3000))
+}
+
+/// 负片铜层的三种来源：文件名、X2 属性、layer_role 覆盖。该层没有数值，其他层照常给出。
+#[test]
+fn negative_mode_blocks_copper_values() {
+    let role = [file_override("c.art", "layer_role", "Copper:L2:Inr")];
+    let x2 = file_function("Copper,L2,Inr");
+    let rows: [(&'static str, &str, &[FileOverride]); 3] =
+        [("b.G1", "", &[]), ("b.gbr", &x2, &[]), ("c.art", "", &role)];
+    let checks = [AuditCheck::CopperSpacing];
+    // 共 4 层铜：profile 对奇数层没有线距阈值
+    let four_layers = |name, text| {
+        let third = gerber("", &copper(2000));
+        with(with(plain_board(), "b.G2", third), name, text)
+    };
+    for (name, extra, overrides) in rows {
+        // 对照：同一底片写明正片时有数值，没有阻断
+        let board = four_layers(name, inner_film(&["Positive"], extra));
+        let out = measure(&board, overrides);
+        assert_eq!(out["status"], "ok", "{name}");
+        let expected = clean(2.087_012, 200_000, 2_000_000);
+        assert_eq!(values(&out, name), expected, "{name}");
+
+        let text = inner_film(&["Negative"], extra);
+        let board = four_layers(name, text.clone());
+        let out = inspect(&board, overrides);
+        assert_eq!(out["status"], "blocked", "{name}");
+        assert_eq!(layer(&out, name)["role"], "copper_inner", "{name}");
+        assert_eq!(layer(&out, name)["image_polarity"], Value::Null, "{name}");
+        assert_eq!(out["data"]["board"]["copper_layer_count"], 4, "{name}");
+        assert_polarity_unknown(&out, name, &text, name);
+
+        let out = measure(&board, overrides);
+        assert_eq!(values(&out, name), json!([null, null, null]), "{name}");
+        assert_eq!(values(&out, "b.GTL"), expected, "{name}");
+        let blocked = diags(&out, "measure_image_polarity_negative");
+        assert_eq!(blocked.len(), 1, "{name}");
+        // 候选与覆盖参数取自上游诊断
+        let upstream = diags(&out, "gerber_image_polarity_negative");
+        for key in ["spans", "candidates", "resolve_with"] {
+            assert_eq!(blocked[0][key], upstream[0][key], "{name}: {key}");
+        }
+
+        let out = audit(&board, overrides, &checks);
+        let spacing = |layer: &str| &scope(&out, "copper_spacing", layer)["verdict"];
+        assert_eq!(spacing(name), "blocked", "{name}");
+        for other in ["b.GTL", "b.G2", "b.GBL"] {
+            assert_eq!(spacing(other), "pass", "{name} {other}");
+        }
+    }
+}
+
+/// 负片阻焊层的开窗是相反的图形，不能审计阻焊桥；正片时照常审计。
+#[test]
+fn negative_mode_blocks_mask_bridge() {
+    let openings = pads("D10", &[(5000, 5000), (8000, 5000)]);
+    for (mode, verdict, reported) in [("Positive", "pass", 0), ("Negative", "blocked", 1)] {
+        let head = allegro_head(&["PIN/SOLDERMASK_TOP"], &[mode]);
+        let board = with(plain_board(), "b.GTS", gerber(&head, &openings));
+        let checks = [AuditCheck::CopperSpacing, AuditCheck::MaskBridge];
+        let out = audit(&board, &[], &checks);
+        let bridge = scope(&out, "mask_bridge", "b.GTS");
+        assert_eq!(bridge["verdict"], verdict, "{mode}");
+        let unsupported = diags(&out, "audit_mask_polarity_unsupported");
+        assert_eq!(unsupported.len(), reported, "{mode}");
+        for name in ["b.GTL", "b.GBL"] {
+            let spacing = scope(&out, "copper_spacing", name);
+            assert_eq!(spacing["verdict"], "pass", "{mode} {name}");
+        }
+        let out = measure(&board, &[]);
+        let expected = clean(2.087_012, 200_000, 2_000_000);
+        assert_eq!(values(&out, "b.GTL"), expected, "{mode}");
+    }
+}
+
+/// 负片与同一图形的正片不比较，也不绘制。
+#[test]
+fn negative_mode_is_not_compared_or_drawn() {
+    let board = |mode: &str| with(plain_board(), "b.G1", inner_film(&[mode], ""));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let side = |mode: &str| {
+        let side = dir.path().join(mode);
+        fs::create_dir_all(&side).expect("mkdir");
+        write_pkg(&side, &board(mode))
+    };
+    let [positive, negative] = ["Positive", "Negative"].map(side);
+    // 两侧的内层：正片对正片为相同，正片对负片不比较
+    for (new, blocked) in [(&positive, 0), (&negative, 1)] {
+        let out = diff::run(&DiffRequest {
+            old: vec![positive.clone()],
+            new: vec![new.clone()],
+            old_overrides: Vec::new(),
+            new_overrides: Vec::new(),
+            pairs: Vec::new(),
+            align: None,
+            limit: 1000,
+            cursor: None,
+        });
+        let out = parse(&success_json("diff", out.expect("diff succeeds")).expect("serializes"));
+        assert_eq!(diags(&out, "diff_xor_layer_blocked").len(), blocked);
+        let pairs = out["data"]["layer_pairs"].as_array().expect("layer_pairs");
+        let inner = pairs.iter().find(|p| p["key"]["role"] == "copper_inner");
+        let inner = inner.expect("the inner layers are paired");
+        assert_eq!(inner["xor"].is_null(), blocked == 1, "{inner}");
+    }
+    for (pkg, skipped) in [(positive, 0), (negative, 1)] {
+        let out = render::run(&RenderRequest {
+            inputs: vec![pkg],
+            overrides: Vec::new(),
+            out: dir.path().join("out.png"),
+            format: RenderFormat::Png,
+            layer: vec!["pkg/b.G1".to_owned(), "pkg/b.GTL".to_owned()],
+            side: Side::Top,
+            dpi: 200,
+            bbox: None,
+            force: true,
+        });
+        let out =
+            parse(&success_json("render", out.expect("render succeeds")).expect("serializes"));
+        assert_eq!(diags(&out, "render_layer_skipped").len(), skipped);
+    }
+}
+
+/// 多条 Mode 行中有一条为负片，或 X2 写明正片而 Mode 为负片时，同样不能确定；与角色是否已知无关。
+#[test]
+fn other_mode_and_polarity_declarations() {
+    let positive_x2 = "%TF.FilePolarity,Positive*%\n";
+    let both = ["Positive", "Negative"];
+    let rows: [(&str, &'static str, &[&str], &str); 3] = [
+        ("two modes", "b.G1", &both, ""),
+        ("X2 positive", "b.G1", &["Negative"], positive_x2),
+        ("unknown role", "c.art", &["Negative"], ""),
+    ];
+    for (row, name, modes, extra) in rows {
+        let text = inner_film(modes, extra);
+        let board = with(plain_board(), name, text.clone());
+        let out = inspect(&board, &[]);
+        assert_eq!(out["status"], "blocked", "{row}");
+        let role = if name == "c.art" {
+            "unknown"
+        } else {
+            "copper_inner"
+        };
+        assert_eq!(layer(&out, name)["role"], role, "{row}");
+        assert_eq!(layer(&out, name)["image_polarity"], Value::Null, "{row}");
+        assert_polarity_unknown(&out, name, &text, row);
+    }
+}
+
+/// image_polarity 覆盖优先于文件头；已由 %IPNEG 或 X2 写明为负片的不再重复；没有 Mode 行时数值不变。
+#[test]
+fn image_polarity_override_and_controls() {
+    let ambiguous = "gerber_image_polarity_negative";
+    let unsupported = "measure_negative_layer_unsupported";
+    let film = inner_film(&["Negative"], "");
+    let run = |text: String, overrides: &[FileOverride]| {
+        measure(&with(plain_board(), "b.G1", text), overrides)
+    };
+    let known = clean(2.087_012, 200_000, 2_000_000);
+    let blocked = json!([null, null, null]);
+
+    let positive = [file_override("b.G1", "image_polarity", "positive")];
+    let out = run(film.clone(), &positive);
+    assert_eq!(out["status"], "ok");
+    assert_eq!(values(&out, "b.G1"), known);
+    assert_eq!(diags(&out, ambiguous).len(), 0);
+
+    let negative = [file_override("b.G1", "image_polarity", "negative")];
+    let out = run(film.clone(), &negative);
+    assert_eq!(values(&out, "b.G1"), blocked);
+    assert_eq!(diags(&out, ambiguous).len(), 0);
+    assert_eq!(diags(&out, unsupported).len(), 1);
+
+    let out = run(
+        inner_film(&["Negative"], "%TF.FilePolarity,Negative*%\n"),
+        &[],
+    );
+    assert_eq!(values(&out, "b.G1"), blocked);
+    assert_eq!(diags(&out, ambiguous).len(), 0);
+    assert_eq!(diags(&out, unsupported).len(), 1);
+
+    let out = run(film.replace("%LPD*%", "%IPNEG*%\n%LPD*%"), &[]);
+    assert_eq!(values(&out, "b.G1"), blocked);
+    assert_eq!(diags(&out, ambiguous).len(), 1);
+
+    let out = run(inner_film(&[], ""), &[]);
+    assert_eq!(out["status"], "ok");
+    assert_eq!(values(&out, "b.G1"), known);
+}

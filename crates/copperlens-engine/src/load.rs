@@ -6,7 +6,8 @@
 //! 2. 校验按文件覆盖参数（先于任何解析）：file 逐字节等于某个输入 path，参数适用于该文件的格式，
 //!    取值合法，同一 (file, arg) 只出现一次；任一不满足 → invalid_args；
 //! 3. 按嗅探格式调用 Gerber / Excellon / gbrjob 的 Importer（只传本文件的覆盖），无法识别的文件
-//!    只登记为 BoardFile。孔没有计入孔数的钻孔文件（[`uncounted_drills`]）各出一条
+//!    只登记为 BoardFile。Allegro 文件头写明 `Mode: Negative` 的底片，图像极性与 %IPNEG 一样不能确定
+//!    （[`block_negative_film`]）。孔没有计入孔数的钻孔文件（[`uncounted_drills`]）各出一条
 //!    ingest_suspected_drill：
 //!    - 格式未识别，而扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含整行坐标的文件。只凭扩展名命中的
 //!      有两种例外：二进制 .DRL，在同一目录（含 zip 内目录）有主干同名、或同名后接 [`ALTIUM_SPLITS`]、
@@ -59,17 +60,20 @@ use copperlens_geom::expand::{
 use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
-    assign_ids, sort_diagnostics, CommonCode, DiagId, Diagnostic, GerberCode, IngestCode, LayerCode,
+    assign_ids, sort_diagnostics, Candidate, CommonCode, Confidence, DiagId, Diagnostic,
+    GerberCode, IngestCode, LayerCode, ResolveArg,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{
-    BBox, FilePolarity, GerberHeader, ImagePolarity, ObjectKind, Polarity, Segment, SrcPos,
+    BBox, FilePolarity, GerberDoc, GerberHeader, ImagePolarity, ObjectKind, Polarity, Segment,
+    SrcPos,
 };
 use copperlens_model::json::coord_in_json_range as json_coord_ok;
 use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRole, RoleClaim};
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Source, SourceFile, SourceFileId, Span};
+use copperlens_naming::allegro::negative_mode;
 use copperlens_naming::{classify, mechanical_layer, names_dielectric};
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
@@ -144,7 +148,10 @@ pub fn load_board(
             .collect();
         match file.format {
             Some(FormatKind::Gerber) => {
-                let (doc, diags) = GerberImporter::import(file, &own);
+                let (mut doc, mut diags) = GerberImporter::import(file, &own);
+                if let Some(doc) = &mut doc {
+                    block_negative_film(&file.path, &own, doc, &mut diags);
+                }
                 parsed.push(Parsed {
                     file,
                     format: FormatKind::Gerber,
@@ -487,6 +494,43 @@ pub fn summarize_layers(board: &BoardModel, meter: &mut WorkMeter) -> Vec<Option
             })
         })
         .collect()
+}
+
+/// Allegro 文件头写明 `Mode: Negative` 时，图形画的可能是没有铜的地方，而文件没有用 %IPNEG 声明：图像极性不能
+/// 确定，与 %IPNEG 同样处理（image_polarity 为 Blocked），由 image_polarity 覆盖决定。
+fn block_negative_film(
+    path: &str,
+    own: &[FileOverride],
+    doc: &mut GerberDoc,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Some(pos) = negative_mode(&doc.header) else {
+        return;
+    };
+    let declared = doc.image_polarity.is_blocked()
+        || doc.file_polarity == Some(FilePolarity::Negative)
+        || own.iter().any(|o| o.arg == "image_polarity");
+    if declared {
+        return;
+    }
+    let values = ["positive", "negative"];
+    let mut diag = Diagnostic::new(
+        GerberCode::ImagePolarityNegative,
+        "the Allegro file header states Mode: Negative but the file has no %IPNEG*%: the graphics may show where material is absent",
+    )
+    .with_span(pos.to_span(path))
+    .with_candidates(values.map(|value| Candidate {
+        interpretation: BTreeMap::from([("image_polarity".to_owned(), value.to_owned())]),
+        evidence: Vec::new(),
+        consequence: BTreeMap::new(),
+        confidence: Confidence::Low,
+        recommended: false,
+    }))
+    .blocking([format!("file:{path}/image_polarity")]);
+    for value in values {
+        diag = diag.with_resolve(ResolveArg::file_override("image_polarity", path, value));
+    }
+    doc.image_polarity = ResultValue::Blocked(push_blocking(diags, diag));
 }
 
 /// 覆盖参数校验：file 存在、(file, arg) 不重复、参数适用于该文件格式且取值合法。

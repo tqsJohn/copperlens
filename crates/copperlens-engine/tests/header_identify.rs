@@ -1026,32 +1026,37 @@ fn undecided_film_keeps_a_compatible_file_name() {
     ];
     let film = |head: &str| gerber(head, &pad(3, 5));
     let outline = gerber(&negative(&["BOARD GEOMETRY/OUTLINE"]), &rect(0, 0, 40, 30));
-    for (name, text, role, index) in [
+    // 负片另有图像极性不能确定的阻断
+    for (name, text, role, index, status) in [
         (
             "b.G1",
             film(&negative(&["PIN/L2", "ETCH/L2"])),
             "copper_inner",
             Some(2),
+            "blocked",
         ),
         (
             "b.GTS",
             film(&allegro_head(&mask_and_paste[..2])),
             "soldermask_top",
             None,
+            "ok",
         ),
         (
             "b.GTS",
             film(&allegro_head(&mask_and_paste)),
             "soldermask_top",
             None,
+            "ok",
         ),
         (
             "b.GTS",
             film(&negative(&["PIN/SOLDERMASK_TOP"])),
             "soldermask_top",
             None,
+            "blocked",
         ),
-        ("b.GKO", outline, "profile", None),
+        ("b.GKO", outline, "profile", None, "blocked"),
     ] {
         let board = with(protel_board(), [(name, text)]);
         let board = if name == "b.GKO" {
@@ -1060,7 +1065,16 @@ fn undecided_film_keeps_a_compatible_file_name() {
             outlined(board)
         };
         let out = inspect(&board);
-        assert_eq!(out["status"], "ok", "{name}");
+        assert_eq!(out["status"], status, "{name}");
+        let polarity = diags(&out, "gerber_image_polarity_negative");
+        let blocked: Vec<&Value> = polarity.iter().map(|d| &d["affected_outputs"]).collect();
+        let expected = json!([format!("file:pkg/{name}/image_polarity")]);
+        let expected = if status == "ok" {
+            vec![]
+        } else {
+            vec![&expected]
+        };
+        assert_eq!(blocked, expected, "{name}");
         assert_eq!(layer(&out, name)["role"], role, "{name}");
         assert_eq!(layer(&out, name)["copper_index"], json!(index), "{name}");
         assert_eq!(copper_count(&out), if index.is_some() { 3 } else { 2 });
@@ -3051,6 +3065,10 @@ fn header_text_never_leaks() {
                 ("x.GKO", conflict.clone()),
                 ("x.GBL", conflict),
             ],
+        ),
+        with(
+            protel_board(),
+            [("b.G1", etch("LEAK_E", 5).replace("Positive", "Negative"))],
         ),
     ];
     for files in packages {
