@@ -34,7 +34,8 @@
 //!    或弱文件名规则时有例外：底层声明的序号等于铜层数时不检查，文件名表明不是铜层的文件与
 //!    [`not_copper_files`] 不算；但文件名是铜层而文件头与之矛盾的底片总是算。没有遗漏时，在求叠层顺序之前按整包给 DipTrace 与 Eagle 的内层编号
 //!    （`identify::number_inner_layers`）；之后去掉由文件名推出而与位置不符的内层序号
-//!    （`identify::drop_misnumbered`）；
+//!    （`identify::drop_misnumbered`）；铜层底片的文件头写明还有板框等其他内容时，全包出一条
+//!    layer_copper_film_mixed（[`is_mixed_copper_film`]），按最终角色判断；
 //! 9. gbrjob 板级声明经 PII 脱敏写入 JobFacts；全部诊断 sort_diagnostics + assign_ids。
 //!
 //! 除读取输入外没有副作用。本文件另提供 inspect / query / render 共用的几何辅助：逐层带包级
@@ -73,7 +74,7 @@ use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRol
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Source, SourceFile, SourceFileId, Span};
-use copperlens_naming::allegro::negative_mode;
+use copperlens_naming::allegro::{negative_mode, non_copper_on_etch};
 use copperlens_naming::{classify, mechanical_layer, names_dielectric};
 use copperlens_spec::envelope::CommandError;
 use serde::Serialize;
@@ -293,6 +294,7 @@ pub fn load_board(
         identify::number_inner_layers(&mut layers);
     }
     let identities: Vec<LayerIdentity> = layers.iter().map(|l| l.identity.clone()).collect();
+    diagnostics.extend(mixed_film_diag(&layers));
     let job_layer_number = job.as_ref().and_then(|j: &JobFacts| j.layer_number);
     let (mut stack_order, mut stack_diags) =
         identify::stack_order(&identities, &layer_paths, job_layer_number);
@@ -494,6 +496,36 @@ pub fn summarize_layers(board: &BoardModel, meter: &mut WorkMeter) -> Vec<Option
             })
         })
         .collect()
+}
+
+/// 铜层底片的文件头写明还画有板框、图框等内容：这些线条与铜分不开，可能把不相连的铜连成一块。
+pub(crate) fn is_mixed_copper_film(layer: &BoardLayer) -> bool {
+    layer.identity.role.known().is_some_and(|r| r.is_copper())
+        && header(&layer.content)
+            .and_then(non_copper_on_etch)
+            .is_some()
+}
+
+/// 文件头写明还画有板框、图框等内容的铜层底片：不阻断，说明哪些结果会把它们当作铜。全包一条，没有 span：排在
+/// 最前，不会因不阻断的诊断过多而被省略。
+fn mixed_film_diag(layers: &[BoardLayer]) -> Option<Diagnostic> {
+    let paths: Vec<&str> = layers
+        .iter()
+        .filter(|l| is_mixed_copper_film(l))
+        .map(|l| l.path.as_str())
+        .collect();
+    (!paths.is_empty()).then(|| {
+        Diagnostic::new(
+            LayerCode::CopperFilmMixed,
+            format!(
+                "the Allegro film headers state content other than copper (for example the board \
+                 outline) on {} copper film(s): it cannot be told apart from copper and is included \
+                 in copper_area, min_width, min_spacing and the copper checks of audit: {}",
+                paths.len(),
+                identify::listed(&paths)
+            ),
+        )
+    })
 }
 
 /// Allegro 文件头写明 `Mode: Negative` 时，图形画的可能是没有铜的地方，而文件没有用 %IPNEG 声明：图像极性不能

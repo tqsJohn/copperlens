@@ -1,5 +1,6 @@
 //! Allegro 底片文件头写明的内容怎样影响 measure / audit / render / diff 的数值：`Mode: Negative` 的底片图像极性
-//! 不能确定，不给数值，也不参与比较与绘制。输入全部为手写的最小底片，写入临时目录。
+//! 不能确定，不给数值，也不参与比较与绘制；铜层底片混有板框等内容时保留数值并标 uncertain，线距与孔到铜不给
+//! pass。输入全部为手写的最小底片，写入临时目录。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -411,4 +412,267 @@ fn image_polarity_override_and_controls() {
     let out = run(inner_film(&[], ""), &[]);
     assert_eq!(out["status"], "ok");
     assert_eq!(values(&out, "b.G1"), known);
+}
+
+/// 数值的标记：铜层底片混有其他内容。
+const MIXED: &str = "non_copper_content_on_film";
+const FILM_MIXED: &str = "layer_copper_film_mixed";
+const OUTLINE: &str = "BOARD GEOMETRY/OUTLINE";
+
+/// 导体名为 side 的铜层底片，文件头另写明 extra 中的内容。
+fn etch_film(side: &str, extra: &[&str], body: &str) -> String {
+    let own = ["ETCH", "PIN", "VIA CLASS"].map(|class| format!("{class}/{side}"));
+    let layers: Vec<&str> = own
+        .iter()
+        .map(String::as_str)
+        .chain(extra.iter().copied())
+        .collect();
+    gerber(&allegro_head(&layers, &["Positive"]), body)
+}
+
+/// 孔径 0.3 mm 的钻孔文件，孔位为 holes（mm）。
+fn drill(holes: &[(u32, u32)]) -> String {
+    let hits: String = holes
+        .iter()
+        .map(|(x, y)| format!("X{x}.0Y{y}.0\n"))
+        .collect();
+    format!("M48\nMETRIC,TZ\nFMAT,2\nT1C0.300\n%\nG05\nT1\n{hits}M30\n")
+}
+
+/// Allegro 两层板与只含板框的底片；底层没有混合内容。
+fn allegro_board(top: String, holes: &[(u32, u32)]) -> Files {
+    vec![
+        ("TOP.art", top),
+        ("BOTTOM.art", etch_film("BOTTOM", &[], &copper(3000))),
+        (
+            "OUTLINE.art",
+            gerber(&allegro_head(&[OUTLINE], &["Positive"]), &outline()),
+        ),
+        ("a.drl", drill(holes)),
+    ]
+}
+
+/// 顶层另有两个相距 0.05 mm 的焊盘；extra 为文件头另写明的内容，lines 为另画的线。
+fn gap_board(extra: &[&str], lines: &str) -> Files {
+    let body = copper(3000) + &pads("D10", &[(5000, 300), (6050, 300)]) + lines;
+    allegro_board(etch_film("TOP", extra, &body), &[(5, 5), (8, 5)])
+}
+
+/// 顶层孔的焊盘与近处的焊盘相距 0.03 mm；参数同 [`gap_board`]。
+fn hole_board(extra: &[&str], lines: &str) -> Files {
+    let body = pads("D13", &[(5000, 5000)]) + &pads("D10", &[(5730, 5000), (8000, 5000)]) + lines;
+    allegro_board(etch_film("TOP", extra, &body), &[(5, 5)])
+}
+
+/// 把 [`hole_board`] 中孔的焊盘与近处的焊盘连起来的线。
+fn link() -> String {
+    line(
+        "D12",
+        &[(5000, 5000), (5000, 6000), (5730, 6000), (5730, 5000)],
+    )
+}
+
+/// 混有其他内容的底片的数值，三项都有标记。
+fn marked(area: f64, width: u32, spacing: u32) -> Value {
+    json!([
+        [area, true, [MIXED]],
+        [width, true, [MIXED]],
+        [spacing, true, [MIXED]]
+    ])
+}
+
+/// 检查 check 在层 name 上的 [verdict, pass, fail, uncertain, coverage_loss]。
+fn verdict(out: &Value, check: &str, name: &str) -> Value {
+    let scope = scope(out, check, name);
+    let counts = &scope["counts"];
+    json!([
+        scope["verdict"],
+        counts["pass"],
+        counts["fail"],
+        counts["uncertain"],
+        scope["coverage_loss"]
+    ])
+}
+
+const SPACING: &str = "copper_spacing";
+const HOLES: &str = "hole_to_copper";
+
+fn spacing_and_holes(files: &Files) -> Value {
+    audit(
+        files,
+        &[],
+        &[AuditCheck::CopperSpacing, AuditCheck::HoleToCopper],
+    )
+}
+
+/// 画在铜层底片上的线仍计入铜，数值不变，三项都标 uncertain；没有混合内容的层没有标记。
+#[test]
+fn mixed_film_values_keep_and_are_marked() {
+    // 焊盘之外另有一条距板框线 0.25 mm 的走线
+    let near = pads("D10", &[(5000, 5000), (8000, 5000)])
+        + &line("D11", &[(400, 3000), (400, 9000)])
+        + &outline();
+    let bottom = etch_film("BOTTOM", &[OUTLINE], &(copper(3000) + &outline()));
+    let mut both = allegro_board(etch_film("TOP", &[OUTLINE], &near), &[(5, 5), (8, 5)]);
+    both[1].1 = bottom;
+    let clean_bottom = clean(2.087_012, 200_000, 2_000_000);
+    let rows = [
+        (
+            "outline_on_copper",
+            both,
+            marked(7.599_879, 100_000, 250_000),
+            marked(6.884_853, 100_000, 2_000_000),
+        ),
+        (
+            "gap_outline",
+            gap_board(&[OUTLINE], &outline()),
+            marked(8.296_159, 100_000, 2_000_000),
+            clean_bottom.clone(),
+        ),
+        (
+            "hole_linked",
+            hole_board(&[OUTLINE], &link()),
+            marked(1.898_468, 100_000, 1_270_000),
+            clean_bottom,
+        ),
+    ];
+    for (row, files, top, bottom) in rows {
+        let out = measure(&files, &[]);
+        assert_eq!(out["status"], "ok", "{row}");
+        assert_eq!(values(&out, "TOP.art"), top, "{row}");
+        assert_eq!(values(&out, "BOTTOM.art"), bottom, "{row}");
+    }
+}
+
+/// 画在铜层上的线把间距不足的两块铜连成一块后，线距与孔到铜都看不出问题：不给 pass。
+#[test]
+fn mixed_film_does_not_pass_spacing_or_hole_checks() {
+    // 对照：没有这些线时确有间距不足
+    let out = spacing_and_holes(&gap_board(&[], ""));
+    assert_eq!(
+        verdict(&out, SPACING, "TOP.art"),
+        json!(["fail", 5, 1, 0, []])
+    );
+    let out = spacing_and_holes(&hole_board(&[], ""));
+    assert_eq!(
+        verdict(&out, SPACING, "TOP.art"),
+        json!(["fail", 2, 1, 0, []])
+    );
+    assert_eq!(
+        verdict(&out, HOLES, "TOP.art"),
+        json!(["fail", 0, 1, 0, []])
+    );
+
+    let out = spacing_and_holes(&gap_board(&[OUTLINE], &outline()));
+    assert_eq!(
+        verdict(&out, SPACING, "TOP.art"),
+        json!(["uncertain", 0, 0, 3, [MIXED]])
+    );
+    assert_eq!(
+        verdict(&out, HOLES, "TOP.art"),
+        json!(["uncertain", 0, 0, 2, [MIXED]])
+    );
+    assert_eq!(
+        verdict(&out, SPACING, "BOTTOM.art"),
+        json!(["pass", 1, 0, 0, []])
+    );
+    assert_eq!(
+        verdict(&out, HOLES, "BOTTOM.art"),
+        json!(["pass", 2, 0, 0, []])
+    );
+
+    let out = spacing_and_holes(&hole_board(&[OUTLINE], &link()));
+    for check in [SPACING, HOLES] {
+        let top = json!(["uncertain", 0, 0, 1, [MIXED]]);
+        assert_eq!(verdict(&out, check, "TOP.art"), top, "{check}");
+        let bottom = json!(["pass", 1, 0, 0, []]);
+        assert_eq!(verdict(&out, check, "BOTTOM.art"), bottom, "{check}");
+    }
+}
+
+/// 全包只有一条不阻断的诊断，列出全部混有其他内容的铜层底片；角色不是铜的底片不算。
+#[test]
+fn mixed_film_is_reported_once() {
+    let mut board = gap_board(&[OUTLINE], &outline());
+    let title = ["DRAWING FORMAT/TITLE_BLOCK"];
+    board[1].1 = etch_film("BOTTOM", &title, &copper(3000));
+    let out = inspect(&board, &[]);
+    assert_eq!(out["status"], "ok");
+    let found = diags(&out, FILM_MIXED);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["severity"], "warning");
+    assert_eq!(found[0]["spans"], json!([]));
+    assert_eq!(found[0]["affected_outputs"], json!([]));
+    let listed = |out: &Value| {
+        let message = diags(out, FILM_MIXED)[0]["message"].to_string();
+        ["TOP", "BOTTOM", "OUTLINE", "c"].map(|n| message.contains(&format!("pkg/{n}.art")))
+    };
+    assert_eq!(listed(&out), [true, true, false, false]);
+
+    let legend = etch_film("L2", &["REF DES/SILKSCREEN_TOP"], &copper(2000));
+    let board = with(board, "c.art", legend);
+    let out = inspect(&board, &[]);
+    assert_eq!(layer(&out, "c.art")["role"], "unknown");
+    assert_eq!(listed(&out), [true, true, false, false]);
+    let role = [file_override("c.art", "layer_role", "Copper:L2:Inr")];
+    let out = inspect(&board, &role);
+    assert_eq!(listed(&out), [true, true, false, true]);
+}
+
+/// 文件头写明混有板框时，间距不足仍为 fail，只有原来的 pass 不再给出。
+#[test]
+fn mixed_film_keeps_fail() {
+    let gap = |extra: &[&str]| gap_board(extra, "");
+    let hole = |extra: &[&str]| hole_board(extra, "");
+    let out = [gap(&[]), gap(&[OUTLINE]), hole(&[]), hole(&[OUTLINE])]
+        .map(|files| spacing_and_holes(&files));
+    let [gap_clean, gap_mixed, hole_clean, hole_mixed] = &out;
+    for (out, check) in [
+        (gap_clean, SPACING),
+        (gap_mixed, SPACING),
+        (hole_clean, SPACING),
+        (hole_mixed, SPACING),
+        (hole_clean, HOLES),
+        (hole_mixed, HOLES),
+    ] {
+        let top = verdict(out, check, "TOP.art");
+        assert_eq!((&top[0], &top[2]), (&json!("fail"), &json!(1)), "{check}");
+    }
+    for (out, check, expected) in [
+        (gap_mixed, SPACING, json!(["fail", 0, 1, 5, [MIXED]])),
+        (gap_mixed, HOLES, json!(["uncertain", 0, 0, 2, [MIXED]])),
+        (hole_mixed, SPACING, json!(["fail", 0, 1, 2, [MIXED]])),
+        (hole_mixed, HOLES, json!(["fail", 0, 1, 0, [MIXED]])),
+    ] {
+        assert_eq!(verdict(out, check, "TOP.art"), expected, "{check}");
+        assert_eq!(diags(out, FILM_MIXED).len(), 1, "{check}");
+    }
+}
+
+/// 没有混合内容的铜层底片：没有诊断与标记，仍可给出 pass。
+#[test]
+fn clean_film_is_unchanged() {
+    let top = etch_film("TOP", &["ANTI ETCH/TOP"], &copper(4000));
+    let board = allegro_board(top, &[(5, 5), (8, 5)]);
+    let out = measure(&board, &[]);
+    assert_eq!(out["status"], "ok");
+    assert_eq!(diags(&out, FILM_MIXED).len(), 0);
+    let expected = clean(2.287_012, 200_000, 2_000_000);
+    assert_eq!(values(&out, "TOP.art"), expected);
+    let expected = clean(2.087_012, 200_000, 2_000_000);
+    assert_eq!(values(&out, "BOTTOM.art"), expected);
+    let out = spacing_and_holes(&board);
+    assert_eq!(diags(&out, FILM_MIXED).len(), 0);
+    for name in ["TOP.art", "BOTTOM.art"] {
+        assert_eq!(
+            verdict(&out, SPACING, name),
+            json!(["pass", 1, 0, 0, []]),
+            "{name}"
+        );
+        assert_eq!(
+            verdict(&out, HOLES, name),
+            json!(["pass", 2, 0, 0, []]),
+            "{name}"
+        );
+    }
 }

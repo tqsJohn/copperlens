@@ -5,7 +5,8 @@
 //! annular_ring（[`annular`]）。长度类结果统一为 [`Length`]：区间先在 2 倍缩放单位上求出，再一次
 //! 定向舍入到 nm——lower 向下、upper 向上，value 用 4 倍单位表示（近似值 X 的 2 倍为
 //! 2·⌊X⌋ + [X 非整数]，严格落在 (2⌊X⌋, 2⌊X⌋ + 2) 内，不会跨过 round-half-even 的分界），
-//! 所以无理数距离的 value 也精确。uncertain 按 D5-4 判定（[`uncertain`]）。
+//! 所以无理数距离的 value 也精确。uncertain 按 D5-4 判定（[`uncertain`]）；铜层底片混有
+//! 板框等其他内容时，三项另加 non_copper_content_on_film，数值不变。
 //!
 //! 每个字段为三态 [`MeasureValue`]：Known 为结果对象；NotApplicable 为 `{"not_applicable": reason}`
 //! （没有圆光圈 draw、不足两个岛、没有已测孔）；Blocked 为 null，且必有一条诊断的 affected_outputs
@@ -73,14 +74,14 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use crate::inspect::data::copper_missing;
-use crate::load::{load_board, LoadedBoard};
+use crate::load::{is_mixed_copper_film, load_board, LoadedBoard};
 
 use self::annular::{AnnularRing, CopperLayer};
 use self::area::{copper_area_with, file_start, Composition, CopperArea};
 use self::budget::{admit, layer_cost, LayerCost, Limits, Refusal, Verdict};
 use self::config::D_EMP_NM;
 use self::spacing::{min_spacing, SpacingInput};
-use self::uncertain::judge_length;
+use self::uncertain::{judge_length, NON_COPPER_CONTENT_ON_FILM};
 use self::width::min_width;
 
 /// measure 字段的三态（ARCH-008）：Known(v) 序列化为 v；NotApplicable(reason) 序列化为
@@ -284,6 +285,22 @@ struct LayerMeasure {
     min_width: Option<MeasureValue<Length>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     min_spacing: Option<MeasureValue<Length>>,
+}
+
+impl LayerMeasure {
+    /// 给已得出的数值加一条 uncertain 原因，数值不变。
+    fn mark_uncertain(&mut self, reason: &'static str) {
+        if let Some(MeasureValue::Known(area)) = &mut self.copper_area {
+            area.uncertain = true;
+            area.uncertain_reasons.push(reason);
+        }
+        for length in [&mut self.min_width, &mut self.min_spacing] {
+            if let Some(MeasureValue::Known(length)) = length {
+                length.uncertain = true;
+                length.uncertain_reasons.push(reason);
+            }
+        }
+    }
 }
 
 /// 不参与测量的对象计数。
@@ -731,6 +748,9 @@ fn measure_layer<'a>(
             cert_stats.as_ref(),
             work_ticks,
         );
+    }
+    if is_mixed_copper_film(layer) {
+        out.mark_uncertain(NON_COPPER_CONTENT_ON_FILM);
     }
     (out, Some((stream, items)))
 }

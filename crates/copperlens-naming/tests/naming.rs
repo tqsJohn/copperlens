@@ -5,7 +5,7 @@ use copperlens_model::drill::Plating;
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
 use copperlens_naming::allegro::{
-    allows_name, inner_indices, inner_layer_name, mixed_outline, negative_mode,
+    allows_name, inner_indices, inner_layer_name, mixed_outline, negative_mode, non_copper_on_etch,
 };
 use copperlens_naming::{
     board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_dielectric,
@@ -1164,6 +1164,35 @@ fn allegro_negative_mode() {
     // 不是 Allegro 的文件头：不适用
     let other = header(&["File Origin:  Other CAM 1.0", "Mode: Negative"]);
     assert_eq!(line(&other), None);
+}
+
+/// 写明 ETCH 的底片上第一条不是导体、焊盘或过孔的内容；没有 ETCH 的底片不适用。
+#[test]
+fn allegro_non_copper_on_etch() {
+    // 第 i 条 Layer 行（从 0 起）在第 i + 3 行
+    let rows: [(&[&str], Option<u32>); 9] = [
+        (&["ETCH/TOP", "BOARD GEOMETRY/OUTLINE"], Some(4)),
+        (
+            &["DRAWING FORMAT/TITLE_BLOCK", "PIN/TOP", "ETCH/TOP"],
+            Some(3),
+        ),
+        (&["ETCH/TOP", "PIN/TOP", "REF DES/SILKSCREEN_TOP"], Some(5)),
+        (&["ETCH/TOP", "PIN/SOLDERMASK_TOP"], Some(4)),
+        (&["ETCH/L2", "ROUTE KEEPOUT/ALL"], Some(4)),
+        (&["ETCH/L2", "PIN/L2", "VIA CLASS/L2", "ANTI ETCH/L2"], None),
+        (&["etch/L2"], None),
+        (&["PIN/TOP", "BOARD GEOMETRY/OUTLINE"], None),
+        (&[], None),
+    ];
+    for (layers, expected) in rows {
+        let line = |header: &GerberHeader| non_copper_on_etch(header).map(|pos| pos.line);
+        assert_eq!(line(&allegro_record(layers)), expected, "{layers:?}");
+        // 记录不完整或不是正片时同样判断
+        let film = allegro_film(layers, Some("Negative"), true);
+        assert_eq!(line(&film), expected, "{layers:?}");
+    }
+    let other = header(&["Layer: ETCH/TOP", "Layer: BOARD GEOMETRY/OUTLINE"]);
+    assert_eq!(non_copper_on_etch(&other), None);
 }
 
 /// Eagle 的层号从两端向中间使用：只有对称的集合能换算，与文件次序无关。

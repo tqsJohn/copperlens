@@ -272,6 +272,14 @@ pub fn negative_mode(header: &GerberHeader) -> Option<SrcPos> {
     modes.next().map(|c| c.pos)
 }
 
+/// 写明 ETCH 的底片上第一条不是导体、焊盘或过孔的内容（板框、图框等）的位置。它们画在同一张图形里，
+/// 无法与铜区分。
+pub fn non_copper_on_etch(header: &GerberHeader) -> Option<SrcPos> {
+    let contents = readable(header)?;
+    etch(&contents)?;
+    contents.iter().find(|c| !c.is_conductor()).map(|c| c.pos)
+}
+
 /// `Layer` 行的值；不是 CLASS/SUBCLASS 时为 None。有损解码后含 U+FFFD 的名字无法比较：不同的原文可能
 /// 解码成相同的文本。
 fn content(value: &str, pos: SrcPos) -> Option<Content<'_>> {
