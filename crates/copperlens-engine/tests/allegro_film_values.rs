@@ -389,12 +389,12 @@ fn image_polarity_override_and_controls() {
     let out = run(film.clone(), &positive);
     assert_eq!(out["status"], "ok");
     assert_eq!(values(&out, "b.G1"), known);
-    assert_eq!(diags(&out, ambiguous).len(), 0);
+    assert_eq!(diags(&out, ambiguous).len(), 1);
 
     let negative = [file_override("b.G1", "image_polarity", "negative")];
     let out = run(film.clone(), &negative);
     assert_eq!(values(&out, "b.G1"), blocked);
-    assert_eq!(diags(&out, ambiguous).len(), 0);
+    assert_eq!(diags(&out, ambiguous).len(), 1);
     assert_eq!(diags(&out, unsupported).len(), 1);
 
     let out = run(
@@ -412,6 +412,78 @@ fn image_polarity_override_and_controls() {
     let out = run(inner_film(&[], ""), &[]);
     assert_eq!(out["status"], "ok");
     assert_eq!(values(&out, "b.G1"), known);
+}
+
+/// 覆盖 `Mode: Negative` 与覆盖 %IPNEG 留下同样的诊断：保留 gerber_image_polarity_negative 并填 chosen，不阻断；
+/// 恰有一条 gerber_override_applied，说明覆盖解决的是哪一处声明。
+fn assert_override_recorded_like_ipneg(index: usize, value: &str) {
+    let ambiguous = "gerber_image_polarity_negative";
+    let applied = "gerber_override_applied";
+    let film = inner_film(&["Negative"], "");
+    let ipneg = inner_film(&["Negative"], "%IPNEG*%\n");
+    let x2 = inner_film(&["Negative"], "%TF.FilePolarity,Negative*%\n");
+    let overrides = [file_override("b.G1", "image_polarity", value)];
+    let run = |text: &str| {
+        let out = inspect(&with(plain_board(), "b.G1", text.to_owned()), &overrides);
+        assert_eq!(layer(&out, "b.G1")["image_polarity"], value);
+        assert_eq!(out["status"], "ok", "{value}");
+        out
+    };
+    // 除 id、位置与文字外的全部字段
+    let records = |out: &Value| -> Vec<Value> {
+        let all = out["diagnostics"].as_array().expect("diagnostics");
+        let fields = |d: &Value| {
+            json!([
+                d["code"],
+                d["severity"],
+                d["candidates"],
+                d["chosen"],
+                d["affected_outputs"],
+                d["resolve_with"]
+            ])
+        };
+        all.iter().map(fields).collect()
+    };
+    let message = |out: &Value| {
+        let found = diags(out, applied);
+        assert_eq!(found.len(), 1, "{value}");
+        found[0]["message"].as_str().expect("message").to_owned()
+    };
+    let resolves =
+        |what: &str| format!("override image_polarity={value} is applied: it resolves {what}");
+
+    // 对照：同一底片另有 %IPNEG，诊断只针对 %IPNEG，Mode 不再另出
+    let control = run(&ipneg);
+    assert_eq!(diags(&control, ambiguous).len(), 1, "{value}");
+    assert_eq!(message(&control), resolves("%IPNEG*%"));
+
+    let out = run(&film);
+    assert_eq!(records(&out), records(&control), "{value}");
+    let found = diags(&out, ambiguous);
+    assert_eq!(found.len(), 1, "{value}");
+    let chosen = json!({"index": index, "source": "user_override"});
+    assert_eq!(found[0]["chosen"], chosen, "{value}");
+    assert_eq!(found[0]["affected_outputs"], json!([]), "{value}");
+    assert_eq!(message(&out), resolves("Mode: Negative"));
+    let mode = film.find("G04 Mode:  Negative*");
+    for code in [ambiguous, applied] {
+        let span = &diags(&out, code)[0]["spans"][0];
+        assert_eq!(span["byte_start"], json!(mode), "{value} {code}");
+    }
+
+    // X2 写明负片时同样不另出
+    let out = run(&x2);
+    assert_eq!(diags(&out, ambiguous).len(), 0, "{value}");
+}
+
+#[test]
+fn positive_override_is_recorded_like_ipneg() {
+    assert_override_recorded_like_ipneg(0, "positive");
+}
+
+#[test]
+fn negative_override_is_recorded_like_ipneg() {
+    assert_override_recorded_like_ipneg(1, "negative");
 }
 
 /// 数值的标记：铜层底片混有其他内容。
@@ -587,6 +659,39 @@ fn mixed_film_does_not_pass_spacing_or_hole_checks() {
         assert_eq!(verdict(&out, check, "TOP.art"), top, "{check}");
         let bottom = json!(["pass", 1, 0, 0, []]);
         assert_eq!(verdict(&out, check, "BOTTOM.art"), bottom, "{check}");
+    }
+}
+
+/// 间距恰为阈值的铜在搜索半径内，逐个判定，不计入半径外的批量 pass：没有混合内容时为 pass，文件头写明混有板框
+/// 时为 uncertain。间距为测量区间的下端：孔到铜的下端比标称值小 63 nm（圆的多边形近似误差）。
+#[test]
+fn mixed_film_does_not_pass_entities_at_the_threshold() {
+    // 每行：检查、孔的焊盘、近处 1.0 mm 焊盘的圆心 x（nm）、阈值（nm）
+    let rows = [
+        // 两个焊盘相距 0.16 mm，两层板的最大线距阈值
+        (SPACING, "D10", 6_160_000, 160_000),
+        // 孔壁与近处的焊盘相距 0.280063 mm，外层孔到铜的最大阈值为 0.28 mm
+        (HOLES, "D13", 5_930_063, 280_000),
+    ];
+    for (check, pad, near, threshold) in rows {
+        let body = pads(pad, &[(5000, 5000)]) + &format!("D10*\nX{near}Y5000000D03*\n");
+        let run = |extra: &[&str]| {
+            let top = etch_film("TOP", extra, &body);
+            spacing_and_holes(&allegro_board(top, &[(5, 5)]))
+        };
+        let clean = json!(["pass", 1, 0, 0, []]);
+        assert_eq!(verdict(&run(&[]), check, "TOP.art"), clean, "{check}");
+        let out = run(&[OUTLINE]);
+        let mixed = json!(["uncertain", 0, 0, 1, [MIXED]]);
+        assert_eq!(verdict(&out, check, "TOP.art"), mixed, "{check}");
+        // 半径外的铜没有 finding
+        let findings = out["data"]["findings"].as_array().expect("findings");
+        let lower: Vec<&Value> = findings
+            .iter()
+            .filter(|f| f["check"] == check && f["layers"][0] == "pkg/TOP.art")
+            .map(|f| &f["measured"]["lower"])
+            .collect();
+        assert_eq!(lower, [&json!(threshold)], "{check}");
     }
 }
 

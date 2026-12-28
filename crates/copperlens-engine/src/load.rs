@@ -63,8 +63,8 @@ use copperlens_geom::expand::{
 use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
-    assign_ids, sort_diagnostics, Candidate, CommonCode, Confidence, DiagId, Diagnostic,
-    GerberCode, IngestCode, LayerCode, ResolveArg,
+    assign_ids, sort_diagnostics, Candidate, Chosen, CommonCode, Confidence, DiagCode, DiagId,
+    Diagnostic, GerberCode, IngestCode, LayerCode, ResolveArg,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{
@@ -544,7 +544,8 @@ fn mixed_film_diag(layers: &[BoardLayer]) -> Option<Diagnostic> {
 }
 
 /// Allegro 文件头写明 `Mode: Negative` 时，图形画的可能是没有铜的地方，而文件没有用 %IPNEG 声明：图像极性不能
-/// 确定，与 %IPNEG 同样处理（image_polarity 为 Blocked），由 image_polarity 覆盖决定。
+/// 确定，与 %IPNEG 同样处理：没有 image_polarity 覆盖时为 Blocked；有覆盖时值已由解析器取自覆盖，这里只留下记录
+/// （诊断填 chosen，另有一条 gerber_override_applied）。
 fn block_negative_film(
     path: &str,
     own: &[FileOverride],
@@ -554,15 +555,13 @@ fn block_negative_film(
     let Some(pos) = negative_mode(&doc.header) else {
         return;
     };
-    let declared = doc.image_polarity.is_blocked()
-        || doc.file_polarity == Some(FilePolarity::Negative)
-        || own.iter().any(|o| o.arg == "image_polarity");
-    if declared {
+    let ipneg = DiagCode::from(GerberCode::ImagePolarityNegative);
+    if doc.file_polarity == Some(FilePolarity::Negative) || diags.iter().any(|d| d.code == ipneg) {
         return;
     }
     let values = ["positive", "negative"];
     let mut diag = Diagnostic::new(
-        GerberCode::ImagePolarityNegative,
+        ipneg,
         "the Allegro file header states Mode: Negative but the file has no %IPNEG*%: the graphics may show where material is absent",
     )
     .with_span(pos.to_span(path))
@@ -572,12 +571,33 @@ fn block_negative_film(
         consequence: BTreeMap::new(),
         confidence: Confidence::Low,
         recommended: false,
-    }))
-    .blocking([format!("file:{path}/image_polarity")]);
+    }));
     for value in values {
         diag = diag.with_resolve(ResolveArg::file_override("image_polarity", path, value));
     }
-    doc.image_polarity = ResultValue::Blocked(push_blocking(diags, diag));
+    let Some(chosen) = own.iter().find(|o| o.arg == "image_polarity") else {
+        let diag = diag.blocking([format!("file:{path}/image_polarity")]);
+        doc.image_polarity = ResultValue::Blocked(push_blocking(diags, diag));
+        return;
+    };
+    diag.chosen = values
+        .iter()
+        .position(|value| *value == chosen.value)
+        .map(|index| Chosen {
+            index,
+            source: Source::UserOverride,
+        });
+    // 解析器不看 Mode：覆盖为 negative 时它已说明覆盖与文件的默认极性不同，换成这里的说明
+    let applied = format!("override image_polarity={} is applied: ", chosen.value);
+    diags.retain(|d| !d.message.starts_with(&applied));
+    diags.push(diag);
+    diags.push(
+        Diagnostic::new(
+            GerberCode::OverrideApplied,
+            format!("{applied}it resolves Mode: Negative"),
+        )
+        .with_span(pos.to_span(path)),
+    );
 }
 
 /// 覆盖参数校验：file 存在、(file, arg) 不重复、参数适用于该文件格式且取值合法。
