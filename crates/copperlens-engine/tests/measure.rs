@@ -651,7 +651,14 @@ fn annular_ring_blocked_when_holes_may_be_missing() {
     let pth = drill(Some("Plated,1,2,PTH"), &[(1, "0.400")], &[(1, "X0.0Y0.0")]);
     let gerber = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
                   %ADD10C,0.3*%\nD10*\nX5000000Y0D03*\nM02*\n";
-    let cases: [(&str, &str, &str); 4] = [
+    let cases: [(&str, &str, &str); 6] = [
+        (
+            "a.drl",
+            &pth.replace("M30\n", ""),
+            "excellon_end_missing@a.drl:",
+        ),
+        // 截断到只剩文件头，没有孔也没有刀具
+        ("a.drl", "M48\nMETRIC\n%\n", "excellon_end_missing@a.drl:"),
         ("a.drl", "binary", "ingest_suspected_drill@a.drl:0"),
         ("a.gbr", gerber, "ingest_suspected_drill@a.gbr:0"),
         (

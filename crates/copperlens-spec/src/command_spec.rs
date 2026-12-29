@@ -378,8 +378,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   \"*\" segment that matches exactly one path segment; the fields actually \
                   blocked are those that are null in data. holes.counts_trusted is false when \
                   holes may be missing from the counts: an Excellon file has lines that cannot be \
-                  counted, or a drill file is not read (ingest_suspected_drill); measure then \
-                  blocks annular_ring. holes.total_slots is g85_slots plus routed_slots.",
+                  counted or no M30, or a drill file is not read (ingest_suspected_drill); \
+                  measure then blocks annular_ring. holes.total_slots is g85_slots plus routed_slots.",
         args: &[
             INPUTS,
             EXCELLON_FORMAT,

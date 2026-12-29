@@ -1105,7 +1105,7 @@ pub(crate) fn gap_ids(upstream: &[Diagnostic], path: &str) -> Vec<DiagId> {
             matches!(
                 d.code,
                 DiagCode::Ingest(IngestCode::SuspectedDrill)
-                    | DiagCode::Excellon(ExcellonCode::SlotUnsupported)
+                    | DiagCode::Excellon(ExcellonCode::SlotUnsupported | ExcellonCode::EndMissing)
             ) && d.spans.iter().any(|s| s.path == path)
         })
         .map(|d| d.id.clone())

@@ -879,10 +879,12 @@ fn drill_pools_blocked_when_holes_may_be_missing() {
     let gerber = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
                   %ADD10C,0.3*%\nD10*\nX5000000Y0D03*\nM02*\n";
     let lost = ("b.drl", "not a drill file");
+    let cut = one.replace("M30\n", "");
+    let ids = ["ingest_suspected_drill@", "excellon_end_missing@"];
     type Files<'a> = &'a [(&'a str, &'a str)];
     let undeclared = "%\nT01C0.3\nX010000Y010000\nM30\n";
     let unnamed = gerber.split_once('\n').expect("X2 line").1;
-    let cases: [(Files, Files, Option<usize>, u64); 9] = [
+    let cases: [(Files, Files, Option<usize>, u64); 10] = [
         (&[("a.drl", &two)], &[("a.drl", &one)], None, 1),
         (&[("a.drl", &two)], &[("a.drl", &one), lost], Some(1), 0),
         (&[("a.drl", &one), lost], &[("a.drl", &two)], Some(1), 0),
@@ -898,6 +900,7 @@ fn drill_pools_blocked_when_holes_may_be_missing() {
             Some(2),
             0,
         ),
+        (&[("a.drl", &two)], &[("a.drl", &cut)], Some(1), 0),
         (&[lost], &[lost], Some(2), 0),
         (&[("a.gbr", gerber)], &[("a.gbr", gerber)], None, 0),
         // 角色未知的 Gerber 没有当钻孔读入
@@ -939,7 +942,7 @@ fn drill_pools_blocked_when_holes_may_be_missing() {
             .find(|d| d["code"] == "diff_drill_pool_blocked")
             .and_then(|d| d["message"].as_str())
             .expect("message");
-        let cited = message.matches("ingest_suspected_drill@").count();
+        let cited: usize = ids.iter().map(|id| message.matches(id).count()).sum();
         assert_eq!(cited, missing, "{message}");
     }
 }

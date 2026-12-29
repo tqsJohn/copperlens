@@ -426,17 +426,21 @@ fn no_holes_is_not_applicable() {
     assert_eq!(e["reasons"], serde_json::json!(["no_measured_holes"]));
 }
 
-/// 可能漏读钻孔（同目录有无法识别的 .drl）：不给 pass，已读到的孔的 fail 保留；一个孔也没有读到时阻断，不给 no_measured_holes。
+/// 可能漏读钻孔（同目录有无法识别的 .drl，或钻孔文件没有 M30）：不给 pass，已读到的孔的 fail 保留；一个孔也没有
+/// 读到时阻断，不给 no_measured_holes。
 #[test]
 fn missing_holes_never_pass() {
     let near = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let cut = near.replace("M30\n", "");
     let empty = "M48\nMETRIC\nT1C0.300\n%\nM30\n";
     // 铜到孔壁 0.15 mm（via 阈值 0.2 mm）与远处的铜
     let (fails, passes) = (via_near_trace(150_000), trace(5_000_000));
     for (body, drill, lost, status, verdict) in [
         (&fails, near.as_str(), true, "ok", "fail"),
+        (&fails, cut.as_str(), false, "ok", "fail"),
         (&passes, near.as_str(), false, "ok", "pass"),
         (&passes, near.as_str(), true, "ok", "uncertain"),
+        (&passes, cut.as_str(), false, "ok", "uncertain"),
         (&passes, empty, true, "blocked", "blocked"),
         (&passes, empty, false, "ok", "not_applicable"),
     ] {
@@ -458,7 +462,7 @@ fn missing_holes_never_pass() {
         // 缺口也作用到逐个实体的计数
         let passed = e["counts"]["pass"].as_u64().unwrap_or(0);
         assert_eq!(passed > 0, verdict == "pass", "{out}");
-        assert_eq!(missed, status == "ok" && lost, "{out}");
+        assert_eq!(missed, status == "ok" && (lost || drill == cut), "{out}");
         assert_eq!(
             findings(&out).len(),
             usize::from(verdict == "fail"),

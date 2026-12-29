@@ -115,7 +115,7 @@ pub fn parse(file: &SourceFile, overrides: &[FileOverride]) -> (Option<DrillDoc>
         hits: known_unless(Some(exec.hits), blocked_by(&field("hits"))),
         slots: known_unless(Some(exec.slots), blocked_by(&field("slots"))),
         counts: exec.counts,
-        counts_trusted: exec.counts_trusted,
+        counts_trusted: exec.counts_trusted && scan.ended,
         file_attrs: scan.file_attrs,
         hints: Vec::new(),
         coord_decimals: exec.coord_decimals,
