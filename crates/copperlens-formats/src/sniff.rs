@@ -88,11 +88,10 @@ fn is_dwell(line: &[u8]) -> bool {
 /// 内容确定没有孔位，下列之一：
 ///
 /// - 每个非空行都是刀具表的一行，例如 Eagle 的 drill rack、拼板工具的 toollist；
-/// - 以 `M30` 结尾（没有被截断），其余非空行是刀具表的一行，或 `;` 注释、`%`、下刀（`M15`）以外不带坐标的单个命令，
-///   例如 Allegro 在板子没有路由时仍输出的 .rou。
+/// - 有 `M30`（没有被截断），其余非空行是刀具表的一行，或 `;` 注释、`%`、下刀（`M15`）以外不带坐标的单个命令，
+///   例如 Allegro 在板子没有路由时仍输出的 .rou。`M30` 之后可以还有注释或 `%`。
 pub fn has_no_holes(bytes: &[u8]) -> bool {
-    let mut tool_table = true;
-    let mut last: &[u8] = b"";
+    let (mut tool_table, mut any, mut ended) = (true, false, false);
     for row in lines(bytes).filter(|row| !row.is_empty()) {
         if !is_tool_size_row(row) {
             tool_table = false;
@@ -100,9 +99,10 @@ pub fn has_no_holes(bytes: &[u8]) -> bool {
                 return false;
             }
         }
-        last = row;
+        any = true;
+        ended |= m_code(row) == Some(30);
     }
-    !last.is_empty() && (tool_table || last.trim_ascii_end() == b"M30")
+    any && (tool_table || ended)
 }
 
 /// 刀具表的一行：`T<编号> <直径>in` 或 `mm`。
@@ -122,12 +122,23 @@ fn is_tool_size_row(row: &[u8]) -> bool {
 
 /// `;` 注释、`%`，或下刀（`M15`）以外不带坐标的单个命令（`G90`、`T01`）。
 fn is_holeless_command(row: &[u8]) -> bool {
+    if m_code(row) == Some(15) {
+        return false;
+    }
     match row.trim_ascii_end() {
-        b"M15" => false,
         b"%" | [b';', ..] => true,
         [b'G' | b'M' | b'F' | b'S' | b'T', number @ ..] => is_digits(number),
         _ => false,
     }
+}
+
+/// 整行（去掉行尾空白）是一个 M 码时，它的编号；前导零不影响（`M030` 是 30）。
+fn m_code(row: &[u8]) -> Option<u32> {
+    let number = row.trim_ascii_end().strip_prefix(b"M")?;
+    let text = std::str::from_utf8(number)
+        .ok()
+        .filter(|_| is_digits(number))?;
+    text.parse().ok()
 }
 
 fn is_digits(text: &[u8]) -> bool {
@@ -279,6 +290,12 @@ mod tests {
             ";EXTENTS: -2.5 -2.5 25.5 6.5\r\n%\r\nG90\r\nF1\r\nM16\r\nG40\r\nM30\r\n",
             "T01\nM30",
             "T01 0.0200in\nM30",
+            "T01\nM30 \t\n",
+            "T01\nM030\n",
+            "S1\nM30\n",
+            "M30\n%\n; note\nT01 0.0200in\n",
+            // 末行在识别窗口之外
+            &format!("{}M30\n", "; note\n".repeat(12_000)),
         ] {
             assert!(has_no_holes(text.as_bytes()), "{text:?}");
         }
@@ -289,7 +306,12 @@ mod tests {
             ";T01 Holesize 1. = 12.0 Quantity = 3\r\n%\r\n",
             "%\nG90\nF1\n",
             "T01\nT02\n",
-            "M30\nT01 0.0200in\n",
+            ";T01 Holesize 1. = 12.0\n",
+            "%\nM00\n",
+            "%\nM02\n",
+            "T01 0.0200in x\n",
+            "M30\nX1Y2\n",
+            "G90\nM015\nM30\n",
             "G90\nX1Y2\nM30",
             "X1",
             "R5",

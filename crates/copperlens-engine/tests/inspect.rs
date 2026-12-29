@@ -1349,14 +1349,16 @@ fn suspected_drill_skips_altium_split_companions() {
 fn suspected_drill_skips_holeless_file_beside_drill() {
     let rack = "T01 0.0200in\r\nT02  1.00mm\r\n\r\n";
     let rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\nM16\r\nG40\r\nM30\r\n";
+    let noted = format!("{rou}; end\r\n%\r\n");
     let routed = "%\r\nG90\r\nG00X1Y1\r\nM15\r\nG01X2\r\nM16\r\nM30\r\n";
     let plunge = "%\r\nG90\r\nM15\r\nM16\r\nM30\r\n";
     let cut_rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\n";
     let cut_drl = ";T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS \
                    Quantity = 3\r\n%\r\n";
     let late = format!("{}{plunge}", "; note\n".repeat(12_000));
-    let cases: [(&[(&str, &str)], bool); 13] = [
+    let cases: [(&[(&str, &str)], bool); 14] = [
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", rou)], true),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", &noted)], true),
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", routed)], false),
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", plunge)], false),
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", cut_rou)], false),

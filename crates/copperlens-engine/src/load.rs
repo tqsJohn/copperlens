@@ -1132,7 +1132,7 @@ fn drilled_points(layers: &[BoardLayer]) -> Vec<Point> {
 }
 
 /// Gerber 钻孔层有孔或槽没有计入：有 Dark 图元的包围盒内没有 Excellon 孔位，或几何不可用。drilled 见
-/// [`drilled_points`]。同一钻孔层对的两个孔不会互相包含孔心；叠孔与斜的长槽可能包住别的孔心而漏判。
+/// [`drilled_points`]。重叠的孔（连续钻孔成槽、重复钻孔）与斜的长槽可能包住别的孔心而漏判。
 fn has_uncounted_holes(layer: &BoardLayer, drilled: &[Point]) -> bool {
     let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
     let Some(ResultValue::Known(items)) = expand_one(layer, &mut meter).map(|e| e.items) else {
