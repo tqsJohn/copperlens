@@ -6,9 +6,10 @@
 //! 1. 首字节为 `{` 且窗口内含 `"GenerationSoftware"`（带双引号）→ GbrJob（JSON 语法 job）；
 //! 2. 含 `%TF.FileFunction,JobInfo` 或 `%TJ.` → GbrJob（Eagle 的 Gerber 语法 job，必须先于 4）；
 //! 3. 有一行以 `M48` 开头 → Excellon（先于 4：Fritzing 同时有 `%` 与 M48，Eagle 头部有 `;…*%`）；
-//! 4. 含 `%FS`、`%MO`、`%AD`、`%LP`、`%TF.`、`%TA.` 之一，或有一行以 `G04` 开头 → Gerber；
-//! 5. 同时有以 `T` + 1–3 位数字开头的行与以 `X` / `Y` + 可选符号 + 数字开头的行 → Excellon
-//!    （无头 Excellon，如 PADS）；
+//! 4. 含 `%FS`、`%MO`、`%AD`、`%LP`、`%TF.`、`%TA.` 之一，或有一行以 `G04` 开头而不是 G 代码（[`is_g_code`]）
+//!    → Gerber；
+//! 5. 同时有以 `T` + 1–3 位数字开头的行与以 `X` / `Y` 开头、注释之前整行都是 `<字母><数>` 的行 →
+//!    Excellon（无头 Excellon，如 PADS）。位号表、BOM 与 Proteus 布局文件里以位号 X1、Y1 开头的行带有其他文字，不算；
 //!
 //!    5b. 有一行为 `;` + Allegro Holesize 注释（严格文法，见 excellon::holesize）且有一行整行为
 //!    `X<数>Y<数>` → Excellon（无 M48 头的 Allegro 钻孔；EasyEDA `;Holesize 1 = …` 不匹配）；
@@ -44,10 +45,11 @@ pub fn detect(bytes: &[u8]) -> Option<FormatKind> {
     if lines(body).any(|line| line.starts_with(b"M48")) {
         return Some(FormatKind::Excellon);
     }
-    if GERBER_MARKERS.iter().any(|marker| contains(body, marker))
-        || lines(body).any(|line| line.starts_with(b"G04"))
-    {
+    if GERBER_MARKERS.iter().any(|marker| contains(body, marker)) {
         return Some(FormatKind::Gerber);
+    }
+    if lines(body).any(|line| line.starts_with(b"G04")) {
+        return (!is_g_code(bytes)).then_some(FormatKind::Gerber);
     }
     if lines(body).any(is_tool_line) && lines(body).any(is_coordinate_line) {
         return Some(FormatKind::Excellon);
@@ -59,10 +61,28 @@ pub fn detect(bytes: &[u8]) -> Option<FormatKind> {
 }
 
 /// 无法识别格式的内容是否像钻孔文件：前 [`SNIFF_WINDOW`] 字节内没有 NUL，且至少有一行整行为坐标
-/// `X<数>Y<数>`。只作提示，不参与 [`detect`]。
+/// `X<数>Y<数>`，或同时有选刀行与以 `X<数>Y<数>` 开头的行（例如没有文件头的 Gerber 钻孔数据：`T01*`、
+/// `X1Y2D03*`）。只作提示，不参与 [`detect`]。
 pub fn looks_like_drill(bytes: &[u8]) -> bool {
     let window = &bytes[..bytes.len().min(SNIFF_WINDOW)];
-    !window.contains(&0) && lines(window).any(is_coordinate_pair)
+    !window.contains(&0)
+        && (lines(window).any(is_coordinate_pair)
+            || lines(window).any(is_tool_line) && lines(window).any(starts_with_coordinate_pair))
+}
+
+/// 有一行是 G 代码的暂停（`G04 P<秒>`），而前 [`SNIFF_WINDOW`] 字节内没有 `*`：Gerber 的每条命令都以 `*` 结尾。
+/// 例如 pcb-gcode 的 .tap。截断在 G04 注释中的 Gerber 同样没有 `*`，但不是暂停，仍识别为 Gerber。
+pub fn is_g_code(bytes: &[u8]) -> bool {
+    let window = &bytes[..bytes.len().min(SNIFF_WINDOW)];
+    !window.contains(&b'*') && lines(window).any(is_dwell)
+}
+
+/// `G04 P<数>`，其后只能有 `(` 或 `;` 注释。
+fn is_dwell(line: &[u8]) -> bool {
+    before_comment(line)
+        .strip_prefix(b"G04")
+        .and_then(|rest| rest.trim_ascii_start().strip_prefix(b"P"))
+        .is_some_and(is_number)
 }
 
 /// 内容确定没有孔位，下列之一：
@@ -139,16 +159,29 @@ fn is_tool_line(line: &[u8]) -> bool {
     (1..=3).contains(&digits)
 }
 
-/// 以 `X` 或 `Y` + 可选符号 + 数字开头。
+/// `(` 或 `;` 注释之前的部分，去掉行尾空白。
+fn before_comment(line: &[u8]) -> &[u8] {
+    let code = line.split(|b| b"(;".contains(b)).next();
+    code.unwrap_or_default().trim_ascii_end()
+}
+
+/// 以 `X` 或 `Y` 开头，注释之前整行都是 `<字母><数>`（[`is_number`]），之间可有空白。
 fn is_coordinate_line(line: &[u8]) -> bool {
-    let Some(rest) = line.strip_prefix(b"X").or_else(|| line.strip_prefix(b"Y")) else {
+    let mut rest = before_comment(line);
+    if !matches!(rest.first(), Some(b'X' | b'Y')) {
         return false;
-    };
-    let rest = rest
-        .strip_prefix(b"+")
-        .or_else(|| rest.strip_prefix(b"-"))
-        .unwrap_or(rest);
-    rest.first().is_some_and(u8::is_ascii_digit)
+    }
+    while let [letter, tail @ ..] = rest {
+        let digits = tail
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || b"+-.".contains(b))
+            .count();
+        if !letter.is_ascii_uppercase() || !is_number(&tail[..digits]) {
+            return false;
+        }
+        rest = tail[digits..].trim_ascii_start();
+    }
+    true
 }
 
 /// 可选符号 + 数字，至多一个小数点。
@@ -171,6 +204,29 @@ fn is_coordinate_pair(line: &[u8]) -> bool {
     matches!((parts.next(), parts.next()), (Some(x), Some(y)) if is_number(x) && is_number(y))
 }
 
+/// 以 `X<数>Y<数>` 开头，其后可以有别的内容。小数点也可以写成逗号；两数之间有空白或逗号时都须带小数点，
+/// 位号表的 `X1,Y1` 与 `X1 Y2` 不算。
+fn starts_with_coordinate_pair(line: &[u8]) -> bool {
+    let number = |text: &[u8]| {
+        text.iter()
+            .take_while(|b| b.is_ascii_digit() || b"+-.,".contains(b))
+            .count()
+    };
+    let Some(rest) = line.strip_prefix(b"X") else {
+        return false;
+    };
+    let (x, tail) = rest.split_at(number(rest));
+    let x_end = x.strip_suffix(b",").unwrap_or(x);
+    let Some(y) = tail.trim_ascii_start().strip_prefix(b"Y") else {
+        return false;
+    };
+    let y = &y[..number(y)];
+    let separated = x_end.len() < x.len() || tail.first() != Some(&b'Y');
+    let has_point = |n: &[u8]| n.iter().any(|b| b".,".contains(b));
+    let starts = |n: &[u8]| n.first().is_some_and(|b| *b != b',');
+    starts(x_end) && starts(y) && (!separated || has_point(x_end) && has_point(y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,12 +239,34 @@ mod tests {
             "X.5Y1.",
             "%\rG90\rX1Y2\rM30\r",
             "; note\r\n  X001000Y002000 \t\r\nM30\r\n",
+            "G01*\nT01*\nX00860Y00510D03*\nM02*\n",
+            "T1\nX1.0Y2.0 (note)\n",
+            "T1\nX1,0Y2,0\n",
+            "T01 M06\nX5.0 Y1.0 (note)\n",
+            "T1\nX5.0,Y1.0;\n",
         ] {
             assert!(looks_like_drill(text.as_bytes()), "{text:?}");
         }
         for text in [
-            "", "X1", "Y1", "XY", "X1Y", "X.Y1", "X1 Y2", "X1Y2D03*", "X1Y2 a", "XaY1", "X1.2.3Y1",
-            "X1Y2Y3", "X1Y2\n\0",
+            "",
+            "X1",
+            "Y1",
+            "XY",
+            "X1Y",
+            "X.Y1",
+            "X1 Y2",
+            "X1Y2D03*",
+            "X1Y2 a",
+            "XaY1",
+            "X1.2.3Y1",
+            "X1Y2Y3",
+            "X1Y2\n\0",
+            "D10*\nX1Y2D03*\n",
+            "T1 a\nX1 b\nY1,2.0\n",
+            "T1,8th\nX-2MMX2.5MM\n",
+            "T1,Q1\nX1,Y1,Y2\n",
+            "T1\nXY1\n",
+            "T1\nX1 Y2 32.768\n",
         ] {
             assert!(!looks_like_drill(text.as_bytes()), "{text:?}");
         }
@@ -276,6 +354,73 @@ mod tests {
         assert_eq!(detect(b"T01\nM30\n"), None);
         assert_eq!(detect(b"X1Y1\nM30\n"), None);
         assert_eq!(detect(b"T01\nXa\n"), None);
+    }
+
+    #[test]
+    fn headless_excellon_ignores_designators() {
+        for text in [
+            // 位号表、BOM、Proteus 布局、没有文件头的 Gerber 钻孔数据
+            "T1   BSS138   10.0\nX1   32.768kHz   20.0\n",
+            "T1       BS170\nX1       32.768         CRYS\n",
+            "T301     CMC 500uH\nX101     16.368 MHz\n",
+            "X2       5-146285-2       pi\nT1   TC1\n",
+            "T1,119.75,18.00,Top\nY1,123.10,18.70,Top\n",
+            "T8,8th\nX-2MMX2.5MM,SPAD,60th\n\0\0",
+            "T01*\nX00860Y00510D03*\nM02*\n",
+            // 注释之前已有别的文字
+            "T1   BSS138 (SOT23)\nX1   32.768kHz (SMD)\n",
+            "T1   10.0   20.0\nX1   32.768 (SMD)\n",
+        ] {
+            assert_eq!(detect(text.as_bytes()), None, "{text:?}");
+        }
+        for text in [
+            "T01\nX1Y2\nM30\n\0\0",
+            "T01\nX1000Y2000G85X3000Y2000\n",
+            "T1D30S50\nX119380Y79860T1\n",
+            "T01 M06\nX0.5125 Y-0.2125\n",
+            "T01\nX1Y2 ; note\n",
+            "T01\nX5.0 (note)\n",
+            "T01 M06\nY1.0X5.0 ( note )\n",
+            "T01\nX050000 Y010000 (note)\n",
+            // 去掉注释后与只有一个坐标的行相同，不能断定是位号，宁可算钻孔
+            "T1   BSS138\nX1 (32.768kHz)\n",
+            "T1   (note)\nX1   (note)\n",
+        ] {
+            assert_eq!(
+                detect(text.as_bytes()),
+                Some(FormatKind::Excellon),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn g04_dwell_without_a_star_is_g_code() {
+        for text in [
+            "T01 M06\nG04 P3.0\nG00 X1.0 Y1.0\nX0.2 Y0.2\n",
+            "( note )\r\nG04 P0 ( dwell )\r\n",
+            "G04P1 ; note\n",
+        ] {
+            assert!(is_g_code(text.as_bytes()), "{text:?}");
+            assert_eq!(detect(text.as_bytes()), None, "{text:?}");
+        }
+        // 截断在第一条注释中的 Gerber 没有 `*`
+        for text in [
+            "G04 note*\nM02*\n",
+            "G04 P1\nmore*\n",
+            "G04 note",
+            "G04",
+            "G04 P1 note",
+            "G04 L1",
+        ] {
+            assert!(!is_g_code(text.as_bytes()), "{text:?}");
+            assert_eq!(
+                detect(text.as_bytes()),
+                Some(FormatKind::Gerber),
+                "{text:?}"
+            );
+        }
+        assert!(!is_g_code(b"G00 X1.0\n"));
     }
 
     #[test]

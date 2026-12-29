@@ -1016,12 +1016,12 @@ fn suspected_paths(out: &Value) -> Vec<&str> {
 const TOOLLESS_DRILL: &str = "; plated\n%\nG90\nX001000Y002000\nM00\nR3X01Y00\nM30\n";
 
 const BY_EXTENSION: &str = "its extension is used only for drill files";
-const BY_CONTENT: &str = "it has lines that are only X/Y coordinates";
+const BY_CONTENT: &str = "it has lines of X/Y coordinates";
 
 /// 格式未识别但扩展名或内容像钻孔的文件：孔数不可信，诊断指向该文件并说明原因。
 #[test]
 fn suspected_drill_makes_counts_untrusted() {
-    let cases: [(&str, &str, &[&str]); 11] = [
+    let cases: [(&str, &str, &[&str]); 13] = [
         ("a.drl", TOOLLESS_DRILL, &[BY_EXTENSION, BY_CONTENT]),
         ("B.DRL", "\u{1}\0\u{2}\0binary", &[BY_EXTENSION]),
         ("zero.drl", "", &[BY_EXTENSION]),
@@ -1031,8 +1031,15 @@ fn suspected_drill_makes_counts_untrusted() {
         ("junk.DRD", "plain text 4\n", &[BY_EXTENSION]),
         ("junk.tap", "plain text 5\n", &[BY_EXTENSION]),
         ("junk.ROU", "plain text 6\n", &[BY_EXTENSION]),
+        ("junk.gbdrl", "plain text 7\n", &[BY_EXTENSION]),
         ("holes", "X1.5Y-2.5\nM30\n", &[BY_CONTENT]),
         ("prog.nc", "%\rG90\rX10Y20\rM30\r", &[BY_CONTENT]),
+        // 没有文件头的 Gerber 钻孔数据
+        (
+            "holes.txt",
+            "G01*\nT01*\nX00860Y00510D03*\nM02*\n",
+            &[BY_CONTENT],
+        ),
     ];
     for (name, text, reasons) in cases {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1061,6 +1068,9 @@ fn suspected_drill_makes_counts_untrusted() {
     }
 }
 
+/// pcb-gcode 输出的 G 代码：`G04` 是暂停，不是 Gerber 注释。
+const G_CODE: &str = "( note )\nG20\nT01 M06\nG04 P0\nG00 X1.0 Y1.0\nX2.0Y2.0\nM30\n";
+
 /// 反例：说明文字、BOM、钻孔报告、IPC-D-356、光绘等未识别的文件不算疑似钻孔。
 #[test]
 fn suspected_drill_ignores_other_files() {
@@ -1076,6 +1086,11 @@ fn suspected_drill_ignores_other_files() {
             "P  UNITS CUST 0\n317GND  VIA  D0118PA00X+012500Y+009500X0236Y0000R000S0\n999\n",
         ),
         ("old.pho", "D10*\nX0100Y0100D03*\nM02*\n"),
+        // 位号 T1、X1 不是选刀行与坐标行
+        ("parts.txt", "T1   BSS138   10.0\nX1   32.768kHz   20.0\n"),
+        ("cpl.csv", "T1,119.75,18.00,Top\nY1,123.10,18.70,Top\n"),
+        // 已有 Excellon 孔时，pcb-gcode 的 .tap 是同一批孔的另一份
+        ("etch.tap", G_CODE),
     ];
     assert_kicad_counts(&with_kicad(&[]), true, "kicad-style");
     for (name, text) in cases {
@@ -1115,6 +1130,30 @@ fn suspected_drill_without_copper() {
     assert_eq!(holes["counts_trusted"], false, "{out}");
     assert_eq!(suspected_paths(&out), ["a.drl"], "{out}");
     assert_eq!(diags(&out, "layer_copper_missing").len(), 1, "{out}");
+}
+
+/// 没有任何 Excellon 孔时，G 代码的 .tap 仍为疑似。
+#[test]
+fn suspected_drill_g_code_without_excellon() {
+    let out = inspect_pkg(&[("drill.tap", G_CODE)]);
+    assert_eq!(
+        out["data"]["board"]["holes"]["counts_trusted"], false,
+        "{out}"
+    );
+    assert_eq!(suspected_paths(&out), ["pkg/drill.tap"], "{out}");
+}
+
+/// 没有文件头、扩展名也不说明用途的钻孔文件，坐标带圆括号注释时仍识别为 Excellon，不会漏掉而没有提示。
+#[test]
+fn headless_drill_with_commented_coordinates_is_read() {
+    for line in ["X5.0 (a)", "Y1.0X5.0 (a)", "X050000 Y010000 (a)"] {
+        let text = format!("T01\n{line}\nM30\n");
+        let out = inspect_pkg(&[("b.xln", READABLE_DRILL), ("holes.txt", &text)]);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], false, "{line}: {out}");
+        assert_eq!(layer(&out, "pkg/holes.txt")["format"], "excellon", "{out}");
+        assert_eq!(diags(&out, "excellon_format_undeclared").len(), 1, "{out}");
+    }
 }
 
 /// Altium 的二进制 .DRL（合成内容）：格式未识别，内容判据不命中。

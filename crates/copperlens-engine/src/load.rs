@@ -9,10 +9,11 @@
 //!    只登记为 BoardFile。Allegro 文件头写明 `Mode: Negative` 的底片，图像极性与 %IPNEG 一样不能确定
 //!    （[`block_negative_film`]）。孔没有计入孔数的钻孔文件（[`uncounted_drills`]）各出一条
 //!    ingest_suspected_drill：
-//!    - 格式未识别，而扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含整行坐标的文件。只凭扩展名命中的
-//!      有两种例外：二进制 .DRL，在同一目录（含 zip 内目录）有主干同名、或同名后接 [`ALTIUM_SPLITS`]、
-//!      至少计入一个孔或槽的 .txt Excellon 文件，是同一批孔的另一种编码（Altium）；内容确定没有孔位的
+//!    - 格式未识别，而扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含坐标行（`sniff::looks_like_drill`）的
+//!      文件。只凭扩展名命中的有两种例外：二进制 .DRL，在同一目录（含 zip 内目录）有主干同名、或同名后接
+//!      [`ALTIUM_SPLITS`]、至少计入一个孔或槽的 .txt Excellon 文件，是同一批孔的另一种编码（Altium）；内容确定没有孔位的
 //!      文件（只有刀具表或只有头尾，`sniff::has_no_holes`），同一目录有至少计入一个孔或槽的 Excellon 文件。
+//!      G 代码（如 pcb-gcode 的 .tap，`sniff::is_g_code`）在整包已有 Excellon 文件计入孔或槽时不算。
 //!      主干与扩展名都不区分大小写；
 //!    - 跳过的符号链接，扩展名为钻孔专用（Altium 的例外同上）；
 //!    - Gerber 格式的钻孔层，有孔或槽不在任何 Excellon 孔位上；
@@ -54,7 +55,7 @@ use copperlens_formats::gbrjob::paths::match_paths;
 use copperlens_formats::gbrjob::{GbrJobDoc, GbrJobImporter, GbrJobSyntax, JobFile};
 use copperlens_formats::gerber::GerberImporter;
 use copperlens_formats::importer::Importer;
-use copperlens_formats::sniff::{has_no_holes, looks_like_drill};
+use copperlens_formats::sniff::{has_no_holes, is_g_code, looks_like_drill};
 use copperlens_formats::{excellon, gerber};
 use copperlens_geom::expand::{
     expand_layer_metered, ExpandBudget, Expanded, Item, ItemKind, ItemOrigin, Shape, WorkMeter,
@@ -95,7 +96,7 @@ const REGION_FILL: &str = "region_fill";
 const REGION_FILL_VALUES: [&str; 3] = ["nonzero", "evenodd", "skip"];
 
 /// 只用于钻孔与铣槽文件的扩展名（不区分大小写）。不含 txt：说明与报告也用它。
-const DRILL_EXTENSIONS: [&str; 7] = ["drl", "xln", "exc", "ncd", "drd", "tap", "rou"];
+const DRILL_EXTENSIONS: [&str; 8] = ["drl", "xln", "exc", "ncd", "drd", "tap", "rou", "gbdrl"];
 
 /// L3 几何坐标（nm）的绝对值上限（定义在 `copperlens_model::json`）：超出的层几何在 L2→L3
 /// 边界被阻断。
@@ -1160,6 +1161,9 @@ fn suspected_drill(
     if file.format.is_some() {
         return None;
     }
+    if !counted.is_empty() && is_g_code(&file.bytes) {
+        return None;
+    }
     let by_content = looks_like_drill(&file.bytes);
     let no_holes = has_no_holes(&file.bytes);
     let named = all_paths(file, duplicates).find(|path| {
@@ -1169,10 +1173,9 @@ fn suspected_drill(
     });
     let reason = match (named, by_content) {
         (Some(_), false) => "its extension is used only for drill files",
-        (None, true) => "it has lines that are only X/Y coordinates",
+        (None, true) => "it has lines of X/Y coordinates",
         (Some(_), true) => {
-            "its extension is used only for drill files and it has lines that are only X/Y \
-             coordinates"
+            "its extension is used only for drill files and it has lines of X/Y coordinates"
         }
         (None, false) => return None,
     };
