@@ -1037,7 +1037,7 @@ fn suspected_drill_makes_counts_untrusted() {
         // 没有文件头的 Gerber 钻孔数据
         (
             "holes.txt",
-            "G01*\nT01*\nX00860Y00510D03*\nM02*\n",
+            "G01*\nT01*\nX00140Y00370D03*\nM02*\n",
             &[BY_CONTENT],
         ),
     ];

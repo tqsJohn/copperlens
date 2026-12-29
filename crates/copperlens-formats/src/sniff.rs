@@ -256,7 +256,7 @@ mod tests {
             "X.5Y1.",
             "%\rG90\rX1Y2\rM30\r",
             "; note\r\n  X001000Y002000 \t\r\nM30\r\n",
-            "G01*\nT01*\nX00860Y00510D03*\nM02*\n",
+            "G01*\nT01*\nX00140Y00370D03*\nM02*\n",
             "T1\nX1.0Y2.0 (note)\n",
             "T1\nX1,0Y2,0\n",
             "T01 M06\nX5.0 Y1.0 (note)\n",
@@ -394,7 +394,7 @@ mod tests {
             "X2       5-146285-2       pi\nT1   TC1\n",
             "T1,119.75,18.00,Top\nY1,123.10,18.70,Top\n",
             "T8,8th\nX-2MMX2.5MM,SPAD,60th\n\0\0",
-            "T01*\nX00860Y00510D03*\nM02*\n",
+            "T01*\nX00140Y00370D03*\nM02*\n",
             // 注释之前已有别的文字
             "T1   BSS138 (SOT23)\nX1   32.768kHz (SMD)\n",
             "T1   10.0   20.0\nX1   32.768 (SMD)\n",
@@ -404,8 +404,8 @@ mod tests {
         for text in [
             "T01\nX1Y2\nM30\n\0\0",
             "T01\nX1000Y2000G85X3000Y2000\n",
-            "T1D30S50\nX119380Y79860T1\n",
-            "T01 M06\nX0.5125 Y-0.2125\n",
+            "T1D30S50\nX123400Y56700T1\n",
+            "T01 M06\nX0.1300 Y-0.7100\n",
             "T01\nX1Y2 ; note\n",
             "T01\nX5.0 (note)\n",
             "T01 M06\nY1.0X5.0 ( note )\n",
