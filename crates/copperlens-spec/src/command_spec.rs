@@ -586,7 +586,9 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   edge, solder mask bridges, silkscreen over pads and acid traps. Each finding \
                   compares the measured interval with the threshold and is pass, fail, \
                   uncertain, blocked or not_applicable; uncertain and blocked results carry \
-                  their reasons and diagnostics.",
+                  their reasons and diagnostics. hole_to_copper never passes when holes may be \
+                  missing (coverage_loss holes_may_be_missing; fails are kept) and is blocked \
+                  when no hole was read.",
         args: &[
             INPUTS,
             PROFILE,

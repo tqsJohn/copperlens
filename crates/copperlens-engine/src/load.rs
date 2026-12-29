@@ -64,7 +64,7 @@ use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
     assign_ids, sort_diagnostics, Candidate, Chosen, CommonCode, Confidence, DiagCode, DiagId,
-    Diagnostic, GerberCode, IngestCode, LayerCode, ResolveArg,
+    Diagnostic, ExcellonCode, GerberCode, IngestCode, LayerCode, ResolveArg,
 };
 use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
 use copperlens_model::graphics::{
@@ -1094,6 +1094,21 @@ fn uncounted_drills(
         }
     }
     found
+}
+
+/// 说明 path 可能漏读钻孔（`BoardModel::drill_gaps`）的上游诊断。孔数不可信的其他原因都阻断孔位，由各输出另报。
+pub(crate) fn gap_ids(upstream: &[Diagnostic], path: &str) -> Vec<DiagId> {
+    upstream
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.code,
+                DiagCode::Ingest(IngestCode::SuspectedDrill)
+                    | DiagCode::Excellon(ExcellonCode::SlotUnsupported)
+            ) && d.spans.iter().any(|s| s.path == path)
+        })
+        .map(|d| d.id.clone())
+        .collect()
 }
 
 /// 全部 Excellon 孔位与槽孔起点，按 x 升序；孔位被阻断的文件没有。

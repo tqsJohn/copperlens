@@ -426,6 +426,72 @@ fn no_holes_is_not_applicable() {
     assert_eq!(e["reasons"], serde_json::json!(["no_measured_holes"]));
 }
 
+/// 可能漏读钻孔（同目录有无法识别的 .drl）：不给 pass，已读到的孔的 fail 保留；一个孔也没有读到时阻断，不给 no_measured_holes。
+#[test]
+fn missing_holes_never_pass() {
+    let near = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let empty = "M48\nMETRIC\nT1C0.300\n%\nM30\n";
+    // 铜到孔壁 0.15 mm（via 阈值 0.2 mm）与远处的铜
+    let (fails, passes) = (via_near_trace(150_000), trace(5_000_000));
+    for (body, drill, lost, status, verdict) in [
+        (&fails, near.as_str(), true, "ok", "fail"),
+        (&passes, near.as_str(), false, "ok", "pass"),
+        (&passes, near.as_str(), true, "ok", "uncertain"),
+        (&passes, empty, true, "blocked", "blocked"),
+        (&passes, empty, false, "ok", "not_applicable"),
+    ] {
+        let dir = scratch();
+        let mut inputs = vec![
+            write(dir.path(), "l1.gbr", &copper(body)),
+            write(dir.path(), "holes.drl", drill),
+        ];
+        if lost {
+            inputs.push(write(dir.path(), "more.drl", "not a drill file"));
+        }
+        let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+        assert_eq!(out["status"], status, "{out}");
+        let e = entry(&out);
+        assert_eq!(e["verdict"], verdict, "{out}");
+        let missed = e["coverage_loss"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|r| r == "holes_may_be_missing"));
+        // 缺口也作用到逐个实体的计数
+        let passed = e["counts"]["pass"].as_u64().unwrap_or(0);
+        assert_eq!(passed > 0, verdict == "pass", "{out}");
+        assert_eq!(missed, status == "ok" && lost, "{out}");
+        assert_eq!(
+            findings(&out).len(),
+            usize::from(verdict == "fail"),
+            "{out}"
+        );
+        if verdict == "blocked" {
+            let d = diagnostic(&out, "audit_hole_tool_diameter_blocked");
+            let message = d["message"].as_str().expect("message");
+            assert!(
+                message.contains("ingest_suspected_drill@more.drl:0"),
+                "{message}"
+            );
+        }
+    }
+
+    // 没有孔而格式未声明的钻孔文件不遮住真正漏读的文件
+    let dir = scratch();
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(&passes)),
+        write(dir.path(), "empty.drl", "M48\nT1C0.300\n%\nM30\n"),
+        write(dir.path(), "more.drl", "not a drill file"),
+    ];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    assert_eq!(entry(&out)["verdict"], "blocked", "{out}");
+    let named = out["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        named.iter().any(|d| {
+            d["code"] == "audit_hole_tool_diameter_blocked" && d["spans"][0]["path"] == "more.drl"
+        }),
+        "{out}"
+    );
+}
+
 #[test]
 fn audit_hole_to_copper_is_deterministic() {
     let dir = scratch();
