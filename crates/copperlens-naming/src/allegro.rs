@@ -12,7 +12,7 @@
 use copperlens_model::graphics::{GerberHeader, HeaderComment, SrcPos};
 use copperlens_model::layer::LayerRole;
 
-use crate::{HeaderMatch, NamingMatch, Strength, Vendor};
+use crate::{lookup, HeaderMatch, NamingMatch, Rule, Strength, Vendor};
 
 const BEGIN: &str = "begin FILE IDENTIFICATION RECORD";
 const END: &str = "end FILE IDENTIFICATION RECORD";
@@ -51,6 +51,9 @@ pub const NUMBERED_INNER_RULE: &str = "ETCH/<n>";
 
 /// 紧邻其后的数字是层号的前缀（见 [`is_prefixed`]）。
 const LAYER_PREFIXES: [&str; 6] = ["L", "LY", "LYR", "LAY", "LAYER", "ART"];
+
+/// 路由文件的扩展名。只用于 Excellon 内容，扩展名由用户改过时不成立。
+const ROUTE: &[Rule] = &[Rule::exact("ROU", LayerRole::Drill).weak()];
 
 const NO_RECORD: &str =
     "the Allegro file header does not contain exactly one complete FILE IDENTIFICATION RECORD";
@@ -100,6 +103,12 @@ impl Content<'_> {
 
 fn contains(names: &[&str], text: &str) -> bool {
     names.iter().any(|name| name.eq_ignore_ascii_case(text))
+}
+
+/// 文件名规则：路由文件 `.rou`。
+pub(crate) fn classify_name(name: &str) -> Option<NamingMatch> {
+    let (_, ext) = name.rsplit_once('.')?;
+    lookup(ROUTE, Vendor::Allegro, ext)
 }
 
 /// 没有 Allegro 的 `File Origin` 时为 None。

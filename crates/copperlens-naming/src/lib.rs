@@ -104,6 +104,7 @@ pub fn classify(path: &str) -> Vec<NamingMatch> {
         kicad::classify(name),
         altium::classify(name),
         eagle::classify(name),
+        allegro::classify_name(name),
     ]
     .into_iter()
     .flatten()

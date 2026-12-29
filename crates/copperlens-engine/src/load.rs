@@ -12,12 +12,13 @@
 //!    - 格式未识别，而扩展名为钻孔专用（[`DRILL_EXTENSIONS`]）或内容含坐标行（`sniff::looks_like_drill`）的
 //!      文件。只凭扩展名命中的有两种例外：二进制 .DRL，在同一目录（含 zip 内目录）有主干同名、或同名后接
 //!      [`ALTIUM_SPLITS`]、至少计入一个孔或槽的 .txt Excellon 文件，是同一批孔的另一种编码（Altium）；内容确定没有孔位的
-//!      文件（只有刀具表或只有头尾，`sniff::has_no_holes`），同一目录有至少计入一个孔或槽的 Excellon 文件。
-//!      G 代码（如 pcb-gcode 的 .tap，`sniff::is_g_code`）在整包已有 Excellon 文件计入孔或槽时不算。
+//!      文件（只有刀具表或只有头尾，`sniff::has_no_holes`），同一目录有至少计入一个孔的 Excellon 文件。
+//!      G 代码（如 pcb-gcode 的 .tap，`sniff::is_g_code`）在整包已有 Excellon 文件计入孔时不算。
+//!      只有槽的文件（如 Allegro 的 .rou）不说明孔已计入，后一种例外与 G 代码都只看孔。
 //!      主干与扩展名都不区分大小写；
 //!    - 跳过的符号链接，扩展名为钻孔专用（Altium 的例外同上）；
 //!    - Gerber 格式的钻孔层，有孔或槽不在任何 Excellon 孔位上；
-//!    - 角色未知的 Gerber 文件，扩展名为钻孔专用，而没有任何 Excellon 文件计入孔或槽；
+//!    - 角色未知的 Gerber 文件，扩展名为钻孔专用，而没有任何 Excellon 文件计入孔；
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
 //!    RoleClaim（Gerber 属性语法的 job 不列文件，不做匹配）；
@@ -67,7 +68,9 @@ use copperlens_model::diag::{
     assign_ids, sort_diagnostics, Candidate, Chosen, CommonCode, Confidence, DiagCode, DiagId,
     Diagnostic, ExcellonCode, GerberCode, IngestCode, LayerCode, ResolveArg,
 };
-use copperlens_model::drill::{DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool};
+use copperlens_model::drill::{
+    DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool, ToolCounts,
+};
 use copperlens_model::graphics::{
     BBox, FilePolarity, GerberDoc, GerberHeader, ImagePolarity, ObjectKind, Polarity, Segment,
     SrcPos,
@@ -989,18 +992,19 @@ fn all_paths<'a>(
     )
 }
 
-/// 至少计入一个孔或槽的 Excellon 文件的全部 path，含被丢弃的拷贝（它们的孔由保留的那份计入）。
+/// 至少有一个 tool 的计数满足 counted 的 Excellon 文件的全部 path，含被丢弃的拷贝（它们的孔由保留的那份计入）。
 /// layer_files 与 layers 下标对齐。
 fn counted_drill_paths<'a>(
     layers: &[BoardLayer],
     layer_files: &[&'a SourceFile],
     duplicates: &'a [Duplicate],
+    counted: fn(&ToolCounts) -> bool,
 ) -> Vec<&'a str> {
     layers
         .iter()
         .zip(layer_files)
         .filter(|(layer, _)| match &layer.content {
-            LayerContent::Drill(doc) => doc.counts.values().any(|c| c.hits > 0 || c.slots > 0),
+            LayerContent::Drill(doc) => doc.counts.values().any(counted),
             LayerContent::Gerber(_) | LayerContent::Unparsed => false,
         })
         .flat_map(|(_, file)| all_paths(file, duplicates))
@@ -1027,7 +1031,7 @@ const ALTIUM_SPLITS: [&str; 7] = [
 ];
 
 /// path 是 Altium 的二进制 .DRL，同一目录内主干同名、或同名后接 [`ALTIUM_SPLITS`] 的 .TXT 已计入孔或槽
-/// （counted 见 [`counted_drill_paths`]）。
+/// （counted 见 [`uncounted_drills`]）。
 fn is_altium_drl_copy(path: &str, counted: &[&str]) -> bool {
     let (dir, stem, ext) = split_path(path);
     ext.eq_ignore_ascii_case("drl")
@@ -1045,10 +1049,10 @@ fn is_altium_drl_copy(path: &str, counted: &[&str]) -> bool {
         })
 }
 
-/// path 所在目录内有已计入孔或槽的 Excellon 文件（counted 见 [`counted_drill_paths`]）。
-fn beside_counted_drill(path: &str, counted: &[&str]) -> bool {
+/// path 所在目录内有已计入孔的 Excellon 文件（with_hits 见 [`uncounted_drills`]）。
+fn beside_counted_drill(path: &str, with_hits: &[&str]) -> bool {
     let dir = split_path(path).0;
-    counted.iter().any(|other| split_path(other).0 == dir)
+    with_hits.iter().any(|other| split_path(other).0 == dir)
 }
 
 /// 孔没有计入孔数的钻孔文件与像钻孔的文件：（path，原因），判据见模块文档步骤 3。layer_files 与 layers 下标对齐。
@@ -1059,10 +1063,13 @@ fn uncounted_drills(
     layers: &[BoardLayer],
     layer_files: &[&SourceFile],
 ) -> Vec<(String, String)> {
-    let counted = counted_drill_paths(layers, layer_files, duplicates);
+    let paths = |counted| counted_drill_paths(layers, layer_files, duplicates, counted);
+    let counted = paths(|c| c.hits > 0 || c.slots > 0);
+    // 只有槽的文件（例如 Allegro 的 .rou）不说明孔已计入
+    let with_hits = paths(|c| c.hits > 0);
     let mut found: Vec<(String, String)> = files
         .iter()
-        .filter_map(|file| suspected_drill(file, duplicates, &counted))
+        .filter_map(|file| suspected_drill(file, duplicates, &counted, &with_hits))
         .collect();
     let links = skipped_links
         .iter()
@@ -1083,7 +1090,7 @@ fn uncounted_drills(
             }
             // 有 Excellon 孔时不看：这种文件也可能是钻孔图，坐标不必与孔位一致
             None | Some(LayerRole::Unknown)
-                if counted.is_empty() && all_paths(file, duplicates).any(names_drill) =>
+                if with_hits.is_empty() && all_paths(file, duplicates).any(names_drill) =>
             {
                 "the Gerber file looks like a drill file (its extension is used only for drill \
                  files) and no Excellon file has holes"
@@ -1157,11 +1164,12 @@ fn suspected_drill(
     file: &SourceFile,
     duplicates: &[Duplicate],
     counted: &[&str],
+    with_hits: &[&str],
 ) -> Option<(String, String)> {
     if file.format.is_some() {
         return None;
     }
-    if !counted.is_empty() && is_g_code(&file.bytes) {
+    if !with_hits.is_empty() && is_g_code(&file.bytes) {
         return None;
     }
     let by_content = looks_like_drill(&file.bytes);
@@ -1169,7 +1177,7 @@ fn suspected_drill(
     let named = all_paths(file, duplicates).find(|path| {
         names_drill(path)
             && !is_altium_drl_copy(path, counted)
-            && !(no_holes && beside_counted_drill(path, counted))
+            && !(no_holes && beside_counted_drill(path, with_hits))
     });
     let reason = match (named, by_content) {
         (Some(_), false) => "its extension is used only for drill files",

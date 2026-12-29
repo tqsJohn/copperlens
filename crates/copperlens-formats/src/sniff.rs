@@ -13,6 +13,8 @@
 //!
 //!    5b. 有一行为 `;` + Allegro Holesize 注释（严格文法，见 excellon::holesize）且有一行整行为
 //!    `X<数>Y<数>` → Excellon（无 M48 头的 Allegro 钻孔；EasyEDA `;Holesize 1 = …` 不匹配）；
+//!    5c. 有一行整行为 `G00X<数>Y<数>` 且有一行恰为 `M15`（下刀）→ Excellon（Allegro 的 .rou 路由文件，没有 M48
+//!    也没有刀径）；
 //! 6. 其余 → None。
 //!
 //! 行分隔符接受 `\n`、`\r\n`、`\r`，按行判定前去掉行首 ASCII 空白；扩展名不参与判定。
@@ -55,6 +57,10 @@ pub fn detect(bytes: &[u8]) -> Option<FormatKind> {
         return Some(FormatKind::Excellon);
     }
     if lines(body).any(is_holesize_line) && lines(body).any(is_coordinate_pair) {
+        return Some(FormatKind::Excellon);
+    }
+    let is_rout_start = |line: &[u8]| line.strip_prefix(b"G00").is_some_and(is_coordinate_pair);
+    if lines(body).any(is_rout_start) && lines(body).any(|line| m_code(line) == Some(15)) {
         return Some(FormatKind::Excellon);
     }
     None
@@ -443,6 +449,26 @@ mod tests {
             );
         }
         assert!(!is_g_code(b"G00 X1.0\n"));
+    }
+
+    #[test]
+    fn allegro_rout_needs_a_rapid_move_and_a_plunge() {
+        let rou = ";HEADER:\n%\nG90\nF1\nM16\nT01\nG00X1000Y2000\nG40\nM15\nG01X3000\nM16\nM30\n";
+        assert_eq!(detect(rou.as_bytes()), Some(FormatKind::Excellon));
+        let crlf = rou.replace('\n', "\r\n");
+        assert_eq!(detect(crlf.as_bytes()), Some(FormatKind::Excellon));
+        for text in [
+            // 没有路由
+            ";HEADER:\n%\nG90\nF1\nM16\nG40\nM30\n".to_owned(),
+            // 下刀之前截断
+            rou.split_once("M15").expect("plunge").0.to_owned(),
+            // 铣床的 G 代码
+            rou.replace("G00X1000Y2000", "G00 X1.0 Y2.0"),
+            rou.replace("M15", "M03"),
+            rou.replace("G00X1000Y2000", "G00X1000"),
+        ] {
+            assert_eq!(detect(text.as_bytes()), None, "{text:?}");
+        }
     }
 
     #[test]

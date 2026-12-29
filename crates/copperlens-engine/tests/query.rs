@@ -361,6 +361,16 @@ fn query_lists_files_whose_holes_may_be_missing() {
         }
     }
 
+    // 识别出的 .rou 没有声明格式，槽的位置不可用
+    let rou = write(
+        "e.rou",
+        "%\nG90\nT01\nG00X010000Y010000\nM15\nG01X020000\nM16\nM30\n",
+    );
+    let mut req = request(&[rou]);
+    req.role = vec!["drill".into()];
+    let out = query(&req);
+    assert_eq!(out["data"]["skipped_layers"][0]["path"], "e.rou", "{out}");
+
     // 孔位被阻断的文件孔数也不可信，只列一次
     let blocked = write("d.drl", "M48\nMETRIC\nT1C0.300\n%\nT1\nX1.0Y1.0\nM02\n");
     let out = query(&request(&[blocked]));

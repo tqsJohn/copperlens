@@ -2,10 +2,11 @@
 //!
 //! 逐铜层（scope = 层，path 字节序）× 每个孔：孔壁到非本孔铜岛的最小距离区间，与孔类别对应的阈值比较。
 //!
-//! - 孔取自全部 Excellon 文件（hits 与 slots）。任一文件的格式 / 孔位 / 槽孔 Blocked，或被使用的
-//!   tool 不在表中 / 直径 Blocked 时，每个这样的文件一条 audit_hole_tool_diameter_blocked，全部铜层
-//!   scope 为 blocked（不跳过未知孔）；消息中的上游诊断 id 与缺失 tool 列表按 DIAG_OUTPUTS_LISTED_MAX
-//!   封顶；
+//! - 孔取自全部 Excellon 文件（hits 与 slots）。文件的格式 / 孔位 / 槽孔 Blocked，或有孔的 tool 不在表中 /
+//!   直径 Blocked 时，每个这样的文件一条 audit_hole_tool_diameter_blocked；消息中的上游诊断 id 与缺失 tool
+//!   列表按 DIAG_OUTPUTS_LISTED_MAX 封顶。整包有直径已知的孔时只跳过直径未知的孔（例如 Allegro .rou 的槽，
+//!   没有刀径，给出格式也不能比较），按可能漏读处理（见下）；孔位未知而给出格式后可能有直径的文件，或整包没有
+//!   直径已知的孔时，全部铜层 scope 为 blocked；
 //! - 孔类别只来自 Excellon `TA.AperFunction` 的功能字段与镀铜属性（[`class_set`]），不按孔径推测；
 //!   类别部分已知时对候选类别逐一取阈值并合并（ambiguity 加 `hole_class_undeclared`），交 judge 做集合
 //!   比较，不取最严；
@@ -183,7 +184,7 @@ struct Hole<'a> {
 struct HoleTable<'a> {
     holes: Vec<Hole<'a>>,
     prims: Vec<Prim>,
-    /// 可能漏读钻孔（`BoardModel::drill_gaps`）。
+    /// 可能漏读钻孔（`BoardModel::drill_gaps`），或跳过了直径未知的孔。
     may_miss: bool,
 }
 
@@ -251,8 +252,8 @@ fn run_with(ctx: &mut CheckCtx<'_, '_>, pair_max: u64) -> Vec<ScopeReport> {
 // 钻孔可用性与孔表
 
 /// 格式 / 孔位 / 槽孔 Blocked，或被使用的 tool 不在表中 / 直径 Blocked 的文件各出一条
-/// audit_hole_tool_diameter_blocked（阻断全部非 Blocked 铜层的 hole_to_copper）；gaps 为一个孔也没有读到时可能漏读
-/// 钻孔的文件，同样各出一条。有任一时返回 true。
+/// audit_hole_tool_diameter_blocked，阻断全部非 Blocked 铜层的 hole_to_copper；整包有直径已知的孔时，只跳过直径
+/// 未知的孔的文件不阻断。gaps 为一个孔也没有读到时可能漏读钻孔的文件，同样各出一条。有任一阻断时返回 true。
 fn drills_blocked(ctx: &mut CheckCtx<'_, '_>, gaps: &[&str]) -> bool {
     let pkg = ctx.pkg;
     let outputs: Vec<String> = pkg
@@ -261,14 +262,19 @@ fn drills_blocked(ctx: &mut CheckCtx<'_, '_>, gaps: &[&str]) -> bool {
         .filter(|l| !matches!(l.geometry, LayerGeometry::Blocked))
         .map(|l| layer_output(l.path, CHECK))
         .collect();
+    let sized = pkg.drills.iter().any(|(_, doc)| has_sized_hole(doc));
     let mut reported: Vec<&str> = Vec::new();
     for &(path, doc) in &pkg.drills {
-        let Some(d) = file_blocked(path, doc, pkg.upstream) else {
+        let skip = sized && (is_located(doc) || is_unsized(doc));
+        let Some(mut d) = file_blocked(path, doc, pkg.upstream, skip) else {
             continue;
         };
-        reported.push(path);
+        if !skip {
+            reported.push(path);
+            d = d.blocking(outputs.iter().cloned());
+        }
         if !outputs.is_empty() {
-            ctx.diags.push(d.blocking(outputs.iter().cloned()));
+            ctx.diags.push(d);
         }
     }
     for &path in gaps {
@@ -291,8 +297,43 @@ fn drills_blocked(ctx: &mut CheckCtx<'_, '_>, gaps: &[&str]) -> bool {
     !reported.is_empty()
 }
 
-/// 一个钻孔文件的阻断诊断（不含 affected_outputs）；孔全部可用时为 None。
-fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<Diagnostic> {
+/// 有孔或槽的 tool 的直径；tool 不在表中时为 None。
+fn used_diameters(doc: &DrillDoc) -> impl Iterator<Item = Option<&ResultValue<Nm>>> {
+    doc.counts
+        .iter()
+        .filter(|(_, c)| c.hits > 0 || c.slots > 0)
+        .map(|(tool, _)| doc.tools.get(tool).map(|t| &t.diameter))
+}
+
+/// 有直径已知的孔或槽。
+fn has_sized_hole(doc: &DrillDoc) -> bool {
+    used_diameters(doc).any(|d| d.is_some_and(|d| d.known().is_some()))
+}
+
+/// 格式、孔位与槽孔都已知（tool 直径不一定）。
+fn is_located(doc: &DrillDoc) -> bool {
+    doc.format.known().is_some() && doc.hits.known().is_some() && doc.slots.known().is_some()
+}
+
+/// 有孔或槽，它们的直径都未知，而且不只是因为格式未知：给出格式也不能比较。
+fn is_unsized(doc: &DrillDoc) -> bool {
+    let format = blocked_ids(&doc.format).map_or(&[][..], Vec::as_slice);
+    let mut used = used_diameters(doc).peekable();
+    used.peek().is_some()
+        && used.all(|d| match d {
+            None => true,
+            Some(ResultValue::Known(_)) => false,
+            Some(ResultValue::Blocked(ids)) => ids.iter().any(|id| !format.contains(id)),
+        })
+}
+
+/// 一个钻孔文件的阻断诊断（不含 affected_outputs）；孔全部可用时为 None。skip 时只跳过直径未知的孔。
+fn file_blocked(
+    path: &str,
+    doc: &DrillDoc,
+    upstream: &[Diagnostic],
+    skip: bool,
+) -> Option<Diagnostic> {
     let mut ids: BTreeSet<DiagId> = BTreeSet::new();
     let mut whole_file = false;
     for value in [
@@ -315,6 +356,10 @@ fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<D
             .values()
             .map(|c| c.hits.saturating_add(c.slots))
             .fold(0, u64::saturating_add);
+        if skip {
+            let diameters = used_diameters(doc).flatten().filter_map(blocked_ids);
+            ids.extend(diameters.flatten().cloned());
+        }
     } else {
         let hits = doc
             .hits
@@ -357,10 +402,15 @@ fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<D
         ));
     }
     let span = first.map_or_else(|| file_start(path), |pos| pos.to_span(path));
+    let effect = if skip {
+        "they are not compared and no layer passes"
+    } else {
+        "hole_to_copper is not computed"
+    };
     let mut d = Diagnostic::new(
         AuditCode::HoleToolDiameterBlocked,
         format!(
-            "{holes} hole(s) in {path} have no determined position or tool diameter ({}); hole_to_copper is not computed",
+            "{holes} hole(s) in {path} have no determined position or tool diameter ({}); {effect}",
             reasons.join("; ")
         ),
     )
@@ -399,16 +449,19 @@ fn blocked_ids<T>(value: &ResultValue<T>) -> Option<&Vec<DiagId>> {
     }
 }
 
-/// 全部孔（调用前 [`drills_blocked`] 已确认孔位与 tool 直径可用）与孔核心；功能 / 镀铜未知的 Info 诊断
-/// 推入 ctx.diags。
+/// 全部直径已知的孔（孔位不可用而不能跳过的文件已由 [`drills_blocked`] 阻断）与孔核心；功能 / 镀铜未知的 Info
+/// 诊断推入 ctx.diags。
 fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow> {
     let pkg = ctx.pkg;
     let profile_allowance = ctx.profile.pth_drill_allowance.as_ref();
+    let mut may_miss = !pkg.board.drill_gaps().is_empty();
     let mut holes = Vec::new();
     let mut items = Vec::new();
     // items[k] 所属的孔
     let mut owner = Vec::new();
     for (file, &(path, doc)) in pkg.drills.iter().enumerate() {
+        // 跳过的孔已由 drills_blocked 报过
+        may_miss |= !is_located(doc);
         let (mut function_unknown, mut plating_unknown) = (0u64, 0u64);
         let hits = doc.hits.known().into_iter().flatten();
         let slots = doc.slots.known().into_iter().flatten();
@@ -416,8 +469,14 @@ fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow>
             .map(|h| (h.tool, h.pos, h.at, None))
             .chain(slots.map(|s| (s.tool, s.pos, slot_start(&s.path), Some(&s.path))));
         for (index, (tool, pos, center, slot)) in entries.enumerate() {
-            let tool = ovf(doc.tools.get(&tool))?;
-            let diameter = *ovf(tool.diameter.known())?;
+            let sized = doc
+                .tools
+                .get(&tool)
+                .and_then(|t| t.diameter.known().map(|&d| (t, d)));
+            let Some((tool, diameter)) = sized else {
+                may_miss = true;
+                continue;
+            };
             let plating = tool.plating.value;
             let classes = class_set(plating, tool.function);
             match (plating, tool.function) {
@@ -491,7 +550,7 @@ fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow>
     Ok(HoleTable {
         holes,
         prims,
-        may_miss: !ctx.pkg.board.drill_gaps().is_empty(),
+        may_miss,
     })
 }
 
@@ -1177,13 +1236,17 @@ mod tests {
             // (a) 缺失 tool 列表
             let mut doc_missing = doc.clone();
             doc_missing.tools.clear();
-            let missing = file_blocked(path, &doc_missing, &[]).unwrap().message;
+            let missing = file_blocked(path, &doc_missing, &[], false)
+                .unwrap()
+                .message;
             // (b) 上游 id 列表
             let mut doc_blocked = doc.clone();
             for (n, tool) in doc_blocked.tools.iter_mut() {
                 tool.diameter = ResultValue::Blocked(vec![DiagId(format!("u@x.drl:{n:03}"))]);
             }
-            let upstream = file_blocked(path, &doc_blocked, &[]).unwrap().message;
+            let upstream = file_blocked(path, &doc_blocked, &[], false)
+                .unwrap()
+                .message;
             (missing, upstream)
         });
         let t_words = missing

@@ -426,6 +426,60 @@ fn no_holes_is_not_applicable() {
     assert_eq!(e["reasons"], serde_json::json!(["no_measured_holes"]));
 }
 
+/// 没有刀径的槽旁有直径已知的孔：只跳过这些槽，已知孔的 fail 保留，pass 改为 uncertain。Allegro 的 .rou 不给格式
+/// 也一样：给出格式后仍没有刀径。孔位未知而有刀径的文件仍阻断。
+#[test]
+fn holes_without_diameter_are_skipped_beside_sized_holes() {
+    let near = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let slot = "G90\nT01\nG00X3.0Y3.0\nM15\nG01X4.0Y3.0\nM16\nM30\n";
+    let declared = format!("M48\nMETRIC\n%\n{slot}");
+    let rou = slot.replace(".0", "0000");
+    let undeclared = "%\nT02C0.3\nX010000Y010000\nM30\n";
+    let (fails, passes) = (via_near_trace(150_000), trace(5_000_000));
+    for (body, name, text, verdict) in [
+        (&fails, "slots.rou", declared.as_str(), "fail"),
+        (&passes, "slots.rou", declared.as_str(), "uncertain"),
+        (&fails, "slots.rou", rou.as_str(), "fail"),
+        (&passes, "slots.rou", rou.as_str(), "uncertain"),
+        (&fails, "more.drl", undeclared, "blocked"),
+    ] {
+        let dir = scratch();
+        let inputs = [
+            write(dir.path(), "l1.gbr", &copper(body)),
+            write(dir.path(), "holes.drl", &near),
+            write(dir.path(), name, text),
+        ];
+        let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+        let e = entry(&out);
+        assert_eq!(e["verdict"], verdict, "{out}");
+        let d = diagnostic(&out, "audit_hole_tool_diameter_blocked");
+        assert_eq!(d["spans"][0]["path"], name, "{d}");
+        let skipped = verdict != "blocked";
+        assert_eq!(
+            d["affected_outputs"] == serde_json::json!([]),
+            skipped,
+            "{d}"
+        );
+        if skipped {
+            assert_eq!(e["coverage_loss"][0], "holes_may_be_missing", "{out}");
+            let message = d["message"].as_str().expect("message");
+            assert!(
+                message.contains("excellon_tool_undefined@slots.rou:"),
+                "{d}"
+            );
+        }
+    }
+
+    // 整包没有直径已知的孔时不跳过
+    let dir = scratch();
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(&passes)),
+        write(dir.path(), "slots.rou", &declared),
+    ];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    assert_eq!(entry(&out)["verdict"], "blocked", "{out}");
+}
+
 /// 可能漏读钻孔（同目录有无法识别的 .drl，或钻孔文件没有 M30）：不给 pass，已读到的孔的 fail 保留；一个孔也没有
 /// 读到时阻断，不给 no_measured_holes。
 #[test]
