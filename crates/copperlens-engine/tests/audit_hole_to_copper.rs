@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use copperlens_engine::audit::run;
+use copperlens_model::source::FileOverride;
 use copperlens_spec::envelope::success_json;
 use copperlens_spec::request::{AuditCheck, AuditParams, AuditRequest, ProfileId};
 use serde_json::Value;
@@ -68,10 +69,14 @@ fn profile_with(dir: &Path, via: &str, allowance: Option<(&str, &str)>) -> PathB
 
 /// audit --profile-file <profile> --checks hole_to_copper 的紧凑 JSON 文本。
 fn audit_text(inputs: &[PathBuf], profile_file: &Path) -> String {
+    audit_text_with(inputs, profile_file, &[])
+}
+
+fn audit_text_with(inputs: &[PathBuf], profile_file: &Path, overrides: &[FileOverride]) -> String {
     let req = AuditRequest {
         params: AuditParams {
             inputs: inputs.to_vec(),
-            overrides: Vec::new(),
+            overrides: overrides.to_vec(),
             profile: None,
             profile_file: Some(profile_file.to_path_buf()),
             copper_weight: None,
@@ -475,6 +480,77 @@ fn holes_without_diameter_are_skipped_beside_sized_holes() {
     let inputs = [
         write(dir.path(), "l1.gbr", &copper(&passes)),
         write(dir.path(), "slots.rou", &declared),
+    ];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    assert_eq!(entry(&out)["verdict"], "blocked", "{out}");
+}
+
+/// 没有选刀的 .rou：槽不属于任何 tool，给不给 excellon_format 都没有刀径，与刀径未知的槽一样跳过。同一文件中有孔
+/// 在给出格式后可能有直径时仍阻断。
+#[test]
+fn slots_without_tool_select_are_skipped_beside_sized_holes() {
+    let near = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let route = "G00X030000Y030000\nM15\nG01X040000Y030000\nM16\n";
+    let rou = format!("%\nG90\n{route}M30\n");
+    let with_tool = |tool: &str| format!("%\nG90\n{route}{tool}{route}M30\n");
+    let two_tools = "%\nT01\nX010000Y010000\nT02C0.3\nX020000Y010000\nM30\n";
+    let format = |file: &str| FileOverride {
+        file: file.to_owned(),
+        arg: "excellon_format".to_owned(),
+        value: "metric,tz,3:3".to_owned(),
+    };
+    let (fails, passes) = (via_near_trace(150_000), trace(5_000_000));
+    // 每行：文件、不给格式的判定、给出格式的判定（铜层本身为 fail）
+    for (name, text, before, after) in [
+        ("slots.rou", rou.as_str(), "fail", "fail"),
+        ("slots.rou", &with_tool("T01\n"), "fail", "fail"),
+        // 给出格式后 T02 有直径
+        ("slots.rou", &with_tool("T02C0.3\n"), "blocked", "blocked"),
+        ("more.drl", two_tools, "blocked", "fail"),
+    ] {
+        for (overrides, verdict) in [(vec![], before), (vec![format(name)], after)] {
+            for body in [&fails, &passes] {
+                let dir = scratch();
+                let inputs = [
+                    write(dir.path(), "l1.gbr", &copper(body)),
+                    write(dir.path(), "holes.drl", &near),
+                    write(dir.path(), name, text),
+                ];
+                let profile = profile(dir.path(), None);
+                let out = parse(&audit_text_with(&inputs, &profile, &overrides));
+                let expected = if verdict == "fail" && std::ptr::eq(body, &passes) {
+                    "uncertain"
+                } else {
+                    verdict
+                };
+                let e = entry(&out);
+                assert_eq!(e["verdict"], expected, "{text}: {out}");
+                assert_eq!(e["counts"]["pass"].as_u64().unwrap_or(0), 0, "{out}");
+                let d = diagnostic(&out, "audit_hole_tool_diameter_blocked");
+                assert_eq!(d["spans"][0]["path"], name, "{d}");
+                if text == rou {
+                    let message = d["message"].as_str().expect("message");
+                    assert!(
+                        message.starts_with("the hole(s) in slots.rou have no determined"),
+                        "{d}"
+                    );
+                    assert!(
+                        message.contains("excellon_tool_change_missing@slots.rou:"),
+                        "{d}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 有刀径的刀只有读不出的孔：旁边有没有选刀的文件时也不跳过
+    let dir = scratch();
+    let unread = "M48\nMETRIC\nT1C0.300\n%\nT1\nX1.0Y1.0,\nM30\n";
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(&fails)),
+        write(dir.path(), "holes.drl", &near),
+        write(dir.path(), "slots.rou", &rou),
+        write(dir.path(), "unread.drl", unread),
     ];
     let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
     assert_eq!(entry(&out)["verdict"], "blocked", "{out}");

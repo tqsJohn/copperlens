@@ -5,8 +5,8 @@
 //! - 孔取自全部 Excellon 文件（hits 与 slots）。文件的格式 / 孔位 / 槽孔 Blocked，或有孔的 tool 不在表中 /
 //!   直径 Blocked 时，每个这样的文件一条 audit_hole_tool_diameter_blocked；消息中的上游诊断 id 与缺失 tool
 //!   列表按 DIAG_OUTPUTS_LISTED_MAX 封顶。整包有直径已知的孔时只跳过直径未知的孔（例如 Allegro .rou 的槽，
-//!   没有刀径，给出格式也不能比较），按可能漏读处理（见下）；孔位未知而给出格式后可能有直径的文件，或整包没有
-//!   直径已知的孔时，全部铜层 scope 为 blocked；
+//!   没有刀径或没有选刀，给出格式也不能比较），按可能漏读处理（见下）；孔位未知而给出格式后可能有直径的文件，或
+//!   整包没有直径已知的孔时，全部铜层 scope 为 blocked；
 //! - 孔类别只来自 Excellon `TA.AperFunction` 的功能字段与镀铜属性（[`class_set`]），不按孔径推测；
 //!   类别部分已知时对候选类别逐一取阈值并合并（ambiguity 加 `hole_class_undeclared`），交 judge 做集合
 //!   比较，不取最严；
@@ -50,7 +50,9 @@ use copperlens_geom::spacing::{
     Core, Deviations, HoleOwnership as Ownership, Overflow, PossibleScan, Prim, Seg, UNBOUNDED2,
 };
 use copperlens_model::attrs::AttrSetId;
-use copperlens_model::diag::{AuditCode, DiagId, Diagnostic, ResolveArg, DIAG_OUTPUTS_LISTED_MAX};
+use copperlens_model::diag::{
+    AuditCode, DiagCode, DiagId, Diagnostic, ExcellonCode, ResolveArg, DIAG_OUTPUTS_LISTED_MAX,
+};
 use copperlens_model::drill::{DrillDoc, DrillFunction, Plating, SlotPath};
 use copperlens_model::graphics::{BBox, Polarity, Segment, SrcPos};
 use copperlens_model::interval::BoundKind;
@@ -265,7 +267,7 @@ fn drills_blocked(ctx: &mut CheckCtx<'_, '_>, gaps: &[&str]) -> bool {
     let sized = pkg.drills.iter().any(|(_, doc)| has_sized_hole(doc));
     let mut reported: Vec<&str> = Vec::new();
     for &(path, doc) in &pkg.drills {
-        let skip = sized && (is_located(doc) || is_unsized(doc));
+        let skip = sized && (is_located(doc) || is_unsized(doc, pkg.upstream));
         let Some(mut d) = file_blocked(path, doc, pkg.upstream, skip) else {
             continue;
         };
@@ -315,11 +317,21 @@ fn is_located(doc: &DrillDoc) -> bool {
     doc.format.known().is_some() && doc.hits.known().is_some() && doc.slots.known().is_some()
 }
 
-/// 有孔或槽，它们的直径都未知，而且不只是因为格式未知：给出格式也不能比较。
-fn is_unsized(doc: &DrillDoc) -> bool {
+/// 有没有选刀的孔或槽：不属于任何 tool，不在 counts 中。
+fn has_toolless_hole(doc: &DrillDoc, upstream: &[Diagnostic]) -> bool {
+    let missing = DiagCode::Excellon(ExcellonCode::ToolChangeMissing);
+    blocked_ids(&doc.hits).is_some_and(|ids| {
+        upstream
+            .iter()
+            .any(|d| d.code == missing && ids.contains(&d.id))
+    })
+}
+
+/// 有孔或槽，它们的直径都未知（没有选刀的也算），而且不只是因为格式未知：给出格式也不能比较。
+fn is_unsized(doc: &DrillDoc, upstream: &[Diagnostic]) -> bool {
     let format = blocked_ids(&doc.format).map_or(&[][..], Vec::as_slice);
     let mut used = used_diameters(doc).peekable();
-    used.peek().is_some()
+    (used.peek().is_some() || has_toolless_hole(doc, upstream))
         && used.all(|d| match d {
             None => true,
             Some(ResultValue::Known(_)) => false,
@@ -406,6 +418,12 @@ fn file_blocked(
         "they are not compared and no layer passes"
     } else {
         "hole_to_copper is not computed"
+    };
+    // 跳过的孔都没有选刀时 counts 中没有它们的数目
+    let holes = if skip && holes == 0 {
+        "the".to_owned()
+    } else {
+        holes.to_string()
     };
     let mut d = Diagnostic::new(
         AuditCode::HoleToolDiameterBlocked,
@@ -1043,7 +1061,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use copperlens_model::diag::{DiagCode, MeasureCode};
+    use copperlens_model::diag::MeasureCode;
     use copperlens_spec::request::AuditParams;
 
     use super::*;
