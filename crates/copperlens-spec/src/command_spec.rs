@@ -589,7 +589,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   uncertain, blocked or not_applicable; uncertain and blocked results carry \
                   their reasons and diagnostics. hole_to_copper never passes when holes may be \
                   missing (coverage_loss holes_may_be_missing; fails are kept) and is blocked \
-                  when no hole was read.",
+                  when holes may be missing and none was read, or the profile has thresholds \
+                  only for hole classes that were not read.",
         args: &[
             INPUTS,
             PROFILE,
