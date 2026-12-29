@@ -2,6 +2,8 @@
 //!
 //! GKO 在一些用户的设置中是 keep-out 而不是板框，TXT / DRL 也可能不是钻孔，GP<n> 的平面层
 //! 没有可靠的叠层序号，这些规则都是 Weak。钻孔文件名含 "-Plated" / "-NonPlated" 时附加镀铜状态。
+//! Gerber X2 输出按层名命名，这里只认钻孔层 `<项目>_PTH_Drill.gbr` 与 `<项目>_NPTH_Drill.gbr`：经其他工具
+//! 转存后会丢掉 X2 属性。
 
 use copperlens_model::drill::Plating;
 use copperlens_model::layer::LayerRole;
@@ -25,6 +27,12 @@ const EXTENSIONS: &[Rule] = &[
     Rule::exact("DRL", LayerRole::Drill).weak(),
 ];
 
+/// Gerber X2 输出的钻孔层名。
+const X2_DRILLS: &[Rule] = &[
+    Rule::exact("PTH_Drill", LayerRole::Drill).plating(Plating::Plated),
+    Rule::exact("NPTH_Drill", LayerRole::Drill).plating(Plating::NonPlated),
+];
+
 /// 不是铜层，但没有识别规则的扩展名：EasyEDA 的装配（GTA / GBA）、机械（GME / GML）、文档（GDL）、钻孔图
 /// （GDD）、自定义（GCL）与补强（GTSL / GBSL）层，Altium 不带编号的机械层（GM）与光圈宏库（APR_LIB）。
 const NON_COPPER: [&str; 11] = [
@@ -38,6 +46,19 @@ pub(crate) fn classify(name: &str) -> Option<NamingMatch> {
     let (_, ext) = name.rsplit_once('.')?;
     let found = lookup(EXTENSIONS, Vendor::Altium, ext).or_else(|| numbered_extension(ext))?;
     Some(with_plating(found, name))
+}
+
+/// Gerber X2 输出的钻孔层：扩展名 gbr，主干是 [`X2_DRILLS`] 之一或以 "_" 加它结尾（ASCII 大小写不敏感）。
+pub(crate) fn gerber_drill(name: &str) -> Option<NamingMatch> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("gbr") {
+        return None;
+    }
+    let layer = match stem.rmatch_indices('_').nth(1) {
+        Some((i, _)) => stem.get(i + 1..)?,
+        None => stem,
+    };
+    lookup(X2_DRILLS, Vendor::Altium, layer)
 }
 
 /// 板框回退线索：扩展名 GM1（机械层 1，ASCII 大小写不敏感）。classify 仍把它当作 GM<n>

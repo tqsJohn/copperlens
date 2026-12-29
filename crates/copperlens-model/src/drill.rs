@@ -160,7 +160,7 @@ pub struct ToolCounts {
 /// 一个 Excellon 文件的 L2 结果。
 ///
 /// 格式未定时 counts 仍为已知值，hits、slots 与 tool.diameter 为 Blocked；
-/// counts_trusted 为 false 表示存在影响计数的未支持命令。
+/// counts_trusted 为 false 表示存在影响计数的未支持命令，或没有 M30（可能被截断）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrillDoc {
     pub format: ResultValue<ExcellonFormat>,

@@ -315,6 +315,101 @@ fn query_blocked_layer_listed_in_skipped() {
     assert!(!skipped[0]["blocked_by"].as_array().expect("ids").is_empty());
 }
 
+/// 可能漏读钻孔的文件列入 skipped_layers：没有读入的 .drl 与有一行读不出的钻孔（已读到的孔照常列出）；条件不会
+/// 选中钻孔行时不列。Gerber 钻孔层的图元已按行列出，不算漏读。
+#[test]
+fn query_lists_files_whose_holes_may_be_missing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).expect("write");
+        path
+    };
+    let partial = write(
+        "a.drl",
+        "M48\nMETRIC\nT1C0.300\n%\nT1\nX1.0Y1.0\nX5.0Y1.0A0.5\nM30\n",
+    );
+    let lost = write("b.drl", "not a drill file");
+    let gerber = write(
+        "c.gbr",
+        "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
+         %ADD10C,0.3*%\nD10*\nX5000000Y0D03*\nM02*\n",
+    );
+    type Edit = fn(&mut QueryRequest);
+    let cases: [(Edit, u64, &[&str]); 6] = [
+        (|_| {}, 2, &["a.drl", "b.drl"]),
+        (|r| r.role = vec!["drill".into()], 2, &["a.drl", "b.drl"]),
+        (|r| r.tool = vec!["T1".into()], 1, &["a.drl", "b.drl"]),
+        (|r| r.layer = vec!["b.drl".into()], 0, &["b.drl"]),
+        (|r| r.role = vec!["copper_top".into()], 0, &[]),
+        (|r| r.aperture = vec!["D10".into()], 1, &[]),
+    ];
+    for (edit, total, listed) in cases {
+        let mut req = request(&[partial.clone(), lost.clone(), gerber.clone()]);
+        edit(&mut req);
+        let out = query(&req);
+        assert_eq!(out["data"]["total"], total, "{out}");
+        let skipped = out["data"]["skipped_layers"].as_array().expect("skipped");
+        let mut paths: Vec<&str> = skipped
+            .iter()
+            .map(|s| s["path"].as_str().expect("path"))
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, listed, "{out}");
+        for s in skipped {
+            assert_eq!(s["blocked_by"].as_array().expect("ids").len(), 1, "{out}");
+        }
+    }
+
+    // 识别出的 .rou 没有声明格式，槽的位置不可用
+    let rou = write(
+        "e.rou",
+        "%\nG90\nT01\nG00X010000Y010000\nM15\nG01X020000\nM16\nM30\n",
+    );
+    let mut req = request(&[rou]);
+    req.role = vec!["drill".into()];
+    let out = query(&req);
+    assert_eq!(out["data"]["skipped_layers"][0]["path"], "e.rou", "{out}");
+
+    // 孔位被阻断的文件孔数也不可信，只列一次
+    let blocked = write("d.drl", "M48\nMETRIC\nT1C0.300\n%\nT1\nX1.0Y1.0\nM02\n");
+    let out = query(&request(&[blocked]));
+    let skipped = out["data"]["skipped_layers"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 1, "{out}");
+}
+
+/// 每种使孔数不可信的原因都写入 blocked_by：角色未知的 Excellon 不被 role 条件选中，只由漏读列表列出。
+#[test]
+fn query_unread_drill_always_names_its_cause() {
+    for (body, code) in [
+        (
+            "T1\nX1.0Y1.0\nR0X1.0\nM30\n",
+            "excellon_hit_count_untrusted",
+        ),
+        ("X1.0Y1.0\nM30\n", "excellon_tool_change_missing"),
+        ("T1\nX1.0Y1.0A0.5\nM30\n", "excellon_slot_unsupported"),
+        ("T1\nX1.0Y1.0\n", "excellon_end_missing"),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("holes.nc");
+        std::fs::write(&path, format!("M48\nMETRIC\nT1C0.300\n%\n{body}")).expect("write");
+        let mut req = request(&[path]);
+        req.role = vec!["drill".into()];
+        let out = query(&req);
+        assert!(rows(&out).is_empty(), "{out}");
+        let skipped = out["data"]["skipped_layers"].as_array().expect("skipped");
+        assert_eq!(skipped.len(), 1, "{out}");
+        let ids = skipped[0]["blocked_by"].as_array().expect("ids");
+        assert_eq!(ids.len(), 1, "{code}: {out}");
+        assert!(
+            ids[0]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&format!("{code}@holes.nc:"))),
+            "{code}: {out}"
+        );
+    }
+}
+
 #[test]
 fn query_rows_have_span_and_bbox() {
     let mut req = request(&[

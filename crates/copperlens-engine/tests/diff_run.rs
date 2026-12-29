@@ -869,3 +869,80 @@ fn drill_pool_layer_rows_are_conserved() {
         assert_no_dangling_ids(&out);
     }
 }
+
+/// 可能漏读钻孔（DD-18）：只有一侧或两侧都漏读时，全部钻孔池都不比较，缺失的孔不能报成 removed / added；没有读到
+/// 任何孔时也给出 Blocked 的池。两侧完整时照常比较，Gerber 钻孔层的图元已按孔读取，不算漏读。
+#[test]
+fn drill_pools_blocked_when_holes_may_be_missing() {
+    let drill = |body: &str| format!("M48\nMETRIC\nT1C0.300\n%\nT1\n{body}M30\n");
+    let (one, two) = (drill("X1.0Y1.0\n"), drill("X1.0Y1.0\nX5.0Y1.0\n"));
+    let gerber = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
+                  %ADD10C,0.3*%\nD10*\nX5000000Y0D03*\nM02*\n";
+    let lost = ("b.drl", "not a drill file");
+    let cut = one.replace("M30\n", "");
+    let ids = ["ingest_suspected_drill@", "excellon_end_missing@"];
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let undeclared = "%\nT01C0.3\nX010000Y010000\nM30\n";
+    let unnamed = gerber.split_once('\n').expect("X2 line").1;
+    let cases: [(Files, Files, Option<usize>, u64); 10] = [
+        (&[("a.drl", &two)], &[("a.drl", &one)], None, 1),
+        (&[("a.drl", &two)], &[("a.drl", &one), lost], Some(1), 0),
+        (&[("a.drl", &one), lost], &[("a.drl", &two)], Some(1), 0),
+        (
+            &[("a.drl", &two), lost],
+            &[("a.drl", &one), lost],
+            Some(2),
+            0,
+        ),
+        (
+            &[("a.drl", &one), lost],
+            &[("a.drl", &one), lost],
+            Some(2),
+            0,
+        ),
+        (&[("a.drl", &two)], &[("a.drl", &cut)], Some(1), 0),
+        (&[lost], &[lost], Some(2), 0),
+        (&[("a.gbr", gerber)], &[("a.gbr", gerber)], None, 0),
+        // 角色未知的 Gerber 没有当钻孔读入
+        (&[("a.drl", unnamed)], &[("a.drl", unnamed)], Some(2), 0),
+        // 格式未声明，孔位不可用
+        (
+            &[("a.drl", undeclared)],
+            &[("a.drl", undeclared)],
+            Some(0),
+            0,
+        ),
+    ];
+    for (old, new, missing, total) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let put = |side: &str, files: Files| -> Vec<PathBuf> {
+            let root = dir.path().join(side);
+            fs::create_dir(&root).expect("create side");
+            files
+                .iter()
+                .map(|(name, text)| {
+                    let path = root.join(name);
+                    fs::write(&path, text).expect("write");
+                    path
+                })
+                .collect()
+        };
+        let out = diff(&request(&put("o", old), &put("n", new)));
+        assert_eq!(out["data"]["total"], total, "{out}");
+        let pools = out["data"]["drill_pools"].as_array().expect("pools");
+        assert_eq!(pools.len(), 1, "{out}");
+        assert_eq!(pools[0]["unchanged"].is_null(), missing.is_some(), "{out}");
+        let Some(missing) = missing else { continue };
+        assert_eq!(out["status"], "blocked", "{out}");
+        assert_eq!(pools[0]["blocked_by"].as_array().expect("ids").len(), 1);
+        let message = out["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .find(|d| d["code"] == "diff_drill_pool_blocked")
+            .and_then(|d| d["message"].as_str())
+            .expect("message");
+        let cited: usize = ids.iter().map(|id| message.matches(id).count()).sum();
+        assert_eq!(cited, missing, "{message}");
+    }
+}

@@ -25,7 +25,9 @@
 //! Blocked 传播（不跳过后输出比较结果）：
 //!
 //! 1. 任一侧有被 skip 的钻孔层（Excellon hits / slots Blocked、Gerber 钻孔层几何或展开 Blocked、
-//!    未解析）→ 全部池 Blocked（DD-18：缺失的孔不能报成 removed / added）；
+//!    未解析），或可能漏读钻孔（`BoardModel::unread_drills`：像钻孔而没有读入的文件，以及孔数不可信的
+//!    Excellon）→ 全部池 Blocked（DD-18：缺失的孔不能报成 removed / added）。这时两侧都没有
+//!    读到孔则给出一个 Blocked 的 unknown 池；
 //! 2. 池内对象引用的 tool 孔径为 Blocked → 该池 Blocked；
 //! 3. 池的 LSB 或容差不可得 → 该池 Blocked；
 //! 4. 跨池依赖（review locked 4）：池 P 未 Blocked 但池内匹配后仍有 removed 或 added，且跨池关系的
@@ -61,6 +63,7 @@ use super::objects::{
     PointKind, SizeClass,
 };
 use super::side::{IdMap, Side};
+use crate::load::gap_ids;
 use crate::x2::drill_attrs;
 
 /// 一侧一个镀铜类别的钻孔池。plating_of / diameter_of / function_of 与 objects 下标对齐。
@@ -417,8 +420,12 @@ pub fn diff_pools(
         ids,
         upstream,
     };
-    let platings: BTreeSet<Plating> = old.pools.keys().chain(new.pools.keys()).copied().collect();
     let skipped = ctx.skipped_blocking();
+    let mut platings: BTreeSet<Plating> =
+        old.pools.keys().chain(new.pools.keys()).copied().collect();
+    if platings.is_empty() && skipped.is_some() {
+        platings.insert(Plating::Unknown);
+    }
     let empty = PoolSide::empty();
     let mut outcomes = Vec::new();
     // 规则 1–3 的阻断原因与各池的诊断 span 层（规则 4 用）
@@ -649,6 +656,45 @@ impl Ctx<'_> {
 
     /// 规则 1：任一侧有被 skip 的钻孔层时全部池的阻断原因（span 为第一个被 skip 的层，先 old 后 new）。
     fn skipped_blocking(&self) -> Option<Blocking> {
+        self.unpositioned_blocking().or_else(|| self.gap_blocking())
+    }
+
+    /// 可能漏读钻孔的文件（带前缀 path），先 old 后 new。
+    fn gaps(&self) -> Vec<String> {
+        [Side::Old, Side::New]
+            .into_iter()
+            .flat_map(|side| {
+                let gaps = self.input(side).board.unread_drills();
+                gaps.into_iter().map(move |path| side.label(path))
+            })
+            .collect()
+    }
+
+    /// 规则 1 中可能漏读钻孔的部分（span 为第一个这样的文件）。
+    fn gap_blocking(&self) -> Option<Blocking> {
+        let gaps = self.gaps();
+        let (first, rest) = gaps.split_first()?;
+        let mut all = Vec::new();
+        for path in &gaps {
+            push_unique(&mut all, gap_ids(self.upstream, path));
+        }
+        let more = match rest.len() {
+            0 => String::new(),
+            n => format!(" and {n} more file(s)"),
+        };
+        Some(Blocking {
+            reason: format!(
+                "holes of {first}{more} may be missing{}; holes cannot be reported as removed, \
+                 added or unchanged",
+                see(&all)
+            ),
+            path: first.clone(),
+            resolve: self.resolve(&all),
+            ids: all,
+        })
+    }
+
+    fn unpositioned_blocking(&self) -> Option<Blocking> {
         let layers: Vec<(Side, usize)> = [Side::Old, Side::New]
             .into_iter()
             .flat_map(|side| self.input(side).skipped.iter().map(move |&i| (side, i)))

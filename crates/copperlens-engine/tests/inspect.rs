@@ -1016,12 +1016,12 @@ fn suspected_paths(out: &Value) -> Vec<&str> {
 const TOOLLESS_DRILL: &str = "; plated\n%\nG90\nX001000Y002000\nM00\nR3X01Y00\nM30\n";
 
 const BY_EXTENSION: &str = "its extension is used only for drill files";
-const BY_CONTENT: &str = "it has lines that are only X/Y coordinates";
+const BY_CONTENT: &str = "it has lines of X/Y coordinates";
 
 /// 格式未识别但扩展名或内容像钻孔的文件：孔数不可信，诊断指向该文件并说明原因。
 #[test]
 fn suspected_drill_makes_counts_untrusted() {
-    let cases: [(&str, &str, &[&str]); 11] = [
+    let cases: [(&str, &str, &[&str]); 13] = [
         ("a.drl", TOOLLESS_DRILL, &[BY_EXTENSION, BY_CONTENT]),
         ("B.DRL", "\u{1}\0\u{2}\0binary", &[BY_EXTENSION]),
         ("zero.drl", "", &[BY_EXTENSION]),
@@ -1031,8 +1031,15 @@ fn suspected_drill_makes_counts_untrusted() {
         ("junk.DRD", "plain text 4\n", &[BY_EXTENSION]),
         ("junk.tap", "plain text 5\n", &[BY_EXTENSION]),
         ("junk.ROU", "plain text 6\n", &[BY_EXTENSION]),
+        ("junk.gbdrl", "plain text 7\n", &[BY_EXTENSION]),
         ("holes", "X1.5Y-2.5\nM30\n", &[BY_CONTENT]),
         ("prog.nc", "%\rG90\rX10Y20\rM30\r", &[BY_CONTENT]),
+        // 没有文件头的 Gerber 钻孔数据
+        (
+            "holes.txt",
+            "G01*\nT01*\nX00140Y00370D03*\nM02*\n",
+            &[BY_CONTENT],
+        ),
     ];
     for (name, text, reasons) in cases {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1061,6 +1068,9 @@ fn suspected_drill_makes_counts_untrusted() {
     }
 }
 
+/// pcb-gcode 输出的 G 代码：`G04` 是暂停，不是 Gerber 注释。
+const G_CODE: &str = "( note )\nG20\nT01 M06\nG04 P0\nG00 X1.0 Y1.0\nX2.0Y2.0\nM30\n";
+
 /// 反例：说明文字、BOM、钻孔报告、IPC-D-356、光绘等未识别的文件不算疑似钻孔。
 #[test]
 fn suspected_drill_ignores_other_files() {
@@ -1076,6 +1086,11 @@ fn suspected_drill_ignores_other_files() {
             "P  UNITS CUST 0\n317GND  VIA  D0118PA00X+012500Y+009500X0236Y0000R000S0\n999\n",
         ),
         ("old.pho", "D10*\nX0100Y0100D03*\nM02*\n"),
+        // 位号 T1、X1 不是选刀行与坐标行
+        ("parts.txt", "T1   BSS138   10.0\nX1   32.768kHz   20.0\n"),
+        ("cpl.csv", "T1,119.75,18.00,Top\nY1,123.10,18.70,Top\n"),
+        // 已有 Excellon 孔时，pcb-gcode 的 .tap 是同一批孔的另一份
+        ("etch.tap", G_CODE),
     ];
     assert_kicad_counts(&with_kicad(&[]), true, "kicad-style");
     for (name, text) in cases {
@@ -1115,6 +1130,30 @@ fn suspected_drill_without_copper() {
     assert_eq!(holes["counts_trusted"], false, "{out}");
     assert_eq!(suspected_paths(&out), ["a.drl"], "{out}");
     assert_eq!(diags(&out, "layer_copper_missing").len(), 1, "{out}");
+}
+
+/// 没有任何 Excellon 孔时，G 代码的 .tap 仍为疑似。
+#[test]
+fn suspected_drill_g_code_without_excellon() {
+    let out = inspect_pkg(&[("drill.tap", G_CODE)]);
+    assert_eq!(
+        out["data"]["board"]["holes"]["counts_trusted"], false,
+        "{out}"
+    );
+    assert_eq!(suspected_paths(&out), ["pkg/drill.tap"], "{out}");
+}
+
+/// 没有文件头、扩展名也不说明用途的钻孔文件，坐标带圆括号注释时仍识别为 Excellon，不会漏掉而没有提示。
+#[test]
+fn headless_drill_with_commented_coordinates_is_read() {
+    for line in ["X5.0 (a)", "Y1.0X5.0 (a)", "X050000 Y010000 (a)"] {
+        let text = format!("T01\n{line}\nM30\n");
+        let out = inspect_pkg(&[("b.xln", READABLE_DRILL), ("holes.txt", &text)]);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], false, "{line}: {out}");
+        assert_eq!(layer(&out, "pkg/holes.txt")["format"], "excellon", "{out}");
+        assert_eq!(diags(&out, "excellon_format_undeclared").len(), 1, "{out}");
+    }
 }
 
 /// Altium 的二进制 .DRL（合成内容）：格式未识别，内容判据不命中。
@@ -1305,19 +1344,35 @@ fn suspected_drill_skips_altium_split_companions() {
 }
 
 /// 只有刀具表的 .drl（Eagle drill rack）与没有路由的 .rou（Allegro）没有孔：同一目录已有计入孔的 Excellon 时
-/// 不算疑似。截断到只剩文件头的不算没有孔。
+/// 不算疑似。有路由的 .rou 按 Excellon 计入槽。截断的不可信。
 #[test]
 fn suspected_drill_skips_holeless_file_beside_drill() {
     let rack = "T01 0.0200in\r\nT02  1.00mm\r\n\r\n";
     let rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\nM16\r\nG40\r\nM30\r\n";
+    let noted = format!("{rou}; end\r\n%\r\n");
     let routed = "%\r\nG90\r\nG00X1Y1\r\nM15\r\nG01X2\r\nM16\r\nM30\r\n";
+    let with_tool = routed.replace("G00X1Y1", "T01\r\nG00X1Y1");
+    let cut_routed = with_tool.replace("M30\r\n", "");
     let plunge = "%\r\nG90\r\nM15\r\nM16\r\nM30\r\n";
     let cut_rou = ";HEADER:\r\n%\r\nG90\r\nF1\r\n";
     let cut_drl = ";T01 Holesize 1. = 12.000000 Tolerance = +0.000000/-0.000000 PLATED MILS \
                    Quantity = 3\r\n%\r\n";
     let late = format!("{}{plunge}", "; note\n".repeat(12_000));
-    let cases: [(&[(&str, &str)], bool); 13] = [
+    let cases: [(&[(&str, &str)], bool); 18] = [
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", rou)], true),
+        (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", &noted)], true),
+        (
+            &[("b-1-4.drl", READABLE_DRILL), ("b.rou", &with_tool)],
+            true,
+        ),
+        (
+            &[("b-1-4.drl", READABLE_DRILL), ("b.rou", &cut_routed)],
+            false,
+        ),
+        // 只有槽的文件不说明孔已计入
+        (&[("b.rou", &with_tool), ("toollist.b.drl", rack)], false),
+        (&[("a.xln", SLOT_ONLY_DRILL), ("b.rou", rou)], false),
+        // 没有选刀
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", routed)], false),
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", plunge)], false),
         (&[("b-1-4.drl", READABLE_DRILL), ("b.rou", cut_rou)], false),
@@ -1376,20 +1431,23 @@ fn gerber_drill_layer_holes_not_counted() {
     let routed = "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nG00X1.0Y1.0\nM15\nG01X3.0Y1.0\n\
                   M16\nG05\nM30\n";
     let map = more.replace("Plated,1,2,PTH,Drill", "Drillmap");
+    // 只有长孔的钻孔层，KiCad 6 与 Eagle 9 把末字段写成 Route
+    let route = gerber_drill("X3000000Y1000000D02*\nX4000000Y1000000D01*\n")
+        .replace("PTH,Drill", "PTH,Route");
     // Excellon 的孔不按坐标排序
     let unsorted = "M48\nMETRIC\nT1C0.3\n%\nT1\nX5.0Y1.0\nX3.0Y1.0\nX1.0Y1.0\nM30\n";
     // 没有 X2 或 X2 互相矛盾：角色未知，只凭扩展名
     let conflicting = format!("%TF.FileFunction,Soldermask,Top*%\n{same}");
     let (plain, plain_more) = (without_x2(&same), without_x2(&more));
-    let cases: [(&[(&str, &str)], bool); 18] = [
+    let cases: [(&[(&str, &str)], bool); 19] = [
         (&[("b.drl", &plain)], false),
         // 内容重复而只保留 a.gbr：扩展名要看全部拷贝
         (&[("a.gbr", &plain), ("b.drl", &plain)], false),
         (&[("b.drl", &conflicting)], false),
         (&[("b.gbr", &plain)], true),
-        // 有 Excellon 孔（或槽）时不看，即使有对不上的孔
+        // 有 Excellon 孔时不看，即使有对不上的孔；只有槽时要看
         (&[("b.xln", READABLE_DRILL), ("b.drl", &plain_more)], true),
-        (&[("b.xln", SLOT_ONLY_DRILL), ("b.drl", &plain_more)], true),
+        (&[("b.xln", SLOT_ONLY_DRILL), ("b.drl", &plain_more)], false),
         (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &same)], true),
         (&[("b.drl", READABLE_DRILL), ("b-PTH.gbr", &more)], false),
         (&[("b.drl", unsorted), ("b-PTH.gbr", &more)], true),
@@ -1405,6 +1463,7 @@ fn gerber_drill_layer_holes_not_counted() {
             false,
         ),
         (&[("b-map.gbr", &map)], true),
+        (&[("b.drl", READABLE_DRILL), ("b-slots.gbr", &route)], false),
     ];
     for (files, trusted) in cases {
         let out = inspect_pkg(files);
@@ -1415,6 +1474,175 @@ fn gerber_drill_layer_holes_not_counted() {
             trusted,
             "{files:?}: {out}"
         );
+    }
+}
+
+/// 只有一把刀 T1 的 Excellon；tool 为刀具定义，body 为 mm 坐标。
+fn excellon(tool: &str, body: &str) -> String {
+    format!("M48\nMETRIC\n{tool}\n%\nG90\nG05\nT1\n{body}M30\n")
+}
+
+/// 圆孔只占铣槽的一部分时槽没有计入；Excellon 的槽、路由或重叠的孔盖住图元时已计入。
+#[test]
+fn gerber_drill_slot_needs_covering_holes() {
+    const PILOT: &str = "X1.3Y1.0\n";
+    const G85: &str = "X1.0Y1.0G85X1.6Y1.0\n";
+    const ROUTE: &str = "G00X1.0Y1.0\nM15\nG01X1.6Y1.0\nM16\nG05\n";
+    // 宽 0.7 mm 的槽：直线、同形的 region、长槽、斜槽；圆孔
+    let slot = "%ADD11C,0.7*%\nD11*\nX1000000Y1000000D02*\nX1600000Y1000000D01*\n";
+    let lap = "G01*\nX1600000Y650000D01*\nG03X1600000Y1350000I0J350000D01*\n\
+               G01X1000000Y1350000D01*\nG03X1000000Y650000I0J-350000D01*\n";
+    let closed = |laps: &str| format!("G75*\nG36*\nX1000000Y650000D02*\n{laps}G01*\nG37*\n");
+    // 同一圈画两遍时两种填充规则的结果不同
+    let (region, twice) = (&closed(lap), &closed(&lap.repeat(2)));
+    let long = "%ADD11C,0.7*%\nD11*\nX1000000Y1000000D02*\nX4000000Y1000000D01*\n";
+    let slanted = "%ADD11C,0.7*%\nD11*\nX1000000Y1000000D02*\nX2000000Y2000000D01*\n";
+    // 只比圆孔长 0.15 mm 的短槽
+    let short = "%ADD11C,0.7*%\nD11*\nX1225000Y1000000D02*\nX1375000Y1000000D01*\n";
+    let thin = "%ADD11C,0*%\nD11*\nX5000000Y1000000D02*\nX6000000Y1000000D01*\n";
+    let circle = |d: &str| format!("%ADD11C,{d}*%\nD11*\nX1300000Y1000000D03*\n");
+    let circles = ["0.7", "0.82", "0.6", "0.85"].map(circle);
+    let [same, larger, smaller, too_large] = circles.each_ref().map(String::as_str);
+    let chain = |pitch: usize| -> String {
+        (1000..=1600)
+            .step_by(pitch)
+            .map(|x| format!("X{}.{:03}Y1.0\n", x / 1000, x % 1000))
+            .collect()
+    };
+    let (dense, sparse) = (chain(300), chain(600));
+    let cases: [(&str, &str, &str, bool); 26] = [
+        (slot, "T1C0.7", PILOT, false),
+        (region, "T1C0.7", PILOT, false),
+        (twice, "T1C0.7", PILOT, false),
+        // 两端都有圆孔，中间没有
+        (long, "T1C0.7", "X1.0Y1.0\nX4.0Y1.0\n", false),
+        (slanted, "T1C0.7", "X1.5Y1.5\n", false),
+        (short, "T1C0.7", PILOT, false),
+        (slot, "T1C0.7", G85, true),
+        (region, "T1C0.7", G85, true),
+        (twice, "T1C0.7", G85, true),
+        (slot, "T1C0.7", &format!("{PILOT}{G85}"), true),
+        (slot, "T1C0.7", ROUTE, true),
+        (region, "T1C0.7", ROUTE, true),
+        (slanted, "T1C0.7", "X2.0Y2.0G85X1.0Y1.0\n", true),
+        // 细的刀走同一条路，槽宽没有铣出来
+        (slot, "T1C0.4", ROUTE, false),
+        // 重叠的孔：孔距 0.3 mm 时边上最多剩 0.03 mm，0.6 mm 时 0.11 mm
+        (slot, "T1C0.7", &dense, true),
+        (slot, "T1C0.7", &sparse, false),
+        // 孔径与孔心略有差别
+        (same, "T1C0.7", "X1.305Y1.0\n", true),
+        (larger, "T1C0.7", "X1.305Y1.0\n", true),
+        (smaller, "T1C0.7", "X1.305Y1.0\n", true),
+        (too_large, "T1C0.7", PILOT, false),
+        // 线宽为 0 的槽没有面积，附近也没有 Excellon 孔
+        (thin, "T1C0.7", PILOT, false),
+        // 刀径未知：按图元的宽度看待，只比较位置
+        (same, "T2C0.7", PILOT, true),
+        (slot, "T2C0.7", ROUTE, true),
+        (slot, "T2C0.7", PILOT, false),
+        (region, "T2C0.7", G85, true),
+        (region, "T2C0.7", PILOT, false),
+    ];
+    for (gerber, tool, body, trusted) in cases {
+        let milling = gerber_drill(gerber).replace("PTH,Drill", "PTH,Route");
+        let drill = excellon(tool, body);
+        let out = inspect_pkg(&[("b.drl", &drill), ("milling.gbr", &milling)]);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(
+            holes["counts_trusted"], trusted,
+            "{gerber} {tool} {body}: {out}"
+        );
+        let named: &[&str] = if trusted { &[] } else { &["pkg/milling.gbr"] };
+        assert_eq!(suspected_paths(&out), named, "{gerber} {tool} {body}");
+    }
+}
+
+/// 板内开口：Altium 把同一个 region 写进板框层与 NPTH 钻孔层，由板框给出，不是漏读的孔；镀铜的、板框层没有的或
+/// 只是落在板框 region 内的仍没有计入。
+#[test]
+fn gerber_drill_region_given_by_profile() {
+    let square = |x0: i64, x1: i64| {
+        format!(
+            "G36*\nX{x0}Y{x0}D02*\nX{x1}Y{x0}D01*\nX{x1}Y{x1}D01*\nX{x0}Y{x1}D01*\n\
+             X{x0}Y{x0}D01*\nG37*\n"
+        )
+    };
+    let (cutout, board) = (square(500_000, 3_000_000), square(500_000, 9_000_000));
+    let plated = gerber_drill(&cutout);
+    let bare = plated.replace("Plated,1,2,PTH", "NonPlated,1,2,NPTH");
+    let profile = |body: &str| {
+        plated
+            .replace("Plated,1,2,PTH,Drill", "Profile,NP")
+            .replace(&cutout, body)
+    };
+    let (same, whole) = (profile(&cutout), profile(&board));
+    for (drill, outline, trusted) in [
+        (&bare, &same, true),
+        (&plated, &same, false),
+        (&bare, &whole, false),
+    ] {
+        let out = inspect_pkg(&[
+            ("b.drl", READABLE_DRILL),
+            ("b-drill.gbr", drill),
+            ("b-edge.gbr", outline),
+        ]);
+        assert_eq!(layer(&out, "pkg/b-edge.gbr")["role"], "profile", "{out}");
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{drill} {outline}: {out}");
+    }
+}
+
+/// 没有 X2 的 Gerber 钻孔层凭厂商的文件名辨认：Altium 的 `_PTH_Drill`，DesignSpark 的 Gerber Drill Data。
+#[test]
+fn gerber_drill_layer_named_by_vendor() {
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let (same, more) = (gerber_drill(SAME_HOLE), gerber_drill(MORE_HOLES));
+    let (same, more) = (without_x2(&same), without_x2(&more));
+    let spark = format!("G04 DesignSpark PCB Gerber Version 0.0 Build 0000*\n{same}");
+    let data = "b - Gerber Drill Data - [Through Hole].gbr";
+    let ident = "b - Drill Ident Drawing - [Through Hole].gbr";
+    let cases: [(Files, &str, &str, bool); 8] = [
+        (
+            &[("b_pth_drill.gbr", &same)],
+            "b_pth_drill.gbr",
+            "drill",
+            false,
+        ),
+        (
+            &[("b.xln", READABLE_DRILL), ("b_npth_drill.gbr", &same)],
+            "b_npth_drill.gbr",
+            "drill",
+            true,
+        ),
+        (
+            &[("b.xln", READABLE_DRILL), ("b_pth_drill.gbr", &more)],
+            "b_pth_drill.gbr",
+            "drill",
+            false,
+        ),
+        (
+            &[("b_drillmap_1.gbr", &same)],
+            "b_drillmap_1.gbr",
+            "unknown",
+            true,
+        ),
+        (&[(data, &spark)], data, "drill", false),
+        (&[(data, &same)], data, "unknown", true),
+        (&[(ident, &spark)], ident, "unknown", true),
+        // 规则只用于 Gerber 内容
+        (
+            &[("b_pth_drill.gbr", READABLE_DRILL)],
+            "b_pth_drill.gbr",
+            "unknown",
+            true,
+        ),
+    ];
+    for (files, name, role, trusted) in cases {
+        let out = inspect_pkg(files);
+        assert_eq!(layer(&out, &format!("pkg/{name}"))["role"], role, "{out}");
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{files:?}: {out}");
     }
 }
 

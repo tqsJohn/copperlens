@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use copperlens_engine::audit::run;
+use copperlens_model::source::FileOverride;
 use copperlens_spec::envelope::success_json;
 use copperlens_spec::request::{AuditCheck, AuditParams, AuditRequest, ProfileId};
 use serde_json::Value;
@@ -68,10 +69,14 @@ fn profile_with(dir: &Path, via: &str, allowance: Option<(&str, &str)>) -> PathB
 
 /// audit --profile-file <profile> --checks hole_to_copper 的紧凑 JSON 文本。
 fn audit_text(inputs: &[PathBuf], profile_file: &Path) -> String {
+    audit_text_with(inputs, profile_file, &[])
+}
+
+fn audit_text_with(inputs: &[PathBuf], profile_file: &Path, overrides: &[FileOverride]) -> String {
     let req = AuditRequest {
         params: AuditParams {
             inputs: inputs.to_vec(),
-            overrides: Vec::new(),
+            overrides: overrides.to_vec(),
             profile: None,
             profile_file: Some(profile_file.to_path_buf()),
             copper_weight: None,
@@ -424,6 +429,353 @@ fn no_holes_is_not_applicable() {
     assert_eq!(e["scope"], "board", "{out}");
     assert_eq!(e["verdict"], "not_applicable");
     assert_eq!(e["reasons"], serde_json::json!(["no_measured_holes"]));
+}
+
+/// 没有刀径的槽旁有直径已知的孔：只跳过这些槽，已知孔的 fail 保留，pass 改为 uncertain。Allegro 的 .rou 不给格式
+/// 也一样：给出格式后仍没有刀径。孔位未知而有刀径的文件仍阻断。
+#[test]
+fn holes_without_diameter_are_skipped_beside_sized_holes() {
+    let near = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let slot = "G90\nT01\nG00X3.0Y3.0\nM15\nG01X4.0Y3.0\nM16\nM30\n";
+    let declared = format!("M48\nMETRIC\n%\n{slot}");
+    let rou = slot.replace(".0", "0000");
+    let undeclared = "%\nT02C0.3\nX010000Y010000\nM30\n";
+    let (fails, passes) = (via_near_trace(150_000), trace(5_000_000));
+    for (body, name, text, verdict) in [
+        (&fails, "slots.rou", declared.as_str(), "fail"),
+        (&passes, "slots.rou", declared.as_str(), "uncertain"),
+        (&fails, "slots.rou", rou.as_str(), "fail"),
+        (&passes, "slots.rou", rou.as_str(), "uncertain"),
+        (&fails, "more.drl", undeclared, "blocked"),
+    ] {
+        let dir = scratch();
+        let inputs = [
+            write(dir.path(), "l1.gbr", &copper(body)),
+            write(dir.path(), "holes.drl", &near),
+            write(dir.path(), name, text),
+        ];
+        let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+        let e = entry(&out);
+        assert_eq!(e["verdict"], verdict, "{out}");
+        let d = diagnostic(&out, "audit_hole_tool_diameter_blocked");
+        assert_eq!(d["spans"][0]["path"], name, "{d}");
+        let skipped = verdict != "blocked";
+        assert_eq!(
+            d["affected_outputs"] == serde_json::json!([]),
+            skipped,
+            "{d}"
+        );
+        if skipped {
+            assert_eq!(e["coverage_loss"][0], "holes_may_be_missing", "{out}");
+            let message = d["message"].as_str().expect("message");
+            assert!(
+                message.contains("excellon_tool_undefined@slots.rou:"),
+                "{d}"
+            );
+        }
+    }
+
+    // 整包没有直径已知的孔时不跳过
+    let dir = scratch();
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(&passes)),
+        write(dir.path(), "slots.rou", &declared),
+    ];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    assert_eq!(entry(&out)["verdict"], "blocked", "{out}");
+}
+
+/// 没有选刀的 .rou：槽不属于任何 tool，给不给 excellon_format 都没有刀径，与刀径未知的槽一样跳过。同一文件中有孔
+/// 在给出格式后可能有直径时仍阻断。
+#[test]
+fn slots_without_tool_select_are_skipped_beside_sized_holes() {
+    let near = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let route = "G00X030000Y030000\nM15\nG01X040000Y030000\nM16\n";
+    let rou = format!("%\nG90\n{route}M30\n");
+    let with_tool = |tool: &str| format!("%\nG90\n{route}{tool}{route}M30\n");
+    let two_tools = "%\nT01\nX010000Y010000\nT02C0.3\nX020000Y010000\nM30\n";
+    let format = |file: &str| FileOverride {
+        file: file.to_owned(),
+        arg: "excellon_format".to_owned(),
+        value: "metric,tz,3:3".to_owned(),
+    };
+    let (fails, passes) = (via_near_trace(150_000), trace(5_000_000));
+    // 每行：文件、不给格式的判定、给出格式的判定（铜层本身为 fail）
+    for (name, text, before, after) in [
+        ("slots.rou", rou.as_str(), "fail", "fail"),
+        ("slots.rou", &with_tool("T01\n"), "fail", "fail"),
+        // 给出格式后 T02 有直径
+        ("slots.rou", &with_tool("T02C0.3\n"), "blocked", "blocked"),
+        ("more.drl", two_tools, "blocked", "fail"),
+    ] {
+        for (overrides, verdict) in [(vec![], before), (vec![format(name)], after)] {
+            for body in [&fails, &passes] {
+                let dir = scratch();
+                let inputs = [
+                    write(dir.path(), "l1.gbr", &copper(body)),
+                    write(dir.path(), "holes.drl", &near),
+                    write(dir.path(), name, text),
+                ];
+                let profile = profile(dir.path(), None);
+                let out = parse(&audit_text_with(&inputs, &profile, &overrides));
+                let expected = if verdict == "fail" && std::ptr::eq(body, &passes) {
+                    "uncertain"
+                } else {
+                    verdict
+                };
+                let e = entry(&out);
+                assert_eq!(e["verdict"], expected, "{text}: {out}");
+                assert_eq!(e["counts"]["pass"].as_u64().unwrap_or(0), 0, "{out}");
+                let d = diagnostic(&out, "audit_hole_tool_diameter_blocked");
+                assert_eq!(d["spans"][0]["path"], name, "{d}");
+                if text == rou {
+                    let message = d["message"].as_str().expect("message");
+                    assert!(
+                        message.starts_with("the hole(s) in slots.rou have no determined"),
+                        "{d}"
+                    );
+                    assert!(
+                        message.contains("excellon_tool_change_missing@slots.rou:"),
+                        "{d}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 有刀径的刀只有读不出的孔：旁边有没有选刀的文件时也不跳过
+    let dir = scratch();
+    let unread = "M48\nMETRIC\nT1C0.300\n%\nT1\nX1.0Y1.0,\nM30\n";
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(&fails)),
+        write(dir.path(), "holes.drl", &near),
+        write(dir.path(), "slots.rou", &rou),
+        write(dir.path(), "unread.drl", unread),
+    ];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    assert_eq!(entry(&out)["verdict"], "blocked", "{out}");
+}
+
+/// 可能漏读钻孔（同目录有无法识别的 .drl，或钻孔文件没有 M30）：不给 pass，已读到的孔的 fail 保留；一个孔也没有
+/// 读到时阻断，不给 no_measured_holes。
+#[test]
+fn missing_holes_never_pass() {
+    let near = excellon(VIA_DRILL, "0.300", "X0.0Y0.0\n");
+    let cut = near.replace("M30\n", "");
+    let empty = "M48\nMETRIC\nT1C0.300\n%\nM30\n";
+    // 铜到孔壁 0.15 mm（via 阈值 0.2 mm）与远处的铜
+    let (fails, passes) = (via_near_trace(150_000), trace(5_000_000));
+    for (body, drill, lost, status, verdict) in [
+        (&fails, near.as_str(), true, "ok", "fail"),
+        (&fails, cut.as_str(), false, "ok", "fail"),
+        (&passes, near.as_str(), false, "ok", "pass"),
+        (&passes, near.as_str(), true, "ok", "uncertain"),
+        (&passes, cut.as_str(), false, "ok", "uncertain"),
+        (&passes, empty, true, "blocked", "blocked"),
+        (&passes, empty, false, "ok", "not_applicable"),
+    ] {
+        let dir = scratch();
+        let mut inputs = vec![
+            write(dir.path(), "l1.gbr", &copper(body)),
+            write(dir.path(), "holes.drl", drill),
+        ];
+        if lost {
+            inputs.push(write(dir.path(), "more.drl", "not a drill file"));
+        }
+        let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+        assert_eq!(out["status"], status, "{out}");
+        let e = entry(&out);
+        assert_eq!(e["verdict"], verdict, "{out}");
+        let missed = e["coverage_loss"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|r| r == "holes_may_be_missing"));
+        // 缺口也作用到逐个实体的计数
+        let passed = e["counts"]["pass"].as_u64().unwrap_or(0);
+        assert_eq!(passed > 0, verdict == "pass", "{out}");
+        assert_eq!(missed, status == "ok" && (lost || drill == cut), "{out}");
+        assert_eq!(
+            findings(&out).len(),
+            usize::from(verdict == "fail"),
+            "{out}"
+        );
+        if verdict == "blocked" {
+            let d = diagnostic(&out, "audit_hole_tool_diameter_blocked");
+            let message = d["message"].as_str().expect("message");
+            assert!(
+                message.contains("ingest_suspected_drill@more.drl:0"),
+                "{message}"
+            );
+        }
+    }
+
+    // 没有孔而格式未声明的钻孔文件不遮住真正漏读的文件
+    let dir = scratch();
+    let inputs = [
+        write(dir.path(), "l1.gbr", &copper(&passes)),
+        write(dir.path(), "empty.drl", "M48\nT1C0.300\n%\nM30\n"),
+        write(dir.path(), "more.drl", "not a drill file"),
+    ];
+    let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+    assert_eq!(entry(&out)["verdict"], "blocked", "{out}");
+    let named = out["diagnostics"].as_array().expect("diagnostics");
+    assert!(
+        named.iter().any(|d| {
+            d["code"] == "audit_hole_tool_diameter_blocked" && d["spans"][0]["path"] == "more.drl"
+        }),
+        "{out}"
+    );
+}
+
+/// Gerber 钻孔层的槽里有一个已读到的圆孔：槽可能漏读，不给 pass；Excellon 有同一条槽时照常。
+#[test]
+fn slot_over_read_hole_never_passes() {
+    let milling = "%TF.FileFunction,Plated,1,2,PTH,Route*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
+                   %ADD10C,0.3*%\nD10*\nX-300000Y0D02*\nX300000Y0D01*\nM02*\n";
+    for (body, verdict) in [
+        ("X0.0Y0.0\n", "uncertain"),
+        ("X0.0Y0.0\nX-0.3Y0.0G85X0.3Y0.0\n", "pass"),
+    ] {
+        let dir = scratch();
+        let inputs = [
+            write(dir.path(), "l1.gbr", &copper(&trace(5_000_000))),
+            write(dir.path(), "holes.drl", &excellon(VIA_DRILL, "0.300", body)),
+            write(dir.path(), "milling.gbr", milling),
+        ];
+        let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+        assert_eq!(entry(&out)["verdict"], verdict, "{out}");
+        let named = diagnostics(&out).iter().any(|d| {
+            d["code"] == "ingest_suspected_drill" && d["spans"][0]["path"] == "milling.gbr"
+        });
+        assert_eq!(named, verdict == "uncertain", "{out}");
+    }
+}
+
+/// 可能漏读钻孔（含直径未知而跳过的孔），而已读到的孔（NPTH）都没有阈值：漏读的孔可能属于有阈值的类别，blocked 并
+/// 点名文件。没有漏读线索，或 profile 对该层的任何孔都没有阈值时仍为 not_applicable。
+#[test]
+fn missing_holes_block_when_read_holes_have_no_threshold() {
+    let npth = excellon("NonPlated,NPTH,ComponentDrill", "0.300", "X0.0Y0.0\n");
+    let cut = npth.replace("M30\n", "");
+    let mixed = npth
+        .replace(
+            "%\n",
+            "; #@! TA.AperFunction,Plated,PTH,ViaDrill\nT2C0.300\n%\n",
+        )
+        .replace("M30\n", "T2\nX1.0Y0.0\nM30\n");
+    let rou = "%\nG90\nT01\nG00X030000Y030000\nM15\nG01X040000Y030000\nM16\nM30\n";
+    let bare = rou.replace("T01\n", "");
+    let plated = Some(r#"{"hole_class":["via","pth"]}"#);
+    let inner = Some(r#"{"layer_position":"inner","hole_class":["via","pth"]}"#);
+    let any_npth = Some(r#"{"hole_class":"npth"}"#);
+    let lost = Some(("more.drl", "not a drill file"));
+    let (rou, bare) = (Some(("s.rou", rou)), Some(("s.rou", bare.as_str())));
+    let (na, block) = ("not_applicable", "blocked");
+    // 每行：hole_to_copper 规则的条件、已读到的钻孔、另一个文件、外层与内层的判定、点名的上游诊断
+    for (when, drill, other, outer, inr, cause) in [
+        (plated, &npth, None, na, na, ""),
+        (
+            plated,
+            &npth,
+            lost,
+            block,
+            block,
+            "ingest_suspected_drill@more.drl",
+        ),
+        (
+            plated,
+            &cut,
+            None,
+            block,
+            block,
+            "excellon_end_missing@holes.drl",
+        ),
+        (
+            plated,
+            &npth,
+            rou,
+            block,
+            block,
+            "excellon_tool_undefined@s.rou",
+        ),
+        (
+            plated,
+            &npth,
+            bare,
+            block,
+            block,
+            "excellon_tool_change_missing@s.rou",
+        ),
+        (
+            inner,
+            &npth,
+            lost,
+            na,
+            block,
+            "ingest_suspected_drill@more.drl",
+        ),
+        (None, &npth, lost, na, na, ""),
+        // 有一个孔有阈值就照常比较
+        (plated, &mixed, lost, "uncertain", "uncertain", ""),
+        (any_npth, &npth, lost, "uncertain", "uncertain", ""),
+    ] {
+        let dir = scratch();
+        let l1 = copper(&trace(5_000_000));
+        let l2 = l1.replace("Copper,L1,Top", "Copper,L2,Inr");
+        let l3 = l1.replace("Copper,L1,Top", "Copper,L3,Bot");
+        let mut inputs = vec![
+            write(dir.path(), "l1.gbr", &l1),
+            write(dir.path(), "l2.gbr", &l2),
+            write(dir.path(), "l3.gbr", &l3),
+            write(dir.path(), "holes.drl", drill),
+        ];
+        inputs.extend(other.map(|(name, text)| write(dir.path(), name, text)));
+        let rule = when.map_or_else(
+            || r#"{"check":"copper_spacing","threshold":"0.1mm"}"#.to_owned(),
+            |w| format!(r#"{{"check":"hole_to_copper","when":{w},"threshold":"0.2mm"}}"#),
+        );
+        let profile = write(
+            dir.path(),
+            "profile.json",
+            &format!(r#"{{"profile_schema":1,"id":"t","name":"t","sources":[],"rules":[{rule}]}}"#),
+        );
+        let out = parse(&audit_text(&inputs, &profile));
+        let checks = out["data"]["checks"].as_array().expect("checks");
+        let verdicts: Vec<&Value> = checks.iter().map(|c| &c["verdict"]).collect();
+        // profile 没有 hole_to_copper 规则时只有一个板级结果
+        let expected = when.map_or(vec![na], |_| vec![outer, inr, outer]);
+        assert_eq!(verdicts, expected, "{when:?} {other:?}: {out}");
+        let blocked = [("l1.gbr", outer), ("l2.gbr", inr), ("l3.gbr", outer)]
+            .into_iter()
+            .filter(|(_, v)| *v == "blocked")
+            .map(|(path, _)| format!("layer:{path}/audit/hole_to_copper"))
+            .collect::<Vec<_>>();
+        assert_eq!(out["status"] == "blocked", !blocked.is_empty(), "{out}");
+        for c in checks.iter().filter(|c| c["verdict"] == na) {
+            assert_eq!(c["reasons"], serde_json::json!(["threshold_not_provided"]));
+        }
+        let named: Vec<&Value> = diagnostics(&out)
+            .iter()
+            .filter(|d| {
+                d["code"] == "audit_hole_tool_diameter_blocked"
+                    && d["affected_outputs"] != serde_json::json!([])
+            })
+            .collect();
+        assert_eq!(named.len(), usize::from(!cause.is_empty()), "{out}");
+        if let Some((_, path)) = cause.split_once('@') {
+            assert_eq!(named[0]["spans"][0]["path"], path, "{out}");
+            assert_eq!(
+                named[0]["affected_outputs"],
+                serde_json::json!(blocked),
+                "{out}"
+            );
+            let message = named[0]["message"].as_str().expect("message");
+            assert!(message.contains(&format!("{cause}:")), "{message}");
+            assert!(
+                message.starts_with("the profile has no threshold for the holes that were read"),
+                "{message}"
+            );
+        }
+    }
 }
 
 #[test]

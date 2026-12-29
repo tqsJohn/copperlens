@@ -35,9 +35,7 @@ use copperlens_geom::expand::{Exposure, Item, Shape};
 use copperlens_geom::index::ItemIndex;
 use copperlens_geom::spacing::{scale, scaled, shift, Deviations, Poly, P};
 use copperlens_model::board::{BoardModel, LayerContent};
-use copperlens_model::diag::{
-    CommonCode, DiagCode, DiagId, Diagnostic, ExcellonCode, IngestCode, MeasureCode, ResolveArg,
-};
+use copperlens_model::diag::{CommonCode, DiagId, Diagnostic, MeasureCode, ResolveArg};
 use copperlens_model::drill::{DrillDoc, Plating};
 use copperlens_model::graphics::{BBox, GraphicsStream, Polarity, SrcPos};
 use copperlens_model::interval::BoundKind;
@@ -50,6 +48,7 @@ use super::area::file_start;
 use super::config::D_EMP_NM;
 use super::width::draw_positions;
 use super::{id_list, Candidate, Length, MeasureValue, MinTracker, NotApplicable};
+use crate::load::gap_ids;
 
 /// annular_ring 的输出路径。
 pub(super) const OUTPUT: &str = "board:board/annular_ring";
@@ -263,18 +262,7 @@ fn drills_blocked(
         if reported.contains(&path) {
             continue;
         }
-        // 孔数不可信的其他原因都阻断孔位，已在上面报过
-        let ids: Vec<DiagId> = upstream
-            .iter()
-            .filter(|d| {
-                matches!(
-                    d.code,
-                    DiagCode::Ingest(IngestCode::SuspectedDrill)
-                        | DiagCode::Excellon(ExcellonCode::SlotUnsupported)
-                ) && d.spans.iter().any(|s| s.path == path)
-            })
-            .map(|d| d.id.clone())
-            .collect();
+        let ids = gap_ids(upstream, path);
         diags.push(
             Diagnostic::new(
                 MeasureCode::LayerGeometryBlocked,

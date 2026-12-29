@@ -7,6 +7,7 @@ use copperlens_model::board::{BoardLayer, BoardModel, LayerContent};
 use copperlens_model::diag::{DiagId, Diagnostic};
 use copperlens_model::drill::DrillDoc;
 use copperlens_model::graphics::{BBox, GerberDoc, GraphicsStream, Polarity};
+use copperlens_model::layer::LayerRole;
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
 use copperlens_model::source::Span;
@@ -14,7 +15,7 @@ use serde::Serialize;
 
 use super::{Filter, SkippedLayer, X2Unavailable};
 use crate::inspect::pii::Redactor;
-use crate::load::{expand_one, hole_bbox, slot_bbox, tool_label, BBoxJson};
+use crate::load::{expand_one, gap_ids, hole_bbox, slot_bbox, tool_label, BBoxJson};
 use crate::x2::{
     aper_function, component_refs, drill_attrs, effective_attrs, has_object_x2, net_values,
     pad_key, redacted, xnc_aper_function, xnc_plating, AttrMap, EffectiveAttrs,
@@ -175,6 +176,30 @@ pub(super) fn collect_rows(
         }
     }
     page
+}
+
+/// 过滤条件可能选中钻孔行时，把可能漏读钻孔的文件列入 skipped。
+pub(super) fn list_unread_drills(
+    page: &mut Page,
+    board: &BoardModel,
+    diagnostics: &[Diagnostic],
+    filter: &Filter,
+) {
+    let no_drill_rows = !filter.aperture.is_empty()
+        || filter.needs_object_x2()
+        || !(filter.role.is_empty() || filter.role.contains(&LayerRole::Drill));
+    if no_drill_rows {
+        return;
+    }
+    for path in board.unread_drills() {
+        let selected = filter.layer.is_empty() || filter.layer.contains(path);
+        if selected && page.skipped.iter().all(|s| s.path != path) {
+            page.skipped.push(SkippedLayer {
+                path: path.to_owned(),
+                blocked_by: gap_ids(diagnostics, path),
+            });
+        }
+    }
 }
 
 fn selects_layer(filter: &Filter, layer: &BoardLayer) -> bool {

@@ -59,8 +59,8 @@ use copperlens_model::result::ResultValue;
 use copperlens_model::source::{FileOverride, FormatKind, Provenance, Source, Span};
 use copperlens_naming::allegro::{states_copper, MIXED_OUTLINE_RULE};
 use copperlens_naming::{
-    classify, diptrace, eagle, mechanical_layer, names_non_copper, outline_fallback, NamingMatch,
-    Strength,
+    classify, diptrace, eagle, gerber_drill, mechanical_layer, names_non_copper, outline_fallback,
+    NamingMatch, Strength,
 };
 
 /// 消歧参数名。
@@ -575,11 +575,12 @@ fn override_claims(
     claims
 }
 
-/// 文件名规则：Drill 规则只用于 Excellon，其余规则只用于 Gerber。
+/// 文件名规则：Drill 规则只用于 Excellon，其余规则与 [`gerber_drill`] 只用于 Gerber。
 /// 文件头已说明是 DipTrace 的 G<n> 时不用其中的内层铜声明：扩展名与主干都由用户填写，内层序号只由整包判断
 /// （[`number_inner_layers`]）。文件名表明其他用途时仍按优先级处理。
 fn naming_claims(input: &IdentifyInput) -> Vec<RoleClaim> {
     let by_diptrace = input.claims.iter().any(|c| is_by_rule(c, DIPTRACE_INNER));
+    let gerber_drill = gerber_drill(&input.path).filter(|_| input.format == FormatKind::Gerber);
     classify(&input.path)
         .into_iter()
         .filter(|found| !(by_diptrace && found.role == LayerRole::CopperInner))
@@ -588,6 +589,7 @@ fn naming_claims(input: &IdentifyInput) -> Vec<RoleClaim> {
             FormatKind::Gerber => found.role != LayerRole::Drill,
             FormatKind::GbrJob => false,
         })
+        .chain(gerber_drill)
         .map(naming_claim)
         .collect()
 }

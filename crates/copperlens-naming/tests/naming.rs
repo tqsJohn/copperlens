@@ -9,8 +9,9 @@ use copperlens_naming::allegro::{
     states_copper,
 };
 use copperlens_naming::{
-    board_outline, classify, classify_header, diptrace, eagle, mechanical_layer, names_dielectric,
-    names_non_copper, outline_fallback, HeaderMatch, NamingMatch, Strength, Vendor,
+    board_outline, classify, classify_header, diptrace, eagle, gerber_drill, mechanical_layer,
+    names_dielectric, names_non_copper, outline_fallback, HeaderMatch, NamingMatch, Strength,
+    Vendor,
 };
 
 fn found(
@@ -1439,6 +1440,68 @@ fn designspark_board_outline_name() {
     assert_eq!(hit(name, &["other", generator]), None);
     // 只是候选：不进入文件头规则的结论
     assert_eq!(classify_header(name, &header(&[generator])), None);
+}
+
+#[test]
+fn designspark_drill_data_name() {
+    let generator = "DesignSpark PCB Gerber Version 0.0 Build 0000";
+    let hit = |name: &str, comments: &[&str]| classify_header(name, &header(comments));
+    for name in [
+        "X - Gerber Drill Data - [Through Hole].gbr",
+        "dir/x - gerber drill data - [Top-Inner 1].gbr",
+        "X - Gerber Drill Data - [Through Hole].DRL",
+    ] {
+        let Some(HeaderMatch::Found { found, pos }) = hit(name, &[generator]) else {
+            panic!("{name}");
+        };
+        assert_eq!(pos.line, 1, "{name}");
+        assert_eq!(found.vendor, Vendor::DesignSpark, "{name}");
+        assert_eq!(found.rule, "Gerber Drill Data", "{name}");
+        assert_eq!(found.role, LayerRole::Drill, "{name}");
+        assert_eq!((found.plating, found.strength), (None, Strength::Weak));
+    }
+    for name in [
+        "X - Drill Ident Drawing - [Through Hole].gbr",
+        "X - Gerber Drill Data.gbr",
+        "Gerber Drill Data - Top - x.gbr",
+        "X - Old Gerber Drill Data - [Through Hole].gbr",
+    ] {
+        assert_eq!(hit(name, &[generator]), None, "{name}");
+    }
+    let name = "X - Gerber Drill Data - [Through Hole].gbr";
+    assert_eq!(hit(name, &["other"]), None);
+}
+
+#[test]
+fn altium_x2_drill_names() {
+    let drill = |rule, plating| NamingMatch {
+        plating: Some(plating),
+        ..altium(rule, LayerRole::Drill, None)
+    };
+    for (name, expected) in [
+        ("a_b_PTH_Drill.gbr", drill("PTH_Drill", Plating::Plated)),
+        ("board_pth_drill.GBR", drill("PTH_Drill", Plating::Plated)),
+        (
+            "board_npth_drill.gbr",
+            drill("NPTH_Drill", Plating::NonPlated),
+        ),
+        ("PTH_Drill.gbr", drill("PTH_Drill", Plating::Plated)),
+    ] {
+        assert_eq!(gerber_drill(name), Some(expected), "{name}");
+        assert_eq!(classify(name), [], "{name}");
+    }
+    for name in [
+        "board_pth_drill_map.gbr",
+        "board_drillmap_1.gbr",
+        "Gerber_DrillDrawingLayer.gbr",
+        "board_xpth_drill.gbr",
+        "board-PTH_drill.gbr",
+        "pth_drill.txt.pdf",
+        "drill.gbr",
+        "board_PTH_Drill.drl",
+    ] {
+        assert_eq!(gerber_drill(name), None, "{name}");
+    }
 }
 
 fn found_designspark() -> NamingMatch {

@@ -378,8 +378,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   \"*\" segment that matches exactly one path segment; the fields actually \
                   blocked are those that are null in data. holes.counts_trusted is false when \
                   holes may be missing from the counts: an Excellon file has lines that cannot be \
-                  counted, or a drill file is not read (ingest_suspected_drill); measure then \
-                  blocks annular_ring. holes.total_slots is g85_slots plus routed_slots.",
+                  counted or no M30, or a drill file is not read (ingest_suspected_drill); \
+                  measure then blocks annular_ring. holes.total_slots is g85_slots plus routed_slots.",
         args: &[
             INPUTS,
             EXCELLON_FORMAT,
@@ -403,7 +403,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         summary: "List the graphical objects of a fabrication package (Gerber flashes, draws, \
                   arcs, regions; drill hits and slots) as rows, filtered by layer, role, \
                   bounding box, aperture and tool, and by X2 net, component, pin and aperture \
-                  function, with cursor pagination.",
+                  function, with cursor pagination. Files whose holes may be missing are listed in \
+                  skipped_layers.",
         args: &[
             INPUTS,
             flag(
@@ -586,7 +587,10 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   edge, solder mask bridges, silkscreen over pads and acid traps. Each finding \
                   compares the measured interval with the threshold and is pass, fail, \
                   uncertain, blocked or not_applicable; uncertain and blocked results carry \
-                  their reasons and diagnostics.",
+                  their reasons and diagnostics. hole_to_copper never passes when holes may be \
+                  missing (coverage_loss holes_may_be_missing; fails are kept) and is blocked \
+                  when holes may be missing and none was read, or the profile has thresholds \
+                  only for hole classes that were not read.",
         args: &[
             INPUTS,
             PROFILE,
@@ -623,7 +627,8 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
                   override arguments name files the same way (old:<path>=<value>). Each revision \
                   is expanded under its own package-level work budget, an explicit exception for \
                   diff only to the one-budget-per-command rule; the copper XOR stage is budgeted \
-                  separately before any allocation.",
+                  separately before any allocation. When either revision may be missing holes, no \
+                  drill pool is compared.",
         args: &[
             ArgSpec {
                 required: true,

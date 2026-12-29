@@ -2297,7 +2297,21 @@ fn end_missing_warning() {
     let diag = only(&diags, "excellon_end_missing");
     assert_eq!(diag.severity, Severity::Warning);
     assert_eq!(usize_of(diag.spans[0].byte_start), file.bytes.len());
+    // 已读到的孔位照常给出，只是孔数不可信；没有孔、没有刀具的文件也一样
     assert_eq!(points(&doc), [pt(1_000_000, 1_000_000)]);
+    assert!(!doc.counts_trusted);
+    for (text, trusted) in [
+        ("M48\nMETRIC\nT1C0.800\n%\n", false),
+        ("M48\nMETRIC\n%\n", false),
+        ("M48\nMETRIC\nT1C0.800\n%\nM30\n", true),
+        (
+            "M48\nMETRIC\nT1C0.800\n%\nT1\nX1.0Y1.0\nM30\n; note\n",
+            true,
+        ),
+    ] {
+        let (doc, _) = run(&source("end.drl", text.as_bytes()), &[]);
+        assert_eq!(doc.counts_trusted, trusted, "{text:?}");
+    }
 }
 
 #[test]

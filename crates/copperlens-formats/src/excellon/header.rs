@@ -56,6 +56,8 @@ pub(super) struct Scan<'a> {
     pub sections: Vec<u32>,
     /// 分段归属的守卫不成立时按顺序归属的候选（只附在 excellon_tool_change_missing 上）。
     pub section_candidate: Option<Candidate>,
+    /// 有 M30；没有时文件可能被截断，孔数不可信。
+    pub ended: bool,
     /// 扫描阶段的诊断：incremental_mode、unknown_command、end_missing、object_attribute_ignored。
     pub diags: Vec<Diagnostic>,
 }
@@ -85,6 +87,7 @@ pub(super) fn scan<'a>(lines: &[Line<'a>], path: &str, eof: SrcPos) -> Scan<'a> 
             holesizes: Vec::new(),
             sections: Vec::new(),
             section_candidate: None,
+            ended: false,
             diags: Vec::new(),
         },
         aper_plating: None,
@@ -506,11 +509,12 @@ impl<'a> Scanner<'a, '_> {
                     .with_span(pos.to_span(path)),
             );
         }
-        if self.section != Section::Ended {
+        self.out.ended = self.section == Section::Ended;
+        if !self.out.ended {
             self.out.diags.push(
                 Diagnostic::new(
                     ExcellonCode::EndMissing,
-                    "file ends without M30; it may be truncated",
+                    "file ends without M30; it may be truncated and holes may be missing from the hole counts",
                 )
                 .with_span(eof.to_span(path)),
             );

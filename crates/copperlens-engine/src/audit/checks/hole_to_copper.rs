@@ -2,10 +2,11 @@
 //!
 //! 逐铜层（scope = 层，path 字节序）× 每个孔：孔壁到非本孔铜岛的最小距离区间，与孔类别对应的阈值比较。
 //!
-//! - 孔取自全部 Excellon 文件（hits 与 slots）。任一文件的格式 / 孔位 / 槽孔 Blocked，或被使用的
-//!   tool 不在表中 / 直径 Blocked 时，每个这样的文件一条 audit_hole_tool_diameter_blocked，全部铜层
-//!   scope 为 blocked（不跳过未知孔）；消息中的上游诊断 id 与缺失 tool 列表按 DIAG_OUTPUTS_LISTED_MAX
-//!   封顶；
+//! - 孔取自全部 Excellon 文件（hits 与 slots）。文件的格式 / 孔位 / 槽孔 Blocked，或有孔的 tool 不在表中 /
+//!   直径 Blocked 时，每个这样的文件一条 audit_hole_tool_diameter_blocked；消息中的上游诊断 id 与缺失 tool
+//!   列表按 DIAG_OUTPUTS_LISTED_MAX 封顶。整包有直径已知的孔时只跳过直径未知的孔（例如 Allegro .rou 的槽，
+//!   没有刀径或没有选刀，给出格式也不能比较），按可能漏读处理（见下）；孔位未知而给出格式后可能有直径的文件，或
+//!   整包没有直径已知的孔时，全部铜层 scope 为 blocked；
 //! - 孔类别只来自 Excellon `TA.AperFunction` 的功能字段与镀铜属性（[`class_set`]），不按孔径推测；
 //!   类别部分已知时对候选类别逐一取阈值并合并（ambiguity 加 `hole_class_undeclared`），交 judge 做集合
 //!   比较，不取最严；
@@ -33,6 +34,9 @@
 //!   "pad_hole"，取最大的 rmax），上界为 0 时判 fail，否则 uncertain；
 //! - 底片混有板框等其他内容的铜层（[`is_mixed_copper_film`]）不给 pass，改为 uncertain，fail 保留：这些线
 //!   可能把近处的铜与孔的焊盘连成一块，使它不参与比较；NPTH 铜环实体的判定不变；
+//! - 可能漏读钻孔（`BoardModel::drill_gaps`，以及直径未知而跳过的孔）时同样不给 pass：已读到的孔的 fail 不受别的孔
+//!   影响，保留；一个孔也没有读到时全部铜层 blocked，不给 no_measured_holes；已读到的孔在某铜层都没有阈值，而
+//!   profile 对该层的某类孔有阈值时，该层 blocked，不给 threshold_not_provided；
 //! - 工作量按每层 SPACING_PAIR_EVAL_MAX 封顶（分岛与孔扫描合计，先计数后求值），超限该层 blocked
 //!   （measure_work_budget_exceeded），不输出部分列表。
 
@@ -47,9 +51,11 @@ use copperlens_geom::spacing::{
     Core, Deviations, HoleOwnership as Ownership, Overflow, PossibleScan, Prim, Seg, UNBOUNDED2,
 };
 use copperlens_model::attrs::AttrSetId;
-use copperlens_model::diag::{AuditCode, DiagId, Diagnostic, ResolveArg, DIAG_OUTPUTS_LISTED_MAX};
+use copperlens_model::diag::{
+    AuditCode, DiagCode, DiagId, Diagnostic, ExcellonCode, ResolveArg, DIAG_OUTPUTS_LISTED_MAX,
+};
 use copperlens_model::drill::{DrillDoc, DrillFunction, Plating, SlotPath};
-use copperlens_model::graphics::{BBox, Polarity, Segment, SrcPos};
+use copperlens_model::graphics::{BBox, Polarity, SrcPos};
 use copperlens_model::interval::BoundKind;
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
@@ -64,19 +70,22 @@ use crate::audit::judge::{
     judge, Comparator, MeasuredInterval, Rational, RuleSeverity, Threshold, ThresholdCandidate,
     ThresholdSet, Unit, THRESHOLD_NOT_PROVIDED,
 };
-use crate::audit::prepare::{layer_output, LayerGeometry, PreparedLayer};
+use crate::audit::prepare::{layer_output, LayerGeometry, PreparedLayer, PreparedPackage};
 use crate::audit::profile::Allowance;
 use crate::audit::threshold_spacing::{
     evidence_at, overflow_diag, pair_budget_diag, push_entity, radius_nm, shape_slack, EntityMeta,
     BOOLEAN_HIDDEN_MERGE_POSSIBLE,
 };
-use crate::load::{is_mixed_copper_film, synthetic_kind};
+use crate::load::{gap_ids, is_mixed_copper_film, slot_shapes, synthetic_kind};
 use crate::measure::area::file_start;
 use crate::measure::config::{D_EMP_NM, SPACING_PAIR_EVAL_MAX};
 use crate::measure::uncertain::NON_COPPER_CONTENT_ON_FILM;
-use crate::measure::{Candidate, MinTracker};
+use crate::measure::{id_list, Candidate, MinTracker};
 
 const CHECK: AuditCheck = AuditCheck::HoleToCopper;
+
+/// 可能漏读钻孔时 scope 的 coverage_loss。
+const HOLES_MAY_BE_MISSING: &str = "holes_may_be_missing";
 
 /// 孔类别不唯一（候选类别逐一取阈值后合并）时 ThresholdSet 的 ambiguity。
 const HOLE_CLASS_UNDECLARED: &str = "hole_class_undeclared";
@@ -178,6 +187,8 @@ struct Hole<'a> {
 struct HoleTable<'a> {
     holes: Vec<Hole<'a>>,
     prims: Vec<Prim>,
+    /// 可能漏读钻孔（`BoardModel::drill_gaps`）或跳过了直径未知的孔的文件。
+    missing: Vec<&'a str>,
 }
 
 /// hole_to_copper 检查：返回各 scope 的结果，阻断与覆盖缺失的诊断推入 ctx.diags。
@@ -203,7 +214,8 @@ fn run_with(ctx: &mut CheckCtx<'_, '_>, pair_max: u64) -> Vec<ScopeReport> {
         .flat_map(|(_, doc)| doc.counts.values())
         .map(|c| c.hits.saturating_add(c.slots))
         .fold(0, u64::saturating_add);
-    if holes == 0 {
+    let gaps = pkg.board.drill_gaps();
+    if holes == 0 && gaps.is_empty() {
         return board("no_measured_holes");
     }
 
@@ -211,7 +223,7 @@ fn run_with(ctx: &mut CheckCtx<'_, '_>, pair_max: u64) -> Vec<ScopeReport> {
         scope: Scope::Layer(layer.path.to_owned()),
         result,
     };
-    if drills_blocked(ctx) {
+    if drills_blocked(ctx, if holes == 0 { &gaps } else { &[] }) {
         return pkg
             .copper
             .iter()
@@ -233,18 +245,29 @@ fn run_with(ctx: &mut CheckCtx<'_, '_>, pair_max: u64) -> Vec<ScopeReport> {
                 .collect();
         }
     };
-    pkg.copper
+    let mut uncompared = Vec::new();
+    let reports = pkg
+        .copper
         .iter()
-        .map(|layer| scope(ctx, layer, &table, pair_max))
-        .collect()
+        .map(|layer| scope(ctx, layer, &table, pair_max, &mut uncompared))
+        .collect();
+    if !uncompared.is_empty() {
+        for path in &table.missing {
+            let reason = "the profile has no threshold for the holes that were read";
+            let d = missing_holes(pkg, path, reason).blocking(uncompared.iter().cloned());
+            ctx.diags.push(d);
+        }
+    }
+    reports
 }
 
 // ---------------------------------------------------------------------------
 // 钻孔可用性与孔表
 
 /// 格式 / 孔位 / 槽孔 Blocked，或被使用的 tool 不在表中 / 直径 Blocked 的文件各出一条
-/// audit_hole_tool_diameter_blocked（阻断全部非 Blocked 铜层的 hole_to_copper）；有任一时返回 true。
-fn drills_blocked(ctx: &mut CheckCtx<'_, '_>) -> bool {
+/// audit_hole_tool_diameter_blocked，阻断全部非 Blocked 铜层的 hole_to_copper；整包有直径已知的孔时，只跳过直径
+/// 未知的孔的文件不阻断。gaps 为一个孔也没有读到时可能漏读钻孔的文件，同样各出一条。有任一阻断时返回 true。
+fn drills_blocked(ctx: &mut CheckCtx<'_, '_>, gaps: &[&str]) -> bool {
     let pkg = ctx.pkg;
     let outputs: Vec<String> = pkg
         .copper
@@ -252,21 +275,104 @@ fn drills_blocked(ctx: &mut CheckCtx<'_, '_>) -> bool {
         .filter(|l| !matches!(l.geometry, LayerGeometry::Blocked))
         .map(|l| layer_output(l.path, CHECK))
         .collect();
-    let mut blocked = false;
+    let sized = pkg.drills.iter().any(|(_, doc)| has_sized_hole(doc));
+    let mut reported: Vec<&str> = Vec::new();
     for &(path, doc) in &pkg.drills {
-        let Some(d) = file_blocked(path, doc, pkg.upstream) else {
+        let skip = sized && (is_located(doc) || is_unsized(doc, pkg.upstream));
+        let Some(mut d) = file_blocked(path, doc, pkg.upstream, skip) else {
             continue;
         };
-        blocked = true;
+        if !skip {
+            reported.push(path);
+            d = d.blocking(outputs.iter().cloned());
+        }
         if !outputs.is_empty() {
+            ctx.diags.push(d);
+        }
+    }
+    for &path in gaps {
+        if reported.contains(&path) {
+            continue;
+        }
+        reported.push(path);
+        if !outputs.is_empty() {
+            let d = missing_holes(pkg, path, "no hole was read");
             ctx.diags.push(d.blocking(outputs.iter().cloned()));
         }
     }
-    blocked
+    !reported.is_empty()
 }
 
-/// 一个钻孔文件的阻断诊断（不含 affected_outputs）；孔全部可用时为 None。
-fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<Diagnostic> {
+/// 已读到的孔不足以给出结论，而 path 可能漏读钻孔的诊断（不含 affected_outputs）；原因为 [`gap_ids`] 与孔的直径未知。
+fn missing_holes(pkg: &PreparedPackage<'_>, path: &str, reason: &str) -> Diagnostic {
+    let mut ids = gap_ids(pkg.upstream, path);
+    let doc = pkg.drills.iter().find(|(p, _)| *p == path);
+    let unsized_ids = doc
+        .into_iter()
+        .flat_map(|(_, doc)| used_diameters(doc).flatten().filter_map(blocked_ids))
+        .flatten();
+    for id in unsized_ids {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    Diagnostic::new(
+        AuditCode::HoleToolDiameterBlocked,
+        format!(
+            "{reason} and holes of {path} may be missing (see {}); hole_to_copper is not computed",
+            id_list(&ids)
+        ),
+    )
+    .with_span(file_start(path))
+}
+
+/// 有孔或槽的 tool 的直径；tool 不在表中时为 None。
+fn used_diameters(doc: &DrillDoc) -> impl Iterator<Item = Option<&ResultValue<Nm>>> {
+    doc.counts
+        .iter()
+        .filter(|(_, c)| c.hits > 0 || c.slots > 0)
+        .map(|(tool, _)| doc.tools.get(tool).map(|t| &t.diameter))
+}
+
+/// 有直径已知的孔或槽。
+fn has_sized_hole(doc: &DrillDoc) -> bool {
+    used_diameters(doc).any(|d| d.is_some_and(|d| d.known().is_some()))
+}
+
+/// 格式、孔位与槽孔都已知（tool 直径不一定）。
+fn is_located(doc: &DrillDoc) -> bool {
+    doc.format.known().is_some() && doc.hits.known().is_some() && doc.slots.known().is_some()
+}
+
+/// 有没有选刀的孔或槽：不属于任何 tool，不在 counts 中。
+fn has_toolless_hole(doc: &DrillDoc, upstream: &[Diagnostic]) -> bool {
+    let missing = DiagCode::Excellon(ExcellonCode::ToolChangeMissing);
+    blocked_ids(&doc.hits).is_some_and(|ids| {
+        upstream
+            .iter()
+            .any(|d| d.code == missing && ids.contains(&d.id))
+    })
+}
+
+/// 有孔或槽，它们的直径都未知（没有选刀的也算），而且不只是因为格式未知：给出格式也不能比较。
+fn is_unsized(doc: &DrillDoc, upstream: &[Diagnostic]) -> bool {
+    let format = blocked_ids(&doc.format).map_or(&[][..], Vec::as_slice);
+    let mut used = used_diameters(doc).peekable();
+    (used.peek().is_some() || has_toolless_hole(doc, upstream))
+        && used.all(|d| match d {
+            None => true,
+            Some(ResultValue::Known(_)) => false,
+            Some(ResultValue::Blocked(ids)) => ids.iter().any(|id| !format.contains(id)),
+        })
+}
+
+/// 一个钻孔文件的阻断诊断（不含 affected_outputs）；孔全部可用时为 None。skip 时只跳过直径未知的孔。
+fn file_blocked(
+    path: &str,
+    doc: &DrillDoc,
+    upstream: &[Diagnostic],
+    skip: bool,
+) -> Option<Diagnostic> {
     let mut ids: BTreeSet<DiagId> = BTreeSet::new();
     let mut whole_file = false;
     for value in [
@@ -289,6 +395,10 @@ fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<D
             .values()
             .map(|c| c.hits.saturating_add(c.slots))
             .fold(0, u64::saturating_add);
+        if skip {
+            let diameters = used_diameters(doc).flatten().filter_map(blocked_ids);
+            ids.extend(diameters.flatten().cloned());
+        }
     } else {
         let hits = doc
             .hits
@@ -331,10 +441,21 @@ fn file_blocked(path: &str, doc: &DrillDoc, upstream: &[Diagnostic]) -> Option<D
         ));
     }
     let span = first.map_or_else(|| file_start(path), |pos| pos.to_span(path));
+    let effect = if skip {
+        "they are not compared and no layer passes"
+    } else {
+        "hole_to_copper is not computed"
+    };
+    // 跳过的孔都没有选刀时 counts 中没有它们的数目
+    let holes = if skip && holes == 0 {
+        "the".to_owned()
+    } else {
+        holes.to_string()
+    };
     let mut d = Diagnostic::new(
         AuditCode::HoleToolDiameterBlocked,
         format!(
-            "{holes} hole(s) in {path} have no determined position or tool diameter ({}); hole_to_copper is not computed",
+            "{holes} hole(s) in {path} have no determined position or tool diameter ({}); {effect}",
             reasons.join("; ")
         ),
     )
@@ -373,16 +494,19 @@ fn blocked_ids<T>(value: &ResultValue<T>) -> Option<&Vec<DiagId>> {
     }
 }
 
-/// 全部孔（调用前 [`drills_blocked`] 已确认孔位与 tool 直径可用）与孔核心；功能 / 镀铜未知的 Info 诊断
-/// 推入 ctx.diags。
+/// 全部直径已知的孔（孔位不可用而不能跳过的文件已由 [`drills_blocked`] 阻断）与孔核心；功能 / 镀铜未知的 Info
+/// 诊断推入 ctx.diags。
 fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow> {
     let pkg = ctx.pkg;
     let profile_allowance = ctx.profile.pth_drill_allowance.as_ref();
+    let mut missing = pkg.board.drill_gaps();
     let mut holes = Vec::new();
     let mut items = Vec::new();
     // items[k] 所属的孔
     let mut owner = Vec::new();
     for (file, &(path, doc)) in pkg.drills.iter().enumerate() {
+        // 跳过的孔已由 drills_blocked 报过
+        let mut skipped = !is_located(doc);
         let (mut function_unknown, mut plating_unknown) = (0u64, 0u64);
         let hits = doc.hits.known().into_iter().flatten();
         let slots = doc.slots.known().into_iter().flatten();
@@ -390,8 +514,14 @@ fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow>
             .map(|h| (h.tool, h.pos, h.at, None))
             .chain(slots.map(|s| (s.tool, s.pos, slot_start(&s.path), Some(&s.path))));
         for (index, (tool, pos, center, slot)) in entries.enumerate() {
-            let tool = ovf(doc.tools.get(&tool))?;
-            let diameter = *ovf(tool.diameter.known())?;
+            let sized = doc
+                .tools
+                .get(&tool)
+                .and_then(|t| t.diameter.known().map(|&d| (t, d)));
+            let Some((tool, diameter)) = sized else {
+                skipped = true;
+                continue;
+            };
             let plating = tool.plating.value;
             let classes = class_set(plating, tool.function);
             match (plating, tool.function) {
@@ -421,6 +551,9 @@ fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow>
                 round: slot.is_none(),
                 centerline: None,
             });
+        }
+        if skipped && !missing.contains(&path) {
+            missing.push(path);
         }
         if function_unknown > 0 {
             ctx.diags.push(
@@ -462,7 +595,11 @@ fn hole_table<'a>(ctx: &mut CheckCtx<'_, 'a>) -> Result<HoleTable<'a>, Overflow>
     for hole in &mut holes {
         hole.centerline = centerline(hole, &prims)?;
     }
-    Ok(HoleTable { holes, prims })
+    Ok(HoleTable {
+        holes,
+        prims,
+        missing,
+    })
 }
 
 /// 孔中心线：本孔全部基元的核心线段（圆孔为退化段 (c, c)，直线槽 / 纯直线路由为各段，顺序同基元）；任一基元非 analytic（圆弧段）时为 None；没有基元（直径为 0）时圆孔取 [(c, c)]，槽孔为 None。
@@ -493,43 +630,6 @@ fn slot_start(path: &SlotPath) -> Point {
     }
 }
 
-/// 槽孔的形状（与 render 的 slot_shapes 相同）：直线槽一段描边，路由每段一条描边，没有段时为起点的圆。
-fn slot_shapes(path: &SlotPath, width: Nm) -> Vec<Shape> {
-    match path {
-        SlotPath::Line { from, to } => vec![Shape::Stroke {
-            from: *from,
-            to: *to,
-            width,
-        }],
-        SlotPath::Route { start, segments } => {
-            let mut at = *start;
-            let mut shapes = Vec::with_capacity(segments.len());
-            for segment in segments {
-                let (shape, end) = match segment {
-                    Segment::Line { to } => (
-                        Shape::Stroke {
-                            from: at,
-                            to: *to,
-                            width,
-                        },
-                        *to,
-                    ),
-                    Segment::Arc(arc) => (Shape::ArcStroke { arc: *arc, width }, arc.end),
-                };
-                shapes.push(shape);
-                at = end;
-            }
-            if shapes.is_empty() {
-                shapes.push(Shape::Circle {
-                    center: *start,
-                    diameter: width,
-                });
-            }
-            shapes
-        }
-    }
-}
-
 fn hole_item(index: usize, pos: SrcPos, shape: Shape) -> Item {
     Item {
         polarity: Polarity::Dark,
@@ -556,12 +656,14 @@ enum LayerOutcome {
     BudgetExceeded,
 }
 
-/// 一个铜层的结果；pair_max 为求值次数上限。
+/// 一个铜层的结果；pair_max 为求值次数上限。可能漏读钻孔，已读到的孔都没有阈值，而 profile 对该层的某类孔有阈值时
+/// 为 blocked，该层的输出加入 uncompared。
 fn scope(
     ctx: &mut CheckCtx<'_, '_>,
     layer: &PreparedLayer<'_>,
     table: &HoleTable<'_>,
     pair_max: u64,
+    uncompared: &mut Vec<String>,
 ) -> ScopeReport {
     let path = layer.path;
     let report = |result| ScopeReport {
@@ -577,6 +679,15 @@ fn scope(
     };
     let position = layer_position(layer.role);
     let sets = class_thresholds(ctx, position, table);
+    if !table.missing.is_empty()
+        && sets.values().all(|s| s.radius.is_none())
+        && ALL_CLASSES
+            .iter()
+            .any(|&c| radius_nm(&merged_thresholds(ctx, position, &[c])).is_some())
+    {
+        uncompared.push(layer_output(path, CHECK));
+        return report(ScopeResult::Blocked);
+    }
     let copper = Copper {
         path,
         items,
@@ -730,7 +841,10 @@ fn evaluate(
     if copper.mixed_film {
         sink.coverage_loss(NON_COPPER_CONTENT_ON_FILM);
     }
-    let coverage_loss = hidden_merge || copper.mixed_film;
+    if !table.missing.is_empty() {
+        sink.coverage_loss(HOLES_MAY_BE_MISSING);
+    }
+    let coverage_loss = hidden_merge || copper.mixed_film || !table.missing.is_empty();
     let slack2 = ovf(i128::from(slack).checked_mul(2))?;
     let radius_s = ovf(scale(radius))?;
     let ring = npth_ring_set();
@@ -951,7 +1065,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use copperlens_model::diag::{DiagCode, MeasureCode};
+    use copperlens_model::diag::MeasureCode;
     use copperlens_spec::request::AuditParams;
 
     use super::*;
@@ -1144,13 +1258,17 @@ mod tests {
             // (a) 缺失 tool 列表
             let mut doc_missing = doc.clone();
             doc_missing.tools.clear();
-            let missing = file_blocked(path, &doc_missing, &[]).unwrap().message;
+            let missing = file_blocked(path, &doc_missing, &[], false)
+                .unwrap()
+                .message;
             // (b) 上游 id 列表
             let mut doc_blocked = doc.clone();
             for (n, tool) in doc_blocked.tools.iter_mut() {
                 tool.diameter = ResultValue::Blocked(vec![DiagId(format!("u@x.drl:{n:03}"))]);
             }
-            let upstream = file_blocked(path, &doc_blocked, &[]).unwrap().message;
+            let upstream = file_blocked(path, &doc_blocked, &[], false)
+                .unwrap()
+                .message;
             (missing, upstream)
         });
         let t_words = missing
