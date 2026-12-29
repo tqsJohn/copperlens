@@ -225,6 +225,13 @@ fn file_function_parse_table() {
             Some(Plating::Plated),
         ),
         (
+            "Plated,1,2,PTH,Route",
+            FileFunction::Plated { from: 1, to: 2 },
+            LayerRole::Drill,
+            None,
+            Some(Plating::Plated),
+        ),
+        (
             "NonPlated,1,2,NPTH,Drill",
             FileFunction::NonPlated { from: 1, to: 2 },
             LayerRole::Drill,

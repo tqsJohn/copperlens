@@ -1415,12 +1415,15 @@ fn gerber_drill_layer_holes_not_counted() {
     let routed = "M48\nFMAT,2\nMETRIC\nT01C0.3\n%\nG90\nG05\nT01\nG00X1.0Y1.0\nM15\nG01X3.0Y1.0\n\
                   M16\nG05\nM30\n";
     let map = more.replace("Plated,1,2,PTH,Drill", "Drillmap");
+    // 只有长孔的钻孔层，KiCad 6 与 Eagle 9 把末字段写成 Route
+    let route = gerber_drill("X3000000Y1000000D02*\nX4000000Y1000000D01*\n")
+        .replace("PTH,Drill", "PTH,Route");
     // Excellon 的孔不按坐标排序
     let unsorted = "M48\nMETRIC\nT1C0.3\n%\nT1\nX5.0Y1.0\nX3.0Y1.0\nX1.0Y1.0\nM30\n";
     // 没有 X2 或 X2 互相矛盾：角色未知，只凭扩展名
     let conflicting = format!("%TF.FileFunction,Soldermask,Top*%\n{same}");
     let (plain, plain_more) = (without_x2(&same), without_x2(&more));
-    let cases: [(&[(&str, &str)], bool); 18] = [
+    let cases: [(&[(&str, &str)], bool); 19] = [
         (&[("b.drl", &plain)], false),
         // 内容重复而只保留 a.gbr：扩展名要看全部拷贝
         (&[("a.gbr", &plain), ("b.drl", &plain)], false),
@@ -1444,6 +1447,7 @@ fn gerber_drill_layer_holes_not_counted() {
             false,
         ),
         (&[("b-map.gbr", &map)], true),
+        (&[("b.drl", READABLE_DRILL), ("b-slots.gbr", &route)], false),
     ];
     for (files, trusted) in cases {
         let out = inspect_pkg(files);

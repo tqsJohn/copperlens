@@ -232,7 +232,8 @@ const OTHER_FUNCTIONS: [&str; 18] = [
 /// - `Copper,L<n>,Top|Inr|Bot[,Plane|Signal|Mixed|Hatched]`，n ≥ 1；
 /// - `Soldermask|Legend|Paste,Top|Bot[,<序号>]`；
 /// - `Profile,P|NP`；
-/// - `Plated|NonPlated,<from>,<to>,PTH|NPTH|Blind|Buried[,Drill|Rout|Mixed]`，1 ≤ from ≤ to；
+/// - `Plated|NonPlated,<from>,<to>,PTH|NPTH|Blind|Buried[,Drill|Rout|Route|Mixed]`，1 ≤ from ≤ to；规范写
+///   Rout，KiCad 6 与 Eagle 9 写 Route；
 /// - `Component,L<n>,Top|Bot`，n ≥ 1 → [`FileFunction::Component`]；不满足该文法的 Component
 ///   值按其余规范函数名处理（[`FileFunction::Other`]）；
 /// - 其余规范函数名（Glue、AssemblyDrawing 等）→ [`FileFunction::Other`]，后续字段不检查。
@@ -337,7 +338,7 @@ fn parse_side(rest: &[&str]) -> Result<LayerSide, &'static str> {
     }
 }
 
-/// `<from>,<to>,PTH|NPTH|Blind|Buried[,Drill|Rout|Mixed]`。
+/// `<from>,<to>,PTH|NPTH|Blind|Buried[,Drill|Rout|Route|Mixed]`。
 fn parse_span(rest: &[&str]) -> Result<(u32, u32), &'static str> {
     let (from, to, kind, label) = match rest {
         [from, to, kind] => (from, to, kind, None),
@@ -353,7 +354,7 @@ fn parse_span(rest: &[&str]) -> Result<(u32, u32), &'static str> {
     if !["PTH", "NPTH", "Blind", "Buried"].contains(kind) {
         return Err("hole type must be PTH, NPTH, Blind or Buried");
     }
-    if label.is_some_and(|l| !["Drill", "Rout", "Mixed"].contains(l)) {
+    if label.is_some_and(|l| !["Drill", "Rout", "Route", "Mixed"].contains(l)) {
         return Err("drill label must be Drill, Rout or Mixed");
     }
     Ok((from, to))
