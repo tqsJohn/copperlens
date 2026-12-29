@@ -1457,6 +1457,59 @@ fn gerber_drill_layer_holes_not_counted() {
     }
 }
 
+/// 没有 X2 的 Gerber 钻孔层凭厂商的文件名辨认：Altium 的 `_PTH_Drill`，DesignSpark 的 Gerber Drill Data。
+#[test]
+fn gerber_drill_layer_named_by_vendor() {
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let (same, more) = (gerber_drill(SAME_HOLE), gerber_drill(MORE_HOLES));
+    let (same, more) = (without_x2(&same), without_x2(&more));
+    let spark = format!("G04 DesignSpark PCB Gerber Version 0.0 Build 0000*\n{same}");
+    let data = "b - Gerber Drill Data - [Through Hole].gbr";
+    let ident = "b - Drill Ident Drawing - [Through Hole].gbr";
+    let cases: [(Files, &str, &str, bool); 8] = [
+        (
+            &[("b_pth_drill.gbr", &same)],
+            "b_pth_drill.gbr",
+            "drill",
+            false,
+        ),
+        (
+            &[("b.xln", READABLE_DRILL), ("b_npth_drill.gbr", &same)],
+            "b_npth_drill.gbr",
+            "drill",
+            true,
+        ),
+        (
+            &[("b.xln", READABLE_DRILL), ("b_pth_drill.gbr", &more)],
+            "b_pth_drill.gbr",
+            "drill",
+            false,
+        ),
+        (
+            &[("b_drillmap_1.gbr", &same)],
+            "b_drillmap_1.gbr",
+            "unknown",
+            true,
+        ),
+        (&[(data, &spark)], data, "drill", false),
+        (&[(data, &same)], data, "unknown", true),
+        (&[(ident, &spark)], ident, "unknown", true),
+        // 规则只用于 Gerber 内容
+        (
+            &[("b_pth_drill.gbr", READABLE_DRILL)],
+            "b_pth_drill.gbr",
+            "unknown",
+            true,
+        ),
+    ];
+    for (files, name, role, trusted) in cases {
+        let out = inspect_pkg(files);
+        assert_eq!(layer(&out, &format!("pkg/{name}"))["role"], role, "{out}");
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{files:?}: {out}");
+    }
+}
+
 /// layer_role 决定 Gerber 文件是否为钻孔层：指定为 Other 后不看，指定为 Plated 后按孔位判断。
 #[test]
 fn gerber_drill_role_follows_layer_role() {

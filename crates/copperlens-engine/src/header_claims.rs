@@ -49,7 +49,7 @@ fn conclusion(
         HeaderMatch::Found { found, pos } => Ok(RoleClaim {
             source: match found.vendor {
                 Vendor::Allegro => Source::G04Metadata,
-                // PADS 与 DipTrace 的文件头只确认生成器，角色取自文件名
+                // PADS、DipTrace 与 DesignSpark 的文件头只确认生成器，角色取自文件名
                 _ => Source::NamingRule,
             },
             span: Some(pos.to_span(path)),

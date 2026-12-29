@@ -83,12 +83,13 @@ pub enum HeaderMatch {
     Undecided { reason: &'static str, pos: SrcPos },
 }
 
-/// 按文件头注释（PADS 与 DipTrace 另看文件名）推断层角色；没有命中任何生成器时为 None。
+/// 按文件头注释（PADS、DipTrace 与 DesignSpark 另看文件名）推断层角色；没有命中任何生成器时为 None。
 pub fn classify_header(path: &str, header: &GerberHeader) -> Option<HeaderMatch> {
     let name = basename(path);
     allegro::classify(header)
         .or_else(|| pads::classify(name, header))
         .or_else(|| diptrace::classify(name, header))
+        .or_else(|| designspark::classify(name, header))
 }
 
 /// DesignSpark 的板框文件与其生成器注释的位置：文件没有声明层角色时可能是板框，由层识别用几何证明。
@@ -107,6 +108,11 @@ pub fn classify(path: &str) -> Vec<NamingMatch> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// Gerber 钻孔层的文件名（目前只有 Altium X2 输出）：[`classify`] 的 Drill 规则说的是 Excellon，不包括它。
+pub fn gerber_drill(path: &str) -> Option<NamingMatch> {
+    altium::gerber_drill(basename(path))
 }
 
 /// 板框回退线索（目前只有 Altium GM1）：classify 不返回它，只有层识别在全板没有 Profile
