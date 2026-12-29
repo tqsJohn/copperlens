@@ -626,6 +626,30 @@ fn missing_holes_never_pass() {
     );
 }
 
+/// Gerber 钻孔层的槽里有一个已读到的圆孔：槽可能漏读，不给 pass；Excellon 有同一条槽时照常。
+#[test]
+fn slot_over_read_hole_never_passes() {
+    let milling = "%TF.FileFunction,Plated,1,2,PTH,Route*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
+                   %ADD10C,0.3*%\nD10*\nX-300000Y0D02*\nX300000Y0D01*\nM02*\n";
+    for (body, verdict) in [
+        ("X0.0Y0.0\n", "uncertain"),
+        ("X0.0Y0.0\nX-0.3Y0.0G85X0.3Y0.0\n", "pass"),
+    ] {
+        let dir = scratch();
+        let inputs = [
+            write(dir.path(), "l1.gbr", &copper(&trace(5_000_000))),
+            write(dir.path(), "holes.drl", &excellon(VIA_DRILL, "0.300", body)),
+            write(dir.path(), "milling.gbr", milling),
+        ];
+        let out = parse(&audit_text(&inputs, &profile(dir.path(), None)));
+        assert_eq!(entry(&out)["verdict"], verdict, "{out}");
+        let named = diagnostics(&out).iter().any(|d| {
+            d["code"] == "ingest_suspected_drill" && d["spans"][0]["path"] == "milling.gbr"
+        });
+        assert_eq!(named, verdict == "uncertain", "{out}");
+    }
+}
+
 /// 可能漏读钻孔（含直径未知而跳过的孔），而已读到的孔（NPTH）都没有阈值：漏读的孔可能属于有阈值的类别，blocked 并
 /// 点名文件。没有漏读线索，或 profile 对该层的任何孔都没有阈值时仍为 not_applicable。
 #[test]

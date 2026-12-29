@@ -17,7 +17,7 @@
 //!      只有槽的文件（如 Allegro 的 .rou）不说明孔已计入，后一种例外与 G 代码都只看孔。
 //!      主干与扩展名都不区分大小写；
 //!    - 跳过的符号链接，扩展名为钻孔专用（Altium 的例外同上）；
-//!    - Gerber 格式的钻孔层，有孔或槽不在任何 Excellon 孔位上；
+//!    - Gerber 格式的钻孔层，有孔或槽没有被 Excellon 的孔与槽盖住，也不是板框层给出的开口（[`has_uncounted_holes`]）；
 //!    - 角色未知的 Gerber 文件，扩展名为钻孔专用，而没有任何 Excellon 文件计入孔；
 //! 4. 多个 job 文件时取 path 字节序第一个，其余各出一条 layer_job_multiple；JSON 语法 job 的
 //!    FilesAttributes 经 `match_paths` 匹配包内 Gerber / Excellon 文件后转为 gbrjob 来源的
@@ -58,10 +58,12 @@ use copperlens_formats::gerber::GerberImporter;
 use copperlens_formats::importer::Importer;
 use copperlens_formats::sniff::{has_no_holes, is_g_code, looks_like_drill};
 use copperlens_formats::{excellon, gerber};
+use copperlens_geom::boolean::compose::{compose_layer, ComposeOptions, RegionFill};
 use copperlens_geom::expand::{
     expand_layer_metered, ExpandBudget, Expanded, Item, ItemKind, ItemOrigin, Shape, WorkMeter,
     PACKAGE_WEIGHT_MAX,
 };
+use copperlens_geom::index::ItemIndex;
 use copperlens_model::attrs::{AttrSetId, FileAttribute};
 use copperlens_model::board::{BoardFile, BoardLayer, BoardModel, JobFacts, LayerContent};
 use copperlens_model::diag::{
@@ -72,8 +74,8 @@ use copperlens_model::drill::{
     DrillDoc, FormatHint, Plating, PlatingInfo, SlotPath, Tool, ToolCounts,
 };
 use copperlens_model::graphics::{
-    BBox, FilePolarity, GerberDoc, GerberHeader, ImagePolarity, ObjectKind, Polarity, Segment,
-    SrcPos,
+    BBox, Contour, FilePolarity, GerberDoc, GerberHeader, ImagePolarity, ObjectKind, Polarity,
+    Segment, SrcPos,
 };
 use copperlens_model::json::coord_in_json_range as json_coord_ok;
 use copperlens_model::layer::{parse_layer_role_override, LayerIdentity, LayerRole, RoleClaim};
@@ -1079,7 +1081,7 @@ fn uncounted_drills(
                       only for drill files)";
         (path.clone(), reason.to_owned())
     }));
-    let drilled = drilled_points(layers);
+    let drilled = drilled_holes(layers);
     for (layer, file) in layers.iter().zip(layer_files) {
         if matches!(layer.content, LayerContent::Drill(_)) {
             continue;
@@ -1097,7 +1099,7 @@ fn uncounted_drills(
             }
             _ => continue,
         };
-        if has_uncounted_holes(layer, &drilled) {
+        if has_uncounted_holes(layer, layers, &drilled) {
             found.push((layer.path.clone(), reason.to_owned()));
         }
     }
@@ -1126,43 +1128,110 @@ pub(crate) fn gap_ids(upstream: &[Diagnostic], path: &str) -> Vec<DiagId> {
         .collect()
 }
 
-/// 全部 Excellon 孔位与槽孔起点，按 x 升序；孔位被阻断的文件没有。
-fn drilled_points(layers: &[BoardLayer]) -> Vec<Point> {
-    let mut points = Vec::new();
+/// 同一个孔或槽在 Gerber 与 Excellon 中的边界每侧允许差多少。按真实包定：同一个孔的边界最多差 6 µm（坐标舍入，
+/// 孔径差不到 2 µm），用重叠圆孔钻成的槽，孔与孔之间的边上最多剩 67 µm；槽里只有一个居中的同宽圆孔时，两端
+/// 各剩 75 µm 以上，只有长宽相差不到 0.1 mm 的少数短槽小于此，认不出来。
+const COVER_SLACK: Nm = Nm(70_000);
+
+/// 一个 Excellon 孔（没有段的路径）或槽。
+struct Drilled {
+    path: SlotPath,
+    diameter: Option<Nm>,
+    bbox: BBox,
+}
+
+/// 全部 Excellon 孔与槽；孔位被阻断的文件没有。
+fn drilled_holes(layers: &[BoardLayer]) -> Vec<Drilled> {
+    let mut drilled = Vec::new();
     for layer in layers {
         let LayerContent::Drill(doc) = &layer.content else {
             continue;
         };
-        points.extend(doc.hits.known().into_iter().flatten().map(|h| h.at));
-        for slot in doc.slots.known().into_iter().flatten() {
-            points.push(match &slot.path {
-                SlotPath::Line { from, .. } => *from,
-                SlotPath::Route { start, .. } => *start,
-            });
-        }
+        let hits = doc.hits.known().into_iter().flatten().map(|h| {
+            let path = SlotPath::Route {
+                start: h.at,
+                segments: Vec::new(),
+            };
+            (h.tool, path, h.pos)
+        });
+        let slots = doc.slots.known().into_iter().flatten();
+        let slots = slots.map(|s| (s.tool, s.path.clone(), s.pos));
+        drilled.extend(hits.chain(slots).map(|(tool, path, pos)| {
+            let diameter = doc.tools.get(&tool);
+            let diameter = diameter.and_then(|t| t.diameter.known().copied());
+            Drilled {
+                bbox: slot_bbox(&path, diameter, pos),
+                path,
+                diameter,
+            }
+        }));
     }
-    points.sort_unstable_by_key(|p| p.x);
-    points
+    drilled
 }
 
-/// Gerber 钻孔层有孔或槽没有计入：有 Dark 图元的包围盒内没有 Excellon 孔位，或几何不可用。drilled 见
-/// [`drilled_points`]。重叠的孔（连续钻孔成槽、重复钻孔）与斜的长槽可能包住别的孔心而漏判。
-fn has_uncounted_holes(layer: &BoardLayer, drilled: &[Point]) -> bool {
+/// Gerber 钻孔层有孔或槽没有计入，或几何不可用：擦去全部 Excellon 孔与槽（每侧加宽 [`COVER_SLACK`]）后，还有 Dark
+/// 图元剩下一部分。只落在图元内的圆孔（先钻后铣的定位孔）因此不算。孔径未知的孔与槽按图元较窄一边的宽度
+/// 看待，即只比较位置：它们已计入孔数，未知的孔径由别处阻断。
+///
+/// 非镀铜层中与板框层的某个 region 相同的 region 是板内开口（Altium 把它写进两个文件），由板框给出，不看。
+fn has_uncounted_holes(layer: &BoardLayer, layers: &[BoardLayer], drilled: &[Drilled]) -> bool {
     let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
-    let Some(ResultValue::Known(items)) = expand_one(layer, &mut meter).map(|e| e.items) else {
+    let mut expand = |layer: &BoardLayer| expand_one(layer, &mut meter)?.items.known().cloned();
+    let Some(items) = expand(layer) else {
         return true;
     };
+    let outline: Vec<Item> = if layer.identity.plating == Some(Plating::NonPlated) {
+        let profiles = profile_layers(layers).into_iter();
+        let items = profiles.filter_map(|i| expand(&layers[i]));
+        items.flatten().collect()
+    } else {
+        Vec::new()
+    };
+    let boxes: Vec<BBox> = drilled.iter().map(|d| d.bbox).collect();
+    let index = ItemIndex::new(&boxes);
     items
         .iter()
         .filter(|item| item.polarity == Polarity::Dark)
+        .filter(|item| !outline.iter().any(|o| same_region(&item.shape, &o.shape)))
         .any(|item| {
-            let bbox = item.bbox();
-            let from = drilled.partition_point(|p| p.x < bbox.min.x);
-            !drilled[from..]
-                .iter()
-                .take_while(|p| p.x <= bbox.max.x)
-                .any(|p| bbox.contains(*p))
+            let near = index.intersecting(item.bbox());
+            let near = near.into_iter().map(|i| &drilled[i as usize]);
+            !is_covered(&layer.path, item, near)
         })
+}
+
+/// near 的孔与槽盖住整个图元，见 [`has_uncounted_holes`]。
+fn is_covered<'a>(path: &str, item: &Item, near: impl Iterator<Item = &'a Drilled>) -> bool {
+    let bbox = item.bbox();
+    let narrow = bbox.width().min(bbox.height()).unwrap_or(Nm::ZERO);
+    let mut parts = vec![item.clone()];
+    for hole in near {
+        let width = hole.diameter.unwrap_or(narrow).0;
+        let width = Nm(width.saturating_add(2 * COVER_SLACK.0));
+        let shapes = slot_shapes(&hole.path, width).into_iter();
+        parts.extend(shapes.map(|shape| Item {
+            polarity: Polarity::Clear,
+            ..synthetic_item(shape, item.origin.pos)
+        }));
+    }
+    if parts.len() == 1 {
+        return false;
+    }
+    let options = ComposeOptions {
+        layer_path: path.to_owned(),
+        region_fill: Some(RegionFill::NonZero),
+    };
+    let rest = compose_layer(&parts, &options).shapes;
+    rest.known().is_some_and(Vec::is_empty)
+}
+
+/// 两个 region 的轮廓逐点相同（不看源位置）。
+fn same_region(a: &Shape, b: &Shape) -> bool {
+    let (Shape::Region { contours: a, .. }, Shape::Region { contours: b, .. }) = (a, b) else {
+        return false;
+    };
+    let points = |c: &Contour| (c.start, c.segments.clone());
+    a.iter().map(points).eq(b.iter().map(points))
 }
 
 /// 格式未识别而像钻孔的文件：（path，原因）。扩展名看该文件的全部拷贝：只看保留的那份会漏掉与别的文件同为
@@ -1626,8 +1695,50 @@ pub(crate) fn slot_bbox(path: &SlotPath, diameter: Option<Nm>, pos: SrcPos) -> B
     }
 }
 
+/// 槽孔的形状（与 render 的 slot_shapes 相同）：直线槽一段描边，路由每段一条描边，没有段时为起点的圆。
+pub(crate) fn slot_shapes(path: &SlotPath, width: Nm) -> Vec<Shape> {
+    match path {
+        SlotPath::Line { from, to } => vec![Shape::Stroke {
+            from: *from,
+            to: *to,
+            width,
+        }],
+        SlotPath::Route { start, segments } => {
+            let mut at = *start;
+            let mut shapes = Vec::with_capacity(segments.len());
+            for segment in segments {
+                let (shape, end) = match segment {
+                    Segment::Line { to } => (
+                        Shape::Stroke {
+                            from: at,
+                            to: *to,
+                            width,
+                        },
+                        *to,
+                    ),
+                    Segment::Arc(arc) => (Shape::ArcStroke { arc: *arc, width }, arc.end),
+                };
+                shapes.push(shape);
+                at = end;
+            }
+            if shapes.is_empty() {
+                shapes.push(Shape::Circle {
+                    center: *start,
+                    diameter: width,
+                });
+            }
+            shapes
+        }
+    }
+}
+
 /// 用展开图元的包围盒规则（半宽向上取整、圆弧含轴向极值点）计算单个形状的包围盒。
 fn ink_bbox(shape: Shape, pos: SrcPos) -> BBox {
+    synthetic_item(shape, pos).bbox()
+}
+
+/// 不来自 Gerber 展开的 Dark 图元。
+fn synthetic_item(shape: Shape, pos: SrcPos) -> Item {
     Item {
         polarity: Polarity::Dark,
         origin: ItemOrigin {
@@ -1641,7 +1752,6 @@ fn ink_bbox(shape: Shape, pos: SrcPos) -> BBox {
         },
         shape,
     }
-    .bbox()
 }
 
 /// 不来自 Gerber 展开的合成图元（钻孔、标记、测试样例）的对象种类：按形状取 Stroke → draw、

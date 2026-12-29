@@ -651,7 +651,10 @@ fn annular_ring_blocked_when_holes_may_be_missing() {
     let pth = drill(Some("Plated,1,2,PTH"), &[(1, "0.400")], &[(1, "X0.0Y0.0")]);
     let gerber = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n\
                   %ADD10C,0.3*%\nD10*\nX5000000Y0D03*\nM02*\n";
-    let cases: [(&str, &str, &str); 6] = [
+    // 已读到的圆孔在槽的中间
+    let slot = gerber.replace("X5000000Y0D03", "X-300000Y0D02*\nX300000Y0D01");
+    let cases: [(&str, &str, &str); 7] = [
+        ("a.gbr", &slot, "ingest_suspected_drill@a.gbr:0"),
         (
             "a.drl",
             &pth.replace("M30\n", ""),

@@ -55,7 +55,7 @@ use copperlens_model::diag::{
     AuditCode, DiagCode, DiagId, Diagnostic, ExcellonCode, ResolveArg, DIAG_OUTPUTS_LISTED_MAX,
 };
 use copperlens_model::drill::{DrillDoc, DrillFunction, Plating, SlotPath};
-use copperlens_model::graphics::{BBox, Polarity, Segment, SrcPos};
+use copperlens_model::graphics::{BBox, Polarity, SrcPos};
 use copperlens_model::interval::BoundKind;
 use copperlens_model::nm::{Nm, Point};
 use copperlens_model::result::ResultValue;
@@ -76,7 +76,7 @@ use crate::audit::threshold_spacing::{
     evidence_at, overflow_diag, pair_budget_diag, push_entity, radius_nm, shape_slack, EntityMeta,
     BOOLEAN_HIDDEN_MERGE_POSSIBLE,
 };
-use crate::load::{gap_ids, is_mixed_copper_film, synthetic_kind};
+use crate::load::{gap_ids, is_mixed_copper_film, slot_shapes, synthetic_kind};
 use crate::measure::area::file_start;
 use crate::measure::config::{D_EMP_NM, SPACING_PAIR_EVAL_MAX};
 use crate::measure::uncertain::NON_COPPER_CONTENT_ON_FILM;
@@ -627,43 +627,6 @@ fn slot_start(path: &SlotPath) -> Point {
     match path {
         SlotPath::Line { from, .. } => *from,
         SlotPath::Route { start, .. } => *start,
-    }
-}
-
-/// 槽孔的形状（与 render 的 slot_shapes 相同）：直线槽一段描边，路由每段一条描边，没有段时为起点的圆。
-fn slot_shapes(path: &SlotPath, width: Nm) -> Vec<Shape> {
-    match path {
-        SlotPath::Line { from, to } => vec![Shape::Stroke {
-            from: *from,
-            to: *to,
-            width,
-        }],
-        SlotPath::Route { start, segments } => {
-            let mut at = *start;
-            let mut shapes = Vec::with_capacity(segments.len());
-            for segment in segments {
-                let (shape, end) = match segment {
-                    Segment::Line { to } => (
-                        Shape::Stroke {
-                            from: at,
-                            to: *to,
-                            width,
-                        },
-                        *to,
-                    ),
-                    Segment::Arc(arc) => (Shape::ArcStroke { arc: *arc, width }, arc.end),
-                };
-                shapes.push(shape);
-                at = end;
-            }
-            if shapes.is_empty() {
-                shapes.push(Shape::Circle {
-                    center: *start,
-                    diameter: width,
-                });
-            }
-            shapes
-        }
     }
 }
 

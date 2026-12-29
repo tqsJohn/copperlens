@@ -1477,6 +1477,122 @@ fn gerber_drill_layer_holes_not_counted() {
     }
 }
 
+/// 只有一把刀 T1 的 Excellon；tool 为刀具定义，body 为 mm 坐标。
+fn excellon(tool: &str, body: &str) -> String {
+    format!("M48\nMETRIC\n{tool}\n%\nG90\nG05\nT1\n{body}M30\n")
+}
+
+/// 圆孔只占铣槽的一部分时槽没有计入；Excellon 的槽、路由或重叠的孔盖住图元时已计入。
+#[test]
+fn gerber_drill_slot_needs_covering_holes() {
+    const PILOT: &str = "X1.3Y1.0\n";
+    const G85: &str = "X1.0Y1.0G85X1.6Y1.0\n";
+    const ROUTE: &str = "G00X1.0Y1.0\nM15\nG01X1.6Y1.0\nM16\nG05\n";
+    // 宽 0.7 mm 的槽：直线、同形的 region、长槽、斜槽；圆孔
+    let slot = "%ADD11C,0.7*%\nD11*\nX1000000Y1000000D02*\nX1600000Y1000000D01*\n";
+    let lap = "G01*\nX1600000Y650000D01*\nG03X1600000Y1350000I0J350000D01*\n\
+               G01X1000000Y1350000D01*\nG03X1000000Y650000I0J-350000D01*\n";
+    let closed = |laps: &str| format!("G75*\nG36*\nX1000000Y650000D02*\n{laps}G01*\nG37*\n");
+    // 同一圈画两遍时两种填充规则的结果不同
+    let (region, twice) = (&closed(lap), &closed(&lap.repeat(2)));
+    let long = "%ADD11C,0.7*%\nD11*\nX1000000Y1000000D02*\nX4000000Y1000000D01*\n";
+    let slanted = "%ADD11C,0.7*%\nD11*\nX1000000Y1000000D02*\nX2000000Y2000000D01*\n";
+    // 只比圆孔长 0.15 mm 的短槽
+    let short = "%ADD11C,0.7*%\nD11*\nX1225000Y1000000D02*\nX1375000Y1000000D01*\n";
+    let thin = "%ADD11C,0*%\nD11*\nX5000000Y1000000D02*\nX6000000Y1000000D01*\n";
+    let circle = |d: &str| format!("%ADD11C,{d}*%\nD11*\nX1300000Y1000000D03*\n");
+    let circles = ["0.7", "0.82", "0.6", "0.85"].map(circle);
+    let [same, larger, smaller, too_large] = circles.each_ref().map(String::as_str);
+    let chain = |pitch: usize| -> String {
+        (1000..=1600)
+            .step_by(pitch)
+            .map(|x| format!("X{}.{:03}Y1.0\n", x / 1000, x % 1000))
+            .collect()
+    };
+    let (dense, sparse) = (chain(300), chain(600));
+    let cases: [(&str, &str, &str, bool); 26] = [
+        (slot, "T1C0.7", PILOT, false),
+        (region, "T1C0.7", PILOT, false),
+        (twice, "T1C0.7", PILOT, false),
+        // 两端都有圆孔，中间没有
+        (long, "T1C0.7", "X1.0Y1.0\nX4.0Y1.0\n", false),
+        (slanted, "T1C0.7", "X1.5Y1.5\n", false),
+        (short, "T1C0.7", PILOT, false),
+        (slot, "T1C0.7", G85, true),
+        (region, "T1C0.7", G85, true),
+        (twice, "T1C0.7", G85, true),
+        (slot, "T1C0.7", &format!("{PILOT}{G85}"), true),
+        (slot, "T1C0.7", ROUTE, true),
+        (region, "T1C0.7", ROUTE, true),
+        (slanted, "T1C0.7", "X2.0Y2.0G85X1.0Y1.0\n", true),
+        // 细的刀走同一条路，槽宽没有铣出来
+        (slot, "T1C0.4", ROUTE, false),
+        // 重叠的孔：孔距 0.3 mm 时边上最多剩 0.03 mm，0.6 mm 时 0.11 mm
+        (slot, "T1C0.7", &dense, true),
+        (slot, "T1C0.7", &sparse, false),
+        // 孔径与孔心略有差别
+        (same, "T1C0.7", "X1.305Y1.0\n", true),
+        (larger, "T1C0.7", "X1.305Y1.0\n", true),
+        (smaller, "T1C0.7", "X1.305Y1.0\n", true),
+        (too_large, "T1C0.7", PILOT, false),
+        // 线宽为 0 的槽没有面积，附近也没有 Excellon 孔
+        (thin, "T1C0.7", PILOT, false),
+        // 刀径未知：按图元的宽度看待，只比较位置
+        (same, "T2C0.7", PILOT, true),
+        (slot, "T2C0.7", ROUTE, true),
+        (slot, "T2C0.7", PILOT, false),
+        (region, "T2C0.7", G85, true),
+        (region, "T2C0.7", PILOT, false),
+    ];
+    for (gerber, tool, body, trusted) in cases {
+        let milling = gerber_drill(gerber).replace("PTH,Drill", "PTH,Route");
+        let drill = excellon(tool, body);
+        let out = inspect_pkg(&[("b.drl", &drill), ("milling.gbr", &milling)]);
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(
+            holes["counts_trusted"], trusted,
+            "{gerber} {tool} {body}: {out}"
+        );
+        let named: &[&str] = if trusted { &[] } else { &["pkg/milling.gbr"] };
+        assert_eq!(suspected_paths(&out), named, "{gerber} {tool} {body}");
+    }
+}
+
+/// 板内开口：Altium 把同一个 region 写进板框层与 NPTH 钻孔层，由板框给出，不是漏读的孔；镀铜的、板框层没有的或
+/// 只是落在板框 region 内的仍没有计入。
+#[test]
+fn gerber_drill_region_given_by_profile() {
+    let square = |x0: i64, x1: i64| {
+        format!(
+            "G36*\nX{x0}Y{x0}D02*\nX{x1}Y{x0}D01*\nX{x1}Y{x1}D01*\nX{x0}Y{x1}D01*\n\
+             X{x0}Y{x0}D01*\nG37*\n"
+        )
+    };
+    let (cutout, board) = (square(500_000, 3_000_000), square(500_000, 9_000_000));
+    let plated = gerber_drill(&cutout);
+    let bare = plated.replace("Plated,1,2,PTH", "NonPlated,1,2,NPTH");
+    let profile = |body: &str| {
+        plated
+            .replace("Plated,1,2,PTH,Drill", "Profile,NP")
+            .replace(&cutout, body)
+    };
+    let (same, whole) = (profile(&cutout), profile(&board));
+    for (drill, outline, trusted) in [
+        (&bare, &same, true),
+        (&plated, &same, false),
+        (&bare, &whole, false),
+    ] {
+        let out = inspect_pkg(&[
+            ("b.drl", READABLE_DRILL),
+            ("b-drill.gbr", drill),
+            ("b-edge.gbr", outline),
+        ]);
+        assert_eq!(layer(&out, "pkg/b-edge.gbr")["role"], "profile", "{out}");
+        let holes = &out["data"]["board"]["holes"];
+        assert_eq!(holes["counts_trusted"], trusted, "{drill} {outline}: {out}");
+    }
+}
+
 /// 没有 X2 的 Gerber 钻孔层凭厂商的文件名辨认：Altium 的 `_PTH_Drill`，DesignSpark 的 Gerber Drill Data。
 #[test]
 fn gerber_drill_layer_named_by_vendor() {
