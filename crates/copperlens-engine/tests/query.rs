@@ -378,6 +378,38 @@ fn query_lists_files_whose_holes_may_be_missing() {
     assert_eq!(skipped.len(), 1, "{out}");
 }
 
+/// 每种使孔数不可信的原因都写入 blocked_by：角色未知的 Excellon 不被 role 条件选中，只由漏读列表列出。
+#[test]
+fn query_unread_drill_always_names_its_cause() {
+    for (body, code) in [
+        (
+            "T1\nX1.0Y1.0\nR0X1.0\nM30\n",
+            "excellon_hit_count_untrusted",
+        ),
+        ("X1.0Y1.0\nM30\n", "excellon_tool_change_missing"),
+        ("T1\nX1.0Y1.0A0.5\nM30\n", "excellon_slot_unsupported"),
+        ("T1\nX1.0Y1.0\n", "excellon_end_missing"),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("holes.nc");
+        std::fs::write(&path, format!("M48\nMETRIC\nT1C0.300\n%\n{body}")).expect("write");
+        let mut req = request(&[path]);
+        req.role = vec!["drill".into()];
+        let out = query(&req);
+        assert!(rows(&out).is_empty(), "{out}");
+        let skipped = out["data"]["skipped_layers"].as_array().expect("skipped");
+        assert_eq!(skipped.len(), 1, "{out}");
+        let ids = skipped[0]["blocked_by"].as_array().expect("ids");
+        assert_eq!(ids.len(), 1, "{code}: {out}");
+        assert!(
+            ids[0]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&format!("{code}@holes.nc:"))),
+            "{code}: {out}"
+        );
+    }
+}
+
 #[test]
 fn query_rows_have_span_and_bbox() {
     let mut req = request(&[

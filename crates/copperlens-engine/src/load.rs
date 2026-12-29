@@ -1104,7 +1104,9 @@ fn uncounted_drills(
     found
 }
 
-/// 说明 path 可能漏读钻孔（`BoardModel::drill_gaps`）的上游诊断。孔数不可信的其他原因都阻断孔位，由各输出另报。
+/// 说明 path 可能漏读钻孔（`BoardModel::drill_gaps`）的上游诊断：像钻孔而没有读入，以及 Excellon 解析器使孔数不可信
+/// （`DrillDoc::counts_trusted`）的全部原因。其中 excellon_hit_count_untrusted 与 excellon_tool_change_missing
+/// 同时阻断孔位。
 pub(crate) fn gap_ids(upstream: &[Diagnostic], path: &str) -> Vec<DiagId> {
     upstream
         .iter()
@@ -1112,7 +1114,12 @@ pub(crate) fn gap_ids(upstream: &[Diagnostic], path: &str) -> Vec<DiagId> {
             matches!(
                 d.code,
                 DiagCode::Ingest(IngestCode::SuspectedDrill)
-                    | DiagCode::Excellon(ExcellonCode::SlotUnsupported | ExcellonCode::EndMissing)
+                    | DiagCode::Excellon(
+                        ExcellonCode::HitCountUntrusted
+                            | ExcellonCode::ToolChangeMissing
+                            | ExcellonCode::SlotUnsupported
+                            | ExcellonCode::EndMissing
+                    )
             ) && d.spans.iter().any(|s| s.path == path)
         })
         .map(|d| d.id.clone())
