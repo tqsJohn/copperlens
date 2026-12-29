@@ -4,7 +4,7 @@
 
 use crate::drill::DrillDoc;
 use crate::graphics::GerberDoc;
-use crate::layer::LayerIdentity;
+use crate::layer::{LayerIdentity, LayerRole};
 use crate::nm::Nm;
 use crate::result::ResultValue;
 use crate::source::{FormatKind, SourceFileId};
@@ -81,5 +81,19 @@ impl BoardModel {
             .map(String::as_str)
             .chain(untrusted.map(|l| l.path.as_str()))
             .collect()
+    }
+
+    /// diff 与 query 可能漏读钻孔的文件：[`BoardModel::drill_gaps`] 中除去 Gerber 钻孔层，它们的图元在这两处按孔读取。
+    pub fn unread_drills(&self) -> Vec<&str> {
+        let is_read = |path: &str| {
+            self.layers.iter().any(|l| {
+                l.path == path
+                    && matches!(l.content, LayerContent::Gerber(_))
+                    && l.identity.role.known() == Some(&LayerRole::Drill)
+            })
+        };
+        let mut gaps = self.drill_gaps();
+        gaps.retain(|path| !is_read(path));
+        gaps
     }
 }

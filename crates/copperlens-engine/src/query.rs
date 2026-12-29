@@ -3,7 +3,8 @@
 //! 按层、角色、区域、D 码或刀具列出图元，稳定排序并以不透明游标分页：
 //!
 //! - 行来源：Gerber 层为 [`crate::load::expand_one`] 展开后的图元（不做布尔），Excellon 层为钻孔（hole）与
-//!   槽孔（slot）；几何或孔位 Blocked 的层不产生行，列入 skipped_layers。按叠层顺序逐层展开（各层
+//!   槽孔（slot）；几何或孔位 Blocked 的层不产生行，列入 skipped_layers；可能产生钻孔行时，可能漏读钻孔
+//!   的文件（`BoardModel::unread_drills`）也列入。按叠层顺序逐层展开（各层
 //!   共用一个包级计数器），本层出行后立即释放图元；未被过滤选中的 Gerber 层也展开，诊断照常并入；
 //! - 过滤：同一条件内任一值匹配即可，空表示不过滤，不同条件之间为 AND。layer 与 path 逐字节相等；
 //!   role 为 LayerRole 的 snake 名（未知名 → invalid_args）；bbox 与行包围盒相交（共享边也算）；
@@ -63,7 +64,7 @@ struct QueryData {
     x2_unavailable_layers: Vec<X2Unavailable>,
 }
 
-/// 无法产生行的层及阻断它的诊断。
+/// 无法产生行的层及阻断它的诊断；或可能漏读钻孔的文件（可能没有成为层，也可能只读到一部分孔）及说明它的诊断。
 #[derive(Debug, Serialize)]
 struct SkippedLayer {
     path: String,
@@ -184,7 +185,7 @@ pub fn run(req: &QueryRequest) -> Result<CommandOutput, CommandError> {
     };
 
     let mut meter = WorkMeter::new(PACKAGE_WEIGHT_MAX);
-    let page = rows::collect_rows(
+    let mut page = rows::collect_rows(
         &board,
         &mut meter,
         &mut diagnostics,
@@ -192,6 +193,7 @@ pub fn run(req: &QueryRequest) -> Result<CommandOutput, CommandError> {
         offset,
         u64::from(req.limit),
     );
+    rows::list_unread_drills(&mut page, &board, &diagnostics, &filter);
     if offset > page.total {
         return Err(cursor::mismatch());
     }
